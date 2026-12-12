@@ -144,9 +144,15 @@ local CFG = {
     StealKey         = Enum.KeyCode.T,
     StealRange       = 6,
     StealBreakGlass  = true,
+    BagPanel         = false,
+    BagPanelMode     = "Carried",
+    BagHoverRadius   = 120,
+    BagHoldLast      = true,
+    BagHoldTime      = 5,
     WalkSpeedEnabled = false,
     WalkSpeed        = 3,
     AntiRagdoll      = false,
+    NoClipPlayer     = false,
 
     -- Gun Mods
     NoRecoil        = false,
@@ -227,9 +233,6 @@ local CFG = {
 
     -- Hit Feedback
     Hitmarker       = false,
-    HitNotify       = false,
-    HitNotifyCustom = false,
-    HitNotifyTemplate = "Hit {name} Â· {part}",
     HitOverlay      = false,
     HitOverlayColor1= Color3.fromRGB(255, 79, 216),
     HitOverlayColor2= Color3.fromRGB(120, 90, 255),
@@ -238,13 +241,8 @@ local CFG = {
     HitOverlaySize  = 140,
     HitOverlayFadeIn= 0.06,
     HitOverlayFadeOut = 0.2,
-    HitChams        = false,
-    HitChamsColor   = Color3.fromRGB(255, 79, 216),
-    HitChamsDuration= 0.5,
-    HitChamsMaterial= "Flat",
-    HitChamsTransparency = 0.35,
     HitSound        = false,
-    HitSoundChoice  = "Slash",
+    HitSoundChoice  = "Moan",
     HitSoundVolume  = 0.5,
 
     -- Self Chams
@@ -310,6 +308,22 @@ local CFG = {
     VehGrip         = 1,
     VehFastReverse  = false,
     VehSafeExit     = true,
+    VehPaint        = false,
+    VehPaintColor   = Color3.fromRGB(255, 79, 216),
+    VehPaintMode    = "Body",
+    VehPaintStyle   = "Solid",
+    VehPaintGlow    = 2,
+    VehPaintTransparency = 0,
+    VehPaintReflectance = 0,
+
+    -- Rainbow Guns
+    GunRainbow       = false,
+    GunRainbowStyle  = "Chroma",
+    GunRainbowSpeed  = 1,
+    GunRainbowSat    = 0.85,
+    GunRainbowVal    = 1,
+    GunRainbowNeon   = true,
+    GunRainbowAura   = true,
 
     -- Spinbot
     SpinEnabled     = false,
@@ -1935,6 +1949,22 @@ local function silentTargetValid(plr, origin, partOverride, pointOverride)
     local part, point = partOverride, pointOverride
     if not part or not point then part, point = aimSolve(char, CFG.SilentPart, cursorRef()) end
     if not part or not point then return false end
+    if hum and hum.SeatPart then
+        local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+        if torso and torso:IsA("BasePart") then
+            part = torso
+            local ping = 0.05
+            pcall(function() ping = math.clamp(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue() / 1000, 0.015, 0.085) end)
+            point = part.Position + part.AssemblyLinearVelocity * ping
+        end
+        if not TARGET.canSeePoint(char, point) then
+            local vp, vpp = TARGET.seeAny(char)
+            if vp then part, point = vp, vpp end
+        end
+    elseif CFG.SilentVisible and not TARGET.canSeePoint(char, point) then
+        local vp, vpp = TARGET.seeAny(char)
+        if vp then part, point = vp, vpp end
+    end
     local seeFn = nil
     if CFG.SilentVisible then seeFn = TARGET.canSee end
     if seeFn then
@@ -2881,24 +2911,135 @@ end
 -- ============================================================
 -- HIT FEEDBACK
 -- ============================================================
-local HIT = { at = 0, player = nil, char = nil, part = nil, marker = nil, overlay = nil, overlayGrad = nil, lastC1 = nil, lastC2 = nil, pendingNotify = nil, pendingSound = false, chams = {}, hl = {} }
+local HIT = { at = 0, player = nil, char = nil, part = nil, marker = nil, overlay = nil, overlayGrad = nil, lastC1 = nil, lastC2 = nil }
 GENV.__ZEX_HIT = HIT
 
-local HIT_PART_NAMES = { RRHitHead = true, Hitbox_Chest = true, Hitbox_Legs = true, Head = true, HumanoidRootPart = true, Torso = true, UpperTorso = true }
-
 function HIT.note(hit)
-    if type(hit) ~= "table" then return end
-    local inst = hit.Instance; if typeof(inst) ~= "Instance" then return end; if not HIT_PART_NAMES[inst.Name] then return end
-    local char = inst:FindFirstAncestorOfClass("Model"); local plr = char and Players:GetPlayerFromCharacter(char); if not plr or plr == LocalPlayer then return end
-    local now = os.clock(); HIT.at = now; HIT.player, HIT.char, HIT.part = plr, char, inst.Name
-    if CFG.HitChams then HIT.chams[plr] = now + math.clamp(tonumber(CFG.HitChamsDuration) or 0.5, 0.1, 3) end
-    if CFG.HitNotify and now - (HIT.notifyAt or 0) > 0.25 then HIT.notifyAt = now; HIT.pendingNotify = true end
-    if CFG.HitSound then HIT.pendingSound = true end
+    -- hit is a RaycastResult from GunFeel.castPellet, not a plain table:
+    -- the old type() gate threw every local hit away.
+    local inst = hit and hit.Instance
+    DIAG.hitCast = (DIAG.hitCast or 0) + 1
+    if typeof(inst) ~= "Instance" then return end
+    local char = inst:FindFirstAncestorOfClass("Model")
+    local plr = char and Players:GetPlayerFromCharacter(char)
+    if not plr or plr == LocalPlayer then return end
+    -- The client cast can hit a hitbox through cover; only keep the hit when
+    -- there is a clear line from our head to the impact point.
+    local myChar = LocalPlayer.Character
+    local eye = myChar and (myChar:FindFirstChild("RRHitHead") or myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
+    local point = typeof(hit.Position) == "Vector3" and hit.Position or inst.Position
+    if eye then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ignore = { myChar, char }
+        -- drive-by: the car we sit in would otherwise block the check at once
+        local hum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+        local seat = hum and hum.SeatPart
+        local car = seat and seat:FindFirstAncestorOfClass("Model")
+        if car then ignore[#ignore + 1] = car end
+        params.FilterDescendantsInstances = ignore
+        params.IgnoreWater = true
+        local res = workspace:Raycast(eye.Position, point - eye.Position, params)
+        if res and (res.Position - eye.Position).Magnitude < (point - eye.Position).Magnitude - 0.4 then
+            DIAG.hitLos = (DIAG.hitLos or 0) + 1
+            return
+        end
+    end
+    HIT.trigger(plr, char, inst.Name, false)
 end
 
-local HIT_SOUND_IDS = { Slash = "rbxassetid://12221967", Lunge = "rbxasset://sounds/swordlunge.wav", Swoosh = "rbxassetid://12221984", Punch = "rbxassetid://12222005" }
-local HIT_SOUND
-do local ok, snd = pcall(function() local s = Instance.new("Sound"); s.Name = "ZEX_HitSound"; s.SoundId = HIT_SOUND_IDS[CFG.HitSoundChoice] or HIT_SOUND_IDS.Slash; s.Volume = math.clamp(tonumber(CFG.HitSoundVolume) or 0.5, 0, 1); s.Parent = SoundService; return s end); if ok then HIT_SOUND = snd end end
+function HIT.trigger(plr, char, partName, fromServer)
+    local now = os.clock()
+    HIT.at = now
+    HIT.player, HIT.char, HIT.part = plr, char, partName
+    if CFG.HitSound then
+        -- server confirmation arrives one RTT after the local cast; if the
+        -- local path already played this shot, do not stack a second sound
+        local dupe = fromServer and HIT.localPlayer == plr and now - (HIT.localAt or 0) < 0.35
+        if not dupe and now - (HIT.lastSoundAt or 0) > 0.05 then
+            HIT.lastSoundAt = now
+            HIT.pendingSound = true
+        end
+    end
+    if not fromServer then HIT.localPlayer, HIT.localAt = plr, now end
+end
+
+function HIT.confirm(plr, char, kind)
+    if not plr or plr == LocalPlayer or not char then return end
+    local partName = kind == "head" and "Head" or kind == "body" and "Body" or tostring(kind or "Hit")
+    HIT.trigger(plr, char, partName, true)
+end
+
+-- Server-confirmed hits. Signature from CombatClient:
+-- Combat("hit", victim, dmg, pos, kind, shooter, dmg, headshot, killed)
+task.spawn(function()
+    local rs = game:GetService("ReplicatedStorage")
+    local combat
+    for _ = 1, 30 do
+        local weapons = rs:FindFirstChild("RobRushWeapons")
+        combat = weapons and weapons:FindFirstChild("Combat")
+        if combat then break end
+        task.wait(2)
+    end
+    if not combat then DIAG.hitRemote = "missing"; return end
+    DIAG.hitRemote = "ok"
+    local prev = GENV.__ZEX_HIT_CONN
+    if prev then pcall(function() prev:Disconnect() end) end
+    GENV.__ZEX_HIT_CONN = combat.OnClientEvent:Connect(function(action, victim, _, pos, kind, shooter)
+        if action ~= "hit" then return end
+        DIAG.hitPackets = (DIAG.hitPackets or 0) + 1
+        local me = LocalPlayer
+        if shooter ~= me and shooter ~= me.Character then return end
+        local plr, char
+        if typeof(victim) == "Instance" then
+            if victim:IsA("Player") then
+                plr, char = victim, victim.Character
+            else
+                char = victim
+                plr = Players:GetPlayerFromCharacter(char)
+            end
+        end
+        if not (plr and char and plr ~= me) then return end
+        DIAG.hitServer = (DIAG.hitServer or 0) + 1
+        HIT.confirm(plr, char, kind)
+    end)
+end)
+
+local HIT_SOUND_IDS = { Moan = "rbxassetid://88331196455842" }
+-- Round-robin pool so rapid hits layer instead of cutting the previous sound.
+HIT.sounds = {}
+HIT.soundNext = 0
+do
+    for i = 1, 16 do
+        local snd = Instance.new("Sound")
+        snd.Name = "ZEX_HitSound" .. i
+        snd.SoundId = HIT_SOUND_IDS[CFG.HitSoundChoice] or HIT_SOUND_IDS.Moan
+        snd.Volume = math.clamp(tonumber(CFG.HitSoundVolume) or 0.5, 0, 1)
+        snd.Parent = SoundService
+        HIT.sounds[i] = snd
+    end
+    pcall(function() SoundService:PreloadAsync(HIT.sounds) end)
+end
+
+function HIT.playSound()
+    local pool = HIT.sounds
+    if #pool == 0 then return end
+    HIT.soundNext = (HIT.soundNext % #pool) + 1
+    local snd = pool[HIT.soundNext]
+    -- SoundId is set once at creation / by setSound. Reassigning it per hit
+    -- forces an asset reload and can swallow quick shots.
+    snd.Volume = math.clamp(tonumber(CFG.HitSoundVolume) or 0.5, 0, 1)
+    snd.TimePosition = 0
+    pcall(function() snd:Play() end)
+end
+
+function HIT.setSound(id)
+    for i = 1, #HIT.sounds do HIT.sounds[i].SoundId = id end
+end
+
+function HIT.setVolume(v)
+    for i = 1, #HIT.sounds do HIT.sounds[i].Volume = v end
+end
 
 local function hitEnsureMarker()
     if HIT.marker then return HIT.marker end
@@ -2938,17 +3079,188 @@ function HIT.step(dt)
         if HIT.lastC1 ~= CFG.HitOverlayColor1 or HIT.lastC2 ~= CFG.HitOverlayColor2 then HIT.lastC1, HIT.lastC2 = CFG.HitOverlayColor1, CFG.HitOverlayColor2; HIT.overlayGrad.Color = ColorSequence.new(CFG.HitOverlayColor1, CFG.HitOverlayColor2) end
         ov.Visible = true
     elseif ov and ov.Visible then ov.Visible = false end
-    for plr, until_ in pairs(HIT.chams) do
-        local hl = HIT.hl[plr]; local char = (CFG.HitChams and now < until_) and getChar(plr) or nil
-        if not char then HIT.chams[plr] = nil; if hl then hl.Enabled = false; pcall(function() hl:Destroy() end); HIT.hl[plr] = nil end
-        else if not hl or not hl.Parent then hl = Instance.new("Highlight"); hl.Name = "ZEX_HitChams"; hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; hl.Parent = Workspace; HIT.hl[plr] = hl end; if hl.Adornee ~= char then hl.Adornee = char end; setColor(hl, "FillColor", CFG.HitChamsColor); setColor(hl, "OutlineColor", CFG.HitChamsColor); local alpha = math.clamp(tonumber(CFG.HitChamsTransparency) or 0.35, 0, 1); local outlineOnly = CFG.HitChamsMaterial == "Outline"; local fillA = outlineOnly and 1 or alpha; local lineA = outlineOnly and alpha or 0.1; if hl.FillTransparency ~= fillA then hl.FillTransparency = fillA end; if hl.OutlineTransparency ~= lineA then hl.OutlineTransparency = lineA end; setEnabled(hl, true) end end
-    if HIT.pendingNotify then local pending = HIT.pendingNotify; HIT.pendingNotify = nil; local text = pending; if type(pending) ~= "string" then local name = HIT.player and HIT.player.Name or "Hit"; if CFG.HitNotifyCustom then text = tostring(CFG.HitNotifyTemplate or ""); text = text:gsub("{name}", name); text = text:gsub("{part}", tostring(HIT.part or "hit")); if text:find("{weapon}", 1, true) then local weapon = HIT.char and HIT.char:GetAttribute("Weapon") or nil; text = text:gsub("{weapon}", tostring(weapon or "Unknown")) end else text = string.format("%s Â· %s", name, tostring(HIT.part or "hit")) end end; Library:Notify({Title = "Hit", Description = text, Time = 2.5}) end
-    if HIT.pendingSound then HIT.pendingSound = false; if HIT_SOUND then HIT_SOUND.SoundId = HIT_SOUND_IDS[CFG.HitSoundChoice] or HIT_SOUND_IDS.Slash; HIT_SOUND.Volume = math.clamp(tonumber(CFG.HitSoundVolume) or 0.5, 0, 1); pcall(function() HIT_SOUND:Play() end) end end
+    if HIT.pendingSound then HIT.pendingSound = false; HIT.playSound() end
     DIAG.hitAt = HIT.at > 0 and os.clock() - HIT.at or nil; DIAG.hitPlayer = HIT.player and HIT.player.Name or nil
 end
 
-function HIT.preview() HIT.at = os.clock(); HIT.pendingNotify = CFG.HitNotifyCustom and tostring(CFG.HitNotifyTemplate or "Hit {name} Â· {part}") or "Preview Â· RRHitHead"; HIT.pendingSound = true end
-function HIT.testSound() if HIT_SOUND then HIT_SOUND.SoundId = HIT_SOUND_IDS[CFG.HitSoundChoice] or HIT_SOUND_IDS.Slash; HIT_SOUND.Volume = math.clamp(tonumber(CFG.HitSoundVolume) or 0.5, 0, 1); pcall(function() HIT_SOUND:Play() end) end end
+function HIT.preview() HIT.at = os.clock(); HIT.pendingSound = true end
+function HIT.testSound() HIT.playSound() end
+
+-- ============================================================
+-- RAINBOW GUNS
+-- ============================================================
+-- The equipped gun is a client-side clone inside
+-- workspace.CurrentCamera.RRWeaponVisuals, named after your character. It is
+-- rebuilt on every weapon switch, so the step re-detects the model each frame.
+local GUN = { model = nil, saved = {}, hue = 0 }
+GENV.__ZEX_GUN = GUN
+
+function GUN.visual()
+    local cam = workspace.CurrentCamera
+    local char = LocalPlayer.Character
+    local names = {}
+    if char then names[#names + 1] = char.Name end
+    names[#names + 1] = LocalPlayer.Name
+    names[#names + 1] = LocalPlayer.DisplayName
+
+    -- the container is created under CurrentCamera at load; if the game swaps
+    -- cameras on respawn it can stay under the old one, so fall back to a
+    -- global search and cache the folder
+    local folder = GUN.folder
+    if not (folder and folder.Parent) then
+        folder = cam and cam:FindFirstChild("RRWeaponVisuals")
+        if not folder then folder = workspace:FindFirstChild("RRWeaponVisuals", true) end
+        GUN.folder = folder
+    end
+
+    if folder then
+        for _, nm in ipairs(names) do
+            local m = folder:FindFirstChild(nm)
+            if m and m:IsA("Model") then return m end
+        end
+        local lower = {}
+        for _, nm in ipairs(names) do lower[#lower + 1] = string.lower(nm) end
+        for _, c in ipairs(folder:GetChildren()) do
+            if c:IsA("Model") then
+                local ln = string.lower(c.Name)
+                for _, nm in ipairs(lower) do
+                    if string.find(ln, nm, 1, true) then return c end
+                end
+            end
+        end
+        -- proximity: our container sits on our right hand
+        local now = os.clock()
+        if now - (GUN.scanAt or 0) > 0.5 then
+            GUN.scanAt = now
+            local ref
+            if char then
+                local joint = char:FindFirstChild("R_arm_3_jnt", true)
+                if joint and joint:IsA("Motor6D") and joint.Part1 then ref = joint.Part1.Position end
+                if not ref then
+                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                    ref = hrp and hrp.Position
+                end
+            end
+            if ref then
+                local best, bestD
+                for _, c in ipairs(folder:GetChildren()) do
+                    if c:IsA("Model") then
+                        for _, p in ipairs(c:GetChildren()) do
+                            if p:IsA("BasePart") then
+                                local d = (p.Position - ref).Magnitude
+                                if d < (bestD or 14) then best, bestD = c, d end
+                                break
+                            end
+                        end
+                    end
+                end
+                GUN.byHand = best
+            end
+        end
+        if GUN.byHand and GUN.byHand.Parent then return GUN.byHand end
+    end
+
+    -- some builds mount the weapon as a real Tool in the character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then return tool end
+    return nil
+end
+
+function GUN.restore()
+    for part, rec in pairs(GUN.saved) do
+        if part.Parent then
+            part.Color = rec.c
+            part.Material = rec.m
+            if rec.texture then part.TextureID = rec.texture end
+            for _, sa in ipairs(rec.sa) do
+                if sa.inst.Parent then sa.inst.Color = sa.c end
+            end
+        end
+    end
+    GUN.saved = {}
+    GUN.model = nil
+    if GUN.hl then pcall(function() GUN.hl:Destroy() end); GUN.hl = nil end
+end
+
+function GUN.step(dt)
+    if not CFG.GunRainbow then
+        if GUN.model then GUN.restore() end
+        return
+    end
+    local model = GUN.visual()
+    if model ~= GUN.model then
+        GUN.restore()
+        GUN.model = model
+    end
+    GUN.found = model ~= nil
+    GUN.modelName = model and model.Name or nil
+    if not model then return end
+
+    local speed = math.clamp(tonumber(CFG.GunRainbowSpeed) or 1, 0.1, 5)
+    GUN.hue = (GUN.hue + dt * 60 * speed) % 360
+    local sat = math.clamp(tonumber(CFG.GunRainbowSat) or 0.85, 0, 1)
+    local val = math.clamp(tonumber(CFG.GunRainbowVal) or 1, 0, 1)
+    local style = CFG.GunRainbowStyle or "Chroma"
+    local neon = CFG.GunRainbowNeon ~= false
+    local i = 0
+
+    for _, p in ipairs(model:GetDescendants()) do
+        if p:IsA("BasePart") then
+            local rec = GUN.saved[p]
+            if not rec then
+                rec = { c = p.Color, m = p.Material, sa = {} }
+                -- SurfaceAppearance overrides Part.Color on textured MeshParts
+                for _, d in ipairs(p:GetChildren()) do
+                    if d:IsA("SurfaceAppearance") then
+                        rec.sa[#rec.sa + 1] = { inst = d, c = d.Color }
+                    end
+                end
+                -- a bare TextureID also hides Part.Color; drop it while rainbow
+                if #rec.sa == 0 and p:IsA("MeshPart") and p.TextureID ~= "" then
+                    rec.texture = p.TextureID
+                    p.TextureID = ""
+                end
+                GUN.saved[p] = rec
+            end
+            local hue = GUN.hue
+            local v = val
+            if style == "Split" then
+                hue = (GUN.hue + i * 37) % 360
+            elseif style == "Pulse" then
+                v = val * (0.78 + 0.22 * math.sin(os.clock() * speed * 4))
+            else
+                hue = (GUN.hue + i * 14) % 360
+            end
+            i = i + 1
+            local col = Color3.fromHSV(hue / 360, sat, v)
+            p.Color = col
+            p.Material = neon and Enum.Material.Neon or rec.m
+            for k = 1, #rec.sa do rec.sa[k].inst.Color = col end
+        end
+    end
+    GUN.parts = i
+
+    -- aura: guarantees a visible rainbow even on fully textured parts
+    local hl = GUN.hl
+    if CFG.GunRainbowAura ~= false then
+        if not hl or not hl.Parent then
+            hl = Instance.new("Highlight")
+            hl.Name = "ZEX_GunRainbow"
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.FillTransparency = 0.62
+            hl.OutlineTransparency = 0
+            hl.Parent = model
+            GUN.hl = hl
+        end
+        if hl.Adornee ~= model then hl.Adornee = model end
+        local aura = Color3.fromHSV((GUN.hue % 360) / 360, sat, 1)
+        hl.FillColor = aura
+        hl.OutlineColor = aura
+    elseif hl then
+        pcall(function() hl:Destroy() end)
+        GUN.hl = nil
+    end
+end
 
 -- ============================================================
 -- SELF CHAMS
@@ -3572,7 +3884,7 @@ do
     end
 
     -- ---------- VEHICLES ----------
-    VEH = { base = setmetatable({}, { __mode = "k" }), orig = nil, seat = nil, lastHud = 0, hudLabel = nil, freeze = nil, promptConn = nil }
+    VEH = { base = setmetatable({}, { __mode = "k" }), orig = nil, seat = nil, lastHud = 0, hudLabel = nil, freeze = nil, promptConn = nil, paint = { model = nil, saved = {}, at = 0 } }
 
     local CarPhysicsMod = nil
     pcall(function()
@@ -3600,6 +3912,138 @@ do
     local function vehChassis(seat)
         local car = seat and seat:FindFirstAncestorOfClass("Model")
         return car and car:FindFirstChild("Chassis")
+    end
+
+    -- Car paint. Originals are stored per model name + part name in a table
+    -- that survives script re-execution, so a re-run over an already painted
+    -- car still restores the factory values instead of saving the paint.
+    VEH.PAINT_SKIP = { "wheel", "tyre", "tire", "rim", "brake", "disc", "caliper", "suspension", "spring", "shock", "glass", "window", "windshield", "light", "lamp", "mirror", "plate", "grill", "grille", "badge", "logo", "seat", "steer", "interior", "exhaust", "siren" }
+    VEH.PAINT_ORIG = GENV.__ZEX_CAR_PAINT or {}
+    GENV.__ZEX_CAR_PAINT = VEH.PAINT_ORIG
+
+    function VEH.paintPartOK(part)
+        local name = string.lower(part.Name)
+        for _, key in ipairs(VEH.PAINT_SKIP) do
+            if string.find(name, key, 1, true) then return false end
+        end
+        return true
+    end
+
+    function VEH.paintSave(part, model)
+        local saved = VEH.paint.saved
+        local got = saved[part]
+        if got then return got end
+        local byModel = VEH.PAINT_ORIG[model.Name]
+        if not byModel then byModel = {}; VEH.PAINT_ORIG[model.Name] = byModel end
+        local orig = byModel[part.Name]
+        if not orig then
+            orig = { c = part.Color, m = part.Material, t = part.Transparency, r = part.Reflectance }
+            byModel[part.Name] = orig
+        end
+        local rec = { c = orig.c, m = orig.m, t = orig.t, r = orig.r, painted = false }
+        saved[part] = rec
+        return rec
+    end
+
+    function VEH.paintGlowOff()
+        local g = VEH.paint.glow
+        if not g then return end
+        for _, l in ipairs(g.lights or {}) do pcall(function() l:Destroy() end) end
+        VEH.paint.glow = nil
+    end
+
+    function VEH.paintRestorePart(part, rec)
+        pcall(function()
+            part.Color = rec.c
+            part.Material = rec.m
+            part.Transparency = rec.t
+            part.Reflectance = rec.r
+        end)
+    end
+
+    function VEH.paintClear()
+        local saved = VEH.paint.saved
+        for part, rec in pairs(saved) do
+            VEH.paintRestorePart(part, rec)
+        end
+        VEH.paint.saved = {}
+        -- also undo paint left by a previous execution: originals live in GENV
+        local model = VEH.paint.model or (vehLocalModel and vehLocalModel())
+        local byModel = model and VEH.PAINT_ORIG[model.Name]
+        if model and byModel then
+            for _, p in ipairs(model:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    local orig = byModel[p.Name]
+                    if orig then VEH.paintRestorePart(p, orig) end
+                end
+            end
+        end
+        VEH.paintGlowOff()
+        VEH.paint.model = nil
+    end
+
+    function VEH.paintGlow(model, color, intensity)
+        local g = VEH.paint.glow
+        if not g or (g.model ~= model) then
+            VEH.paintGlowOff()
+            g = { lights = {}, model = model }
+            local host = model:FindFirstChild("Chassis")
+            if not (host and host:IsA("BasePart")) then host = model.PrimaryPart end
+            if host then
+                for i = 1, 2 do
+                    local l = Instance.new("PointLight")
+                    l.Name = "ZEX_CarPaintLight" .. i
+                    l.Range = 16
+                    l.Shadows = false
+                    l.Color = color
+                    l.Brightness = tonumber(intensity) or 2
+                    l.Parent = host
+                    g.lights[#g.lights + 1] = l
+                end
+            end
+            VEH.paint.glow = g
+        end
+        g.color = color
+        g.base = math.clamp(tonumber(intensity) or 2, 0, 5)
+    end
+
+    function VEH.paintApply(model)
+        if not model then return end
+        local color = CFG.VehPaintColor or Color3.new(1, 1, 1)
+        local mode = CFG.VehPaintMode or "Body"
+        local style = CFG.VehPaintStyle or "Solid"
+        local alpha = math.clamp(tonumber(CFG.VehPaintTransparency) or 0, 0, 1)
+        local refl = math.clamp(tonumber(CFG.VehPaintReflectance) or 0, 0, 1)
+        local mat
+        if style == "Chrome" then mat, refl = Enum.Material.Foil, 1
+        elseif style == "Metallic" then mat, refl = Enum.Material.Metallic, math.max(refl, 0.45)
+        elseif style == "Neon" or style == "Glow" then mat, refl = Enum.Material.Neon, 0
+        else mat = Enum.Material.SmoothPlastic end
+
+        for _, p in ipairs(model:GetDescendants()) do
+            if p:IsA("BasePart") then
+                local rec = VEH.paintSave(p, model)
+                local plain = (rec.t or 0) < 1
+                local body = (mode == "Full Car") or (VEH.paintPartOK(p) and (rec.t or 0) < 0.5)
+                if plain and body then
+                    rec.painted = true
+                    p.Color = color
+                    p.Material = mat
+                    -- blend, not max: alpha 0 always returns the factory value
+                    p.Transparency = (rec.t or 0) + (1 - (rec.t or 0)) * alpha
+                    p.Reflectance = refl
+                elseif rec.painted then
+                    rec.painted = false
+                    VEH.paintRestorePart(p, rec)
+                end
+            end
+        end
+
+        if style == "Glow" or style == "Neon" then
+            VEH.paintGlow(model, color, CFG.VehPaintGlow)
+        else
+            VEH.paintGlowOff()
+        end
     end
 
     -- Safe exit: brake the car, do not anchor it. Anchoring broke re-entry, so
@@ -3732,6 +4176,7 @@ do
     vehInstall()
 
     function VEH.step(dt)
+        local now = os.clock()
         local seat, hum = vehSeat()
         local car = seat and seat:FindFirstAncestorOfClass("Model")
         local chassis = car and car:FindFirstChild("Chassis")
@@ -3790,6 +4235,40 @@ do
                 VEH.freeze = nil
             end
         end
+
+        -- paint follows the car you entered and stays on it after you get out
+        local paint = VEH.paint
+        if not CFG.VehPaint then
+            if paint.model then VEH.paintClear() end
+        else
+            if car and car ~= paint.model then
+                VEH.paintClear()
+                paint.model = car
+                paint.at = 0
+            end
+            local target = paint.model
+            if target and not target.Parent then
+                VEH.paintClear()
+                target = nil
+            end
+            if target and now - (paint.at or 0) > 0.25 then
+                paint.at = now
+                pcall(VEH.paintApply, target)
+            end
+        end
+
+        -- neon pulse: brightness rides a slow sine so the underglow breathes
+        local g = paint.glow
+        if g and g.lights then
+            local base = (g.base or 0) * (0.82 + 0.18 * math.sin(now * 5))
+            for i = 1, #g.lights do
+                local l = g.lights[i]
+                if l.Parent then
+                    l.Brightness = base
+                    l.Color = g.color or CFG.VehPaintColor
+                end
+            end
+        end
     end
 
     local function vehTrimName(name)
@@ -3846,6 +4325,10 @@ do
         end
         pcall(function() ContextActionService:UnbindAction("ZexSafeExit") end)
         if VEH.promptConn then pcall(function() VEH.promptConn:Disconnect() end); VEH.promptConn = nil end
+        if VEH.paint then
+            pcall(VEH.paintClear)
+            VEH.paint = { model = nil, saved = {}, at = 0 }
+        end
         VEH.exitBound = nil
         VEH.orig = nil
         VEH.seat = nil
@@ -3915,6 +4398,7 @@ local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
     spinStep(dt)
     updateFovCircle()
     HIT.step(dt)
+    GUN.step(dt)
     selfChamsStep()
     lightApply()
     postApply()
@@ -3950,14 +4434,16 @@ Library:OnUnload(function()
     if SELF.hl then pcall(function() SELF.hl:Destroy() end); SELF.hl = nil end
     if HIT.marker then for i = 1, #HIT.marker do pcall(function() HIT.marker[i]:Destroy() end) end; HIT.marker = nil end
     if HIT.overlay then pcall(function() HIT.overlay:Destroy() end); HIT.overlay, HIT.overlayGrad = nil, nil end
-    for plr, hl in pairs(HIT.hl) do pcall(function() hl:Destroy() end) end; HIT.hl = {}
-    if HIT_SOUND then pcall(function() HIT_SOUND:Destroy() end); HIT_SOUND = nil end
+    for i = 1, #HIT.sounds do pcall(function() HIT.sounds[i]:Destroy() end) end
+    HIT.sounds = {}
+    pcall(GUN.restore)
     if BULLET.destroy then BULLET.destroy() end
     if ESP_GUI then pcall(function() ESP_GUI:Destroy() end); ESP_GUI = nil end
     if OVERLAY_GUI then pcall(function() OVERLAY_GUI:Destroy() end); OVERLAY_GUI = nil end
     if ESP_RENDER_CONN then pcall(function() ESP_RENDER_CONN:Disconnect() end); ESP_RENDER_CONN = nil end
     if GENV.__ZEX_LOOT_CONN then pcall(function() GENV.__ZEX_LOOT_CONN:Disconnect() end); GENV.__ZEX_LOOT_CONN = nil end
     if GENV.__ZEX_STEAL_CONN then pcall(function() GENV.__ZEX_STEAL_CONN:Disconnect() end); GENV.__ZEX_STEAL_CONN = nil end
+    if GENV.__ZEX_HIT_CONN then pcall(function() GENV.__ZEX_HIT_CONN:Disconnect() end); GENV.__ZEX_HIT_CONN = nil end
     for _, sg in ipairs(((gethui and gethui()) or CoreGui):GetChildren()) do
         if sg:IsA("ScreenGui") and sg.Name == "ZEX_LOOT_ESP" then pcall(function() sg:Destroy() end) end
     end
@@ -4192,24 +4678,16 @@ TracerSec:AddLabel("Color"):AddColorPicker("TracerColor", { Default = CFG.Tracer
 local HitSec = Tabs.Visuals:AddRightGroupbox("Hit Feedback")
 HitSec:AddToggle("Hitmarker", { Text = "Hitmarker", Default = CFG.Hitmarker, Callback = function(v) CFG.Hitmarker = v end })
 HitSec:AddToggle("HitOverlay", { Text = "Hit Overlay", Default = CFG.HitOverlay, Callback = function(v) CFG.HitOverlay = v end })
-HitSec:AddToggle("HitNotify", { Text = "Hit Notify", Default = CFG.HitNotify, Callback = function(v) CFG.HitNotify = v end })
-HitSec:AddToggle("HitNotifyCustom", { Text = "Custom Template", Default = CFG.HitNotifyCustom, Callback = function(v) CFG.HitNotifyCustom = v end })
-HitSec:AddInput("HitNotifyTemplate", { Text = "Template", Default = CFG.HitNotifyTemplate, Placeholder = "{name} Â· {part}", Callback = function(v) CFG.HitNotifyTemplate = v end })
 HitSec:AddSlider("HitOverlayLife", { Text = "Overlay Life", Default = CFG.HitOverlayLife, Min = 0.1, Max = 3, Rounding = 2, Callback = function(v) CFG.HitOverlayLife = v end })
 HitSec:AddSlider("HitOverlayTransparency", { Text = "Overlay Transparency", Default = CFG.HitOverlayTransparency, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.HitOverlayTransparency = v end })
 HitSec:AddSlider("HitOverlaySize", { Text = "Overlay Size", Default = CFG.HitOverlaySize, Min = 20, Max = 600, Rounding = 0, Callback = function(v) CFG.HitOverlaySize = v end })
 HitSec:AddSlider("HitOverlayFadeIn", { Text = "Fade In", Default = CFG.HitOverlayFadeIn, Min = 0.001, Max = 1, Rounding = 3, Callback = function(v) CFG.HitOverlayFadeIn = v end })
 HitSec:AddSlider("HitOverlayFadeOut", { Text = "Fade Out", Default = CFG.HitOverlayFadeOut, Min = 0.001, Max = 1, Rounding = 3, Callback = function(v) CFG.HitOverlayFadeOut = v end })
-HitSec:AddToggle("HitChams", { Text = "Hit Chams", Default = CFG.HitChams, Callback = function(v) CFG.HitChams = v end })
-HitSec:AddSlider("HitChamsDuration", { Text = "Chams Duration", Default = CFG.HitChamsDuration, Min = 0.1, Max = 3, Rounding = 1, Callback = function(v) CFG.HitChamsDuration = v end })
-HitSec:AddSlider("HitChamsTransparency", { Text = "Chams Transparency", Default = CFG.HitChamsTransparency, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.HitChamsTransparency = v end })
-HitSec:AddDropdown("HitChamsMaterial", { Text = "Chams Material", Values = { "Flat", "Outline" }, Default = 1, Callback = function(v) CFG.HitChamsMaterial = v end })
-HitSec:AddLabel("Chams Color"):AddColorPicker("HitChamsColor", { Default = CFG.HitChamsColor, Title = "Chams Color", Callback = function(v) CFG.HitChamsColor = v end })
 HitSec:AddLabel("Overlay Color 1"):AddColorPicker("HitOverlayColor1", { Default = CFG.HitOverlayColor1, Title = "Overlay Color 1", Callback = function(v) CFG.HitOverlayColor1 = v end })
 HitSec:AddLabel("Overlay Color 2"):AddColorPicker("HitOverlayColor2", { Default = CFG.HitOverlayColor2, Title = "Overlay Color 2", Callback = function(v) CFG.HitOverlayColor2 = v end })
 HitSec:AddToggle("HitSound", { Text = "Hit Sound", Default = CFG.HitSound, Callback = function(v) CFG.HitSound = v end })
-HitSec:AddDropdown("HitSoundChoice", { Text = "Sound", Values = { "Slash", "Lunge", "Swoosh", "Punch" }, Default = 1, Callback = function(v) CFG.HitSoundChoice = v; if HIT_SOUND then HIT_SOUND.SoundId = HIT_SOUND_IDS[v] or HIT_SOUND_IDS.Slash end end })
-HitSec:AddSlider("HitSoundVolume", { Text = "Volume", Default = CFG.HitSoundVolume, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.HitSoundVolume = v; if HIT_SOUND then HIT_SOUND.Volume = v end end })
+HitSec:AddDropdown("HitSoundChoice", { Text = "Sound", Values = { "Moan" }, Default = 1, Callback = function(v) CFG.HitSoundChoice = v; HIT.setSound(HIT_SOUND_IDS[v] or HIT_SOUND_IDS.Moan) end })
+HitSec:AddSlider("HitSoundVolume", { Text = "Volume", Default = CFG.HitSoundVolume, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.HitSoundVolume = v; HIT.setVolume(v) end })
 HitSec:AddButton("Test Sound", function() HIT.testSound() end)
 HitSec:AddButton("Preview Hit", function() HIT.preview() end)
 
@@ -4242,6 +4720,20 @@ local MoveSec = Tabs.Player:AddLeftGroupbox("Movement")
 MoveSec:AddToggle("WalkSpeedEnabled", { Text = "WalkSpeed", Default = CFG.WalkSpeedEnabled, Callback = function(v) CFG.WalkSpeedEnabled = v; cfgSave() end })
 MoveSec:AddSlider("WalkSpeed", { Text = "Extra Speed", Default = CFG.WalkSpeed, Min = 0, Max = 6, Rounding = 1, Callback = function(v) CFG.WalkSpeed = v; cfgSave() end })
 MoveSec:AddToggle("AntiRagdoll", { Text = "Anti Ragdoll", Default = CFG.AntiRagdoll, Callback = function(v) CFG.AntiRagdoll = v; cfgSave() end })
+do
+    local NoClipSec = Tabs.Player:AddRightGroupbox("No Clip")
+    NoClipSec:AddToggle("NoClipPlayer", { Text = "No Clip (RISKY)", Default = CFG.NoClipPlayer, Callback = function(v) CFG.NoClipPlayer = v; cfgSave() end })
+
+    if GENV.__ZEX_NOCLIP_CONN then pcall(function() GENV.__ZEX_NOCLIP_CONN:Disconnect() end) end
+    GENV.__ZEX_NOCLIP_CONN = RunService.Stepped:Connect(function()
+        local char = LocalPlayer.Character
+        if CFG.NoClipPlayer and char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+            end
+        end
+    end)
+end
 do
     if GENV.__ZEX_WS_CONN then pcall(function() GENV.__ZEX_WS_CONN:Disconnect() end) end
     GENV.__ZEX_WS_CONN = RunService.Heartbeat:Connect(function(dt)
@@ -4287,6 +4779,22 @@ VehSec:AddSlider("VehGrip", { Text = "Car Grip x", Default = CFG.VehGrip, Min = 
 VehSec:AddToggle("VehFastReverse", { Text = "Fast Reverse", Default = CFG.VehFastReverse, Callback = function(v) CFG.VehFastReverse = v end })
 VehSec:AddToggle("VehSafeExit", { Text = "Safe Car Exit", Default = CFG.VehSafeExit, Callback = function(v) CFG.VehSafeExit = v end })
 VEH.hudLabel = VehSec:AddLabel({ Text = "Car: none", DoesWrap = true, Size = 13 })
+
+do
+    local PaintSec = Tabs.Vehicles:AddRightGroupbox("Car Paint")
+    PaintSec:AddToggle("VehPaint", { Text = "Paint My Car", Default = CFG.VehPaint, Callback = function(v) CFG.VehPaint = v end })
+    PaintSec:AddDropdown("VehPaintMode", { Text = "Coverage", Values = { "Body", "Full Car" }, Default = 1, Callback = function(v) CFG.VehPaintMode = v end })
+    PaintSec:AddDropdown("VehPaintStyle", { Text = "Style", Values = { "Solid", "Neon", "Glow", "Metallic", "Chrome" }, Default = 1, Callback = function(v) CFG.VehPaintStyle = v end })
+    PaintSec:AddLabel("Car Color"):AddColorPicker("VehPaintColor", { Default = CFG.VehPaintColor, Title = "Car Color", Callback = function(v) CFG.VehPaintColor = v end })
+    PaintSec:AddSlider("VehPaintGlow", { Text = "Glow Intensity", Default = CFG.VehPaintGlow, Min = 0, Max = 5, Rounding = 1, Callback = function(v) CFG.VehPaintGlow = v end })
+    PaintSec:AddSlider("VehPaintTransparency", { Text = "Transparency", Default = CFG.VehPaintTransparency, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.VehPaintTransparency = v end })
+    PaintSec:AddSlider("VehPaintReflectance", { Text = "Reflectance", Default = CFG.VehPaintReflectance, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.VehPaintReflectance = v end })
+    PaintSec:AddButton("Reset Paint", function()
+        CFG.VehPaint = false
+        pcall(VEH.paintClear)
+        pcall(function() if Toggles.VehPaint then Toggles.VehPaint:SetValue(false) end end)
+    end)
+end
 
 -- ============================================================
 -- WORLD TAB
@@ -4998,6 +5506,7 @@ end
 
 return LootESP
 end)()
+
 GENV.__ZEX_LOOT = LootESP.attach({ Library = Library, Tabs = Tabs, CFG = CFG, LocalPlayer = LocalPlayer })
 
 -- ============================================================
@@ -5484,6 +5993,411 @@ if CFG.AvatarSkinOn then task.defer(function() API.apply(true, selected) end) en
 end
 
 -- ============================================================
+-- LIVE INVENTORY PANEL (SHOW PLAYER BAG)
+-- ============================================================
+do
+    local function mountBagPanel()
+    local BagSec = Tabs.Extra:AddRightGroupbox("Player Bag")
+    BagSec:AddToggle("BagPanel", {
+        Text = "Live Inventory Panel",
+        Default = CFG.BagPanel,
+        Callback = function(v) CFG.BagPanel = v; cfgSave() end,
+    })
+    BagSec:AddDropdown("BagPanelMode", {
+        Text = "Panel Shows",
+        Values = { "Carried", "Stash" },
+        Default = 1,
+        Callback = function(v) CFG.BagPanelMode = v; cfgSave() end,
+    })
+    BagSec:AddSlider("BagHoverRadius", {
+        Text = "Cursor Radius (px)",
+        Default = CFG.BagHoverRadius,
+        Min = 40, Max = 400, Rounding = 0,
+        Tooltip = "How close the cursor has to be to a player's head to select them",
+        Callback = function(v) CFG.BagHoverRadius = v; cfgSave() end,
+    })
+    BagSec:AddToggle("BagHoldLast", {
+        Text = "Keep Last Target",
+        Default = CFG.BagHoldLast,
+        Tooltip = "Keep showing the last hovered player for a few seconds after the cursor leaves",
+        Callback = function(v) CFG.BagHoldLast = v; cfgSave() end,
+    })
+    BagSec:AddSlider("BagHoldTime", {
+        Text = "Keep Last (s)",
+        Default = CFG.BagHoldTime,
+        Min = 1, Max = 15, Rounding = 1,
+        Callback = function(v) CFG.BagHoldTime = v; cfgSave() end,
+    })
+
+    local RARITY_COL = {
+        [1] = Color3.fromRGB(130, 135, 145),
+        [2] = Color3.fromRGB(76, 209, 100),
+        [3] = Color3.fromRGB(64, 156, 255),
+        [4] = Color3.fromRGB(186, 85, 255),
+        [5] = Color3.fromRGB(255, 196, 48),
+    }
+
+    local function fmtMoney(n)
+        local s = tostring(math.floor(tonumber(n) or 0))
+        return "$" .. s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    end
+
+    local function parseSlots(str, out)
+        if type(str) ~= "string" or str == "" then return 0 end
+        local val = 0
+        for token in str:gmatch("[^,]+") do
+            if token ~= "" then
+                local id, cnt = token:match("^([^%*]+)%*(%d+)$")
+                id = id or token
+                cnt = tonumber(cnt) or 1
+                local def = ESP_LOOT and ESP_LOOT.ITEMS and ESP_LOOT.ITEMS[id]
+                local lowId = tostring(id):lower()
+                local stackable = def and (def.stackable == true or (tonumber(def.maxStack) or 1) > 1 or lowId:find("ammo", 1, true) ~= nil or lowId:find("cash", 1, true) ~= nil or lowId:find("money", 1, true) ~= nil or lowId:find("dirty", 1, true) ~= nil)
+                if not stackable then cnt = 1 end
+                local itemVal = (def and tonumber(def.value) or 0) * cnt
+                val = val + itemVal
+                out[#out + 1] = {
+                    id = id,
+                    count = cnt,
+                    def = def,
+                    rarity = (def and tonumber(def.rarity)) or 1,
+                }
+            end
+        end
+        return val
+    end
+
+    local parent = (gethui and gethui()) or CoreGui
+    for _, sg in ipairs(parent:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Name == "ZEX_BAG_PANEL" then pcall(function() sg:Destroy() end) end
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ZEX_BAG_PANEL"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 1005
+    gui.Parent = parent
+
+    local panel = Instance.new("Frame")
+    panel.Name = "Panel"
+    panel.Position = UDim2.fromOffset(40, 260)
+    panel.Size = UDim2.fromOffset(292, 120)
+    panel.AutomaticSize = Enum.AutomaticSize.Y
+    panel.BackgroundColor3 = Color3.fromRGB(11, 13, 18)
+    panel.BackgroundTransparency = 0.16
+    panel.BorderSizePixel = 0
+    panel.Visible = false
+    panel.Parent = gui
+
+    local pCorner = Instance.new("UICorner"); pCorner.CornerRadius = UDim.new(0, 10); pCorner.Parent = panel
+    local pStroke = Instance.new("UIStroke"); pStroke.Thickness = 1; pStroke.Color = Color3.fromRGB(38, 43, 56); pStroke.Parent = panel
+    local pGrad = Instance.new("UIGradient")
+    pGrad.Color = ColorSequence.new(Color3.fromRGB(17, 20, 27), Color3.fromRGB(9, 11, 15))
+    pGrad.Rotation = 90
+    pGrad.Parent = panel
+    local pPad = Instance.new("UIPadding")
+    pPad.PaddingTop = UDim.new(0, 12); pPad.PaddingBottom = UDim.new(0, 12)
+    pPad.PaddingLeft = UDim.new(0, 12); pPad.PaddingRight = UDim.new(0, 12)
+    pPad.Parent = panel
+
+    local accent = Instance.new("Frame")
+    accent.Name = "Accent"
+    accent.Position = UDim2.fromOffset(12, -10)
+    accent.Size = UDim2.new(1, -24, 0, 2)
+    accent.BackgroundColor3 = Color3.fromRGB(70, 78, 98)
+    accent.BorderSizePixel = 0
+    accent.Parent = panel
+    local accentCorner = Instance.new("UICorner"); accentCorner.CornerRadius = UDim.new(1, 0); accentCorner.Parent = accent
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 42)
+    header.BackgroundTransparency = 1
+    header.Parent = panel
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Size = UDim2.new(0.66, 0, 0, 20)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 15
+    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+    nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    nameLbl.TextColor3 = Color3.fromRGB(231, 233, 240)
+    nameLbl.Text = ""
+    nameLbl.Parent = header
+
+    local moneyPill = Instance.new("Frame")
+    moneyPill.AnchorPoint = Vector2.new(1, 0)
+    moneyPill.Position = UDim2.new(1, 0, 0, 0)
+    moneyPill.Size = UDim2.new(0, 0, 0, 20)
+    moneyPill.AutomaticSize = Enum.AutomaticSize.X
+    moneyPill.BackgroundColor3 = Color3.fromRGB(20, 24, 32)
+    moneyPill.BorderSizePixel = 0
+    moneyPill.Parent = header
+
+    local mpCorner = Instance.new("UICorner"); mpCorner.CornerRadius = UDim.new(0, 6); mpCorner.Parent = moneyPill
+    local mpStroke = Instance.new("UIStroke"); mpStroke.Thickness = 1; mpStroke.Color = Color3.fromRGB(44, 51, 66); mpStroke.Parent = moneyPill
+    local mpPad = Instance.new("UIPadding")
+    mpPad.PaddingLeft = UDim.new(0, 8); mpPad.PaddingRight = UDim.new(0, 8)
+    mpPad.Parent = moneyPill
+
+    local totalLbl = Instance.new("TextLabel")
+    totalLbl.Size = UDim2.new(0, 0, 1, 0)
+    totalLbl.AutomaticSize = Enum.AutomaticSize.X
+    totalLbl.BackgroundTransparency = 1
+    totalLbl.Font = Enum.Font.GothamBold
+    totalLbl.TextSize = 12
+    totalLbl.TextXAlignment = Enum.TextXAlignment.Center
+    totalLbl.TextColor3 = Color3.fromRGB(255, 206, 84)
+    totalLbl.Text = "$0"
+    totalLbl.Parent = moneyPill
+
+    local subLbl = Instance.new("TextLabel")
+    subLbl.Position = UDim2.fromOffset(0, 21)
+    subLbl.Size = UDim2.new(1, 0, 0, 14)
+    subLbl.BackgroundTransparency = 1
+    subLbl.Font = Enum.Font.GothamMedium
+    subLbl.TextSize = 10
+    subLbl.TextXAlignment = Enum.TextXAlignment.Left
+    subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    subLbl.TextColor3 = Color3.fromRGB(138, 144, 160)
+    subLbl.Text = ""
+    subLbl.Parent = header
+
+    local divider = Instance.new("Frame")
+    divider.Position = UDim2.fromOffset(0, 44)
+    divider.Size = UDim2.new(1, 0, 0, 1)
+    divider.BackgroundColor3 = Color3.fromRGB(30, 35, 46)
+    divider.BorderSizePixel = 0
+    divider.Parent = panel
+
+    local emptyBox = Instance.new("Frame")
+    emptyBox.Position = UDim2.fromOffset(0, 52)
+    emptyBox.Size = UDim2.new(1, 0, 0, 62)
+    emptyBox.BackgroundTransparency = 1
+    emptyBox.Visible = false
+    emptyBox.Parent = panel
+
+    local emptyMark = Instance.new("Frame")
+    emptyMark.AnchorPoint = Vector2.new(0.5, 0)
+    emptyMark.Position = UDim2.new(0.5, 0, 0, 2)
+    emptyMark.Size = UDim2.fromOffset(18, 18)
+    emptyMark.BackgroundTransparency = 1
+    emptyMark.Parent = emptyBox
+
+    local emCorner = Instance.new("UICorner"); emCorner.CornerRadius = UDim.new(1, 0); emCorner.Parent = emptyMark
+    local emStroke = Instance.new("UIStroke"); emStroke.Thickness = 1; emStroke.Color = Color3.fromRGB(58, 65, 82); emStroke.Parent = emptyMark
+
+    local emDot = Instance.new("Frame")
+    emDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    emDot.Position = UDim2.fromScale(0.5, 0.5)
+    emDot.Size = UDim2.fromOffset(4, 4)
+    emDot.BackgroundColor3 = Color3.fromRGB(88, 96, 116)
+    emDot.BorderSizePixel = 0
+    emDot.Parent = emptyMark
+
+    local emDotCorner = Instance.new("UICorner"); emDotCorner.CornerRadius = UDim.new(1, 0); emDotCorner.Parent = emDot
+
+    local emptyTitle = Instance.new("TextLabel")
+    emptyTitle.Position = UDim2.fromOffset(0, 26)
+    emptyTitle.Size = UDim2.new(1, 0, 0, 16)
+    emptyTitle.BackgroundTransparency = 1
+    emptyTitle.Font = Enum.Font.GothamBold
+    emptyTitle.TextSize = 11
+    emptyTitle.TextColor3 = Color3.fromRGB(196, 201, 214)
+    emptyTitle.Text = "No player under cursor"
+    emptyTitle.Parent = emptyBox
+
+    local emptyHint = Instance.new("TextLabel")
+    emptyHint.Position = UDim2.fromOffset(0, 42)
+    emptyHint.Size = UDim2.new(1, 0, 0, 14)
+    emptyHint.BackgroundTransparency = 1
+    emptyHint.Font = Enum.Font.GothamMedium
+    emptyHint.TextSize = 10
+    emptyHint.TextColor3 = Color3.fromRGB(110, 117, 134)
+    emptyHint.Text = "Point your cursor at a player to inspect their bag"
+    emptyHint.Parent = emptyBox
+
+    local grid = Instance.new("Frame")
+    grid.Position = UDim2.fromOffset(0, 52)
+    grid.Size = UDim2.new(1, 0, 0, 0)
+    grid.AutomaticSize = Enum.AutomaticSize.Y
+    grid.BackgroundTransparency = 1
+    grid.Parent = panel
+
+    local gl = Instance.new("UIGridLayout")
+    gl.CellSize = UDim2.fromOffset(46, 46)
+    gl.CellPadding = UDim2.fromOffset(6, 6)
+    gl.SortOrder = Enum.SortOrder.LayoutOrder
+    gl.Parent = grid
+
+    -- Dragging on header
+    local dragging, dragStart, startPos = false, nil, nil
+    header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            dragStart = inp.Position
+            startPos = panel.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = inp.Position - dragStart
+            panel.Position = UDim2.fromOffset(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+
+    local slots = {}
+    local function getSlot(i)
+        if slots[i] then return slots[i] end
+        local f = Instance.new("Frame")
+        f.LayoutOrder = i
+        f.BackgroundColor3 = Color3.fromRGB(18, 22, 30)
+        f.BorderSizePixel = 0
+        f.Parent = grid
+        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 7); c.Parent = f
+        local s = Instance.new("UIStroke"); s.Thickness = 1; s.Color = RARITY_COL[1]; s.Parent = f
+        local img = Instance.new("ImageLabel")
+        img.AnchorPoint = Vector2.new(0.5, 0.5)
+        img.Position = UDim2.fromScale(0.5, 0.47)
+        img.Size = UDim2.fromScale(0.7, 0.7)
+        img.BackgroundTransparency = 1
+        img.ScaleType = Enum.ScaleType.Fit
+        img.Parent = f
+        local cnt = Instance.new("TextLabel")
+        cnt.AnchorPoint = Vector2.new(1, 1)
+        cnt.Position = UDim2.new(1, -3, 1, -2)
+        cnt.Size = UDim2.fromOffset(26, 11)
+        cnt.BackgroundTransparency = 1
+        cnt.Font = Enum.Font.GothamBold
+        cnt.TextSize = 9
+        cnt.TextXAlignment = Enum.TextXAlignment.Right
+        cnt.TextColor3 = Color3.fromRGB(226, 229, 236)
+        cnt.TextStrokeTransparency = 0.4
+        cnt.Parent = f
+        slots[i] = { frame = f, stroke = s, img = img, cnt = cnt }
+        return slots[i]
+    end
+
+    local function findHoveredPlayer()
+        local cam = currentCamera()
+        if not cam then return nil end
+        local cursor = UserInputService:GetMouseLocation()
+        local best, bestD = nil, tonumber(CFG.BagHoverRadius) or 120
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then
+                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local sp, on = w2s(hrp.Position)
+                    if sp and on then
+                        local d = (Vector2.new(sp.X, sp.Y) - cursor).Magnitude
+                        if d < bestD then best, bestD = p, d end
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    if GENV.__ZEX_BAG_CONN then pcall(function() GENV.__ZEX_BAG_CONN:Disconnect() end) end
+    local lastUpd = 0
+    local lastTarget, lastTargetAt = nil, 0
+    GENV.__ZEX_BAG_CONN = RunService.Heartbeat:Connect(function()
+        if not CFG.BagPanel then
+            if panel.Visible then panel.Visible = false end
+            return
+        end
+        local now = os.clock()
+        if now - lastUpd < 0.1 then return end
+        lastUpd = now
+
+        local target = findHoveredPlayer()
+        local stale = false
+        if not target and CFG.BagHoldLast and lastTarget and lastTarget.Parent
+            and (now - lastTargetAt) <= (tonumber(CFG.BagHoldTime) or 5) then
+            target = lastTarget
+            stale = true
+        end
+        if not target then
+            emptyBox.Visible = true
+            grid.Visible = false
+            moneyPill.Visible = false
+            accent.BackgroundColor3 = Color3.fromRGB(70, 78, 98)
+            nameLbl.Text = "PLAYER BAG"
+            nameLbl.TextColor3 = Color3.fromRGB(231, 233, 240)
+            totalLbl.Text = "$0"
+            subLbl.Text = ""
+            panel.Visible = true
+            return
+        end
+        lastTarget, lastTargetAt = target, now
+
+        local items = {}
+        local bagVal, gearVal = 0, 0
+        if CFG.BagPanelMode == "Stash" then
+            bagVal = parseSlots(target:GetAttribute("RRStore"), items)
+            for k = 2, 7 do
+                bagVal = bagVal + parseSlots(target:GetAttribute("LSStore" .. k), items)
+            end
+            bagVal = bagVal + parseSlots(target:GetAttribute("LSStore"), items)
+        else
+            bagVal = parseSlots(target:GetAttribute("RRInv"), items)
+            gearVal = parseSlots(target:GetAttribute("RRPockets"), items)
+        end
+
+        local cash = tonumber(target:GetAttribute("RRCash")) or 0
+        local role = roleOf(target)
+        emptyBox.Visible = false
+        grid.Visible = true
+        moneyPill.Visible = true
+        accent.BackgroundColor3 = roleColor(role)
+        nameLbl.Text = target.Name
+        nameLbl.TextColor3 = roleColor(role)
+        totalLbl.Text = fmtMoney(bagVal + gearVal)
+        subLbl.Text = string.format("%s · %d items · bag %s · cash %s", role, #items, fmtMoney(bagVal), fmtMoney(cash))
+        if stale then subLbl.Text = subLbl.Text .. "  ·  last" end
+
+        local maxShow = math.min(#items, 24)
+        for i = 1, maxShow do
+            local it = items[i]
+            local sl = getSlot(i)
+            sl.stroke.Color = RARITY_COL[math.clamp(it.rarity, 1, 5)] or RARITY_COL[1]
+            if it.def and it.def.rect then
+                sl.img.Image = it.def.sheet or (ESP_LOOT and ESP_LOOT.ICONS) or ""
+                sl.img.ImageRectOffset = Vector2.new(it.def.rect[1], it.def.rect[2])
+                sl.img.ImageRectSize = Vector2.new(it.def.rect[3], it.def.rect[4])
+                sl.img.Visible = true
+            else
+                sl.img.Visible = false
+            end
+            sl.cnt.Text = it.count > 1 and ("x" .. tostring(it.count)) or ""
+            sl.frame.Visible = true
+        end
+        for i = maxShow + 1, #slots do
+            slots[i].frame.Visible = false
+        end
+        panel.Visible = true
+    end)
+end
+mountBagPanel()
+
+do
+    local RainbowSec = Tabs.Extra:AddRightGroupbox("Rainbow Guns")
+    RainbowSec:AddToggle("GunRainbow", { Text = "Rainbow Guns", Default = CFG.GunRainbow, Callback = function(v) CFG.GunRainbow = v end })
+    RainbowSec:AddDropdown("GunRainbowStyle", { Text = "Style", Values = { "Chroma", "Pulse", "Split" }, Default = 1, Callback = function(v) CFG.GunRainbowStyle = v end })
+    RainbowSec:AddSlider("GunRainbowSpeed", { Text = "Speed", Default = CFG.GunRainbowSpeed, Min = 0.1, Max = 5, Rounding = 1, Callback = function(v) CFG.GunRainbowSpeed = v end })
+    RainbowSec:AddSlider("GunRainbowSat", { Text = "Saturation", Default = CFG.GunRainbowSat, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.GunRainbowSat = v end })
+    RainbowSec:AddSlider("GunRainbowVal", { Text = "Brightness", Default = CFG.GunRainbowVal, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.GunRainbowVal = v end })
+    RainbowSec:AddToggle("GunRainbowNeon", { Text = "Neon Material", Default = CFG.GunRainbowNeon, Callback = function(v) CFG.GunRainbowNeon = v end })
+    RainbowSec:AddToggle("GunRainbowAura", { Text = "Aura", Default = CFG.GunRainbowAura, Callback = function(v) CFG.GunRainbowAura = v end })
+end
+end
+-- ============================================================
+
 -- WHITELIST TAB
 -- ============================================================
 do
@@ -5717,4 +6631,5 @@ task.defer(function()
         Window:SetSnowEnabled(false); task.wait(); Window:SetSnowEnabled(snowOn)
     end
 end)
+
 
