@@ -197,7 +197,7 @@ local CFG = {
     EspHeadDot      = false,
     EspHealthText   = true,
     EspDistance     = true,
-    EspRoleTag      = false,
+    EspRoleTag      = true,
     EspWeaponIcon   = true,
     EspWeaponText   = true,
     EspSnaplines    = false,
@@ -205,7 +205,7 @@ local CFG = {
     EspOOFArrows    = true,
     EspOOFRadius    = 210,
     EspNameColor    = Color3.fromRGB(255, 255, 255),
-    EspRoleColors   = true,
+    EspRoleColors   = false,
     EspRoleFilter   = "All",
     EspChams        = false,
     EspChamsVisible  = Color3.fromRGB(60, 255, 120),
@@ -213,8 +213,8 @@ local CFG = {
     EspChamsVisAlpha = 0.55,
     EspChamsHideAlpha= 0.65,
     EspChamsOutline  = true,
-    EspSmooth       = 28,
-    EspOccludeDim   = 0.45,
+    EspSmooth       = 120,
+    EspOccludeDim   = 0,
     EspBoxColor     = Color3.fromRGB(255, 255, 255),
     EspSkellyColor  = Color3.fromRGB(255, 255, 255),
     EspHealthHigh   = Color3.fromRGB(62, 214, 110),
@@ -337,7 +337,7 @@ local function cfgEmit(v)
             if not s then return nil end
             parts[#parts + 1] = s
         end
-        return "{ " .. table.concat(parts, ", ") .. " }"
+        return "{ " .. table.concat(parts, " | ") .. " }"
     end
     if t == "EnumItem" then
         local enumName, itemName = tostring(v):match("^Enum%.([%w_]+)%.([%w_]+)$")
@@ -1394,7 +1394,9 @@ local function makeEsp(player)
     local e = { lines = {}, corners = {}, sm = {}, hpSmooth = 1 }
     local parent = espGui()
 
-    e.name = makeLabel(parent, "name", ESP_Z.box + 2, Enum.Font.GothamSemibold, 12)
+    e.roleLabel = makeLabel(parent, "role", ESP_Z.box + 2, Enum.Font.GothamBold, 11)
+    e.roleLabel.AnchorPoint = Vector2.new(0.5, 1)
+    e.name = makeLabel(parent, "name", ESP_Z.box + 2, Enum.Font.Code, 12)
     e.name.AnchorPoint = Vector2.new(0.5, 1)
 
     e.info = makeLabel(parent, "info", ESP_Z.box + 2, Enum.Font.GothamMedium, 11)
@@ -1479,6 +1481,7 @@ local function makeEsp(player)
     hpStroke.Parent = e.hpBg
     local bgCorner = Instance.new("UICorner"); bgCorner.CornerRadius = UDim.new(0, 2); bgCorner.Parent = e.hpBg
     local hpCorner = Instance.new("UICorner"); hpCorner.CornerRadius = UDim.new(0, 2); hpCorner.Parent = e.hp
+    local hpGrad = Instance.new("UIGradient"); hpGrad.Rotation = 90; hpGrad.Parent = e.hp; e.hpGrad = hpGrad
 
     e.hpText = makeLabel(parent, "hptxt", ESP_Z.health + 2, Enum.Font.GothamBold, 10)
     e.hpText.AnchorPoint = Vector2.new(1, 0.5)
@@ -1521,6 +1524,7 @@ function ESP_Z.hideOnScreen(e)
     if e.boxOuter then e.boxOuter.Visible = false end
     if e.boxFill then e.boxFill.Visible = false end
     if e.corners then for i = 1, #e.corners do e.corners[i].Visible = false end end
+    if e.roleLabel then e.roleLabel.Visible = false end
     if e.name then e.name.Visible = false end
     if e.info then e.info.Visible = false end
     if e.wicon then e.wicon.Visible = false end
@@ -1550,6 +1554,7 @@ local function destroyEsp(player)
     if e.box then pcall(function() e.box:Destroy() end) end
     if e.boxOuter then pcall(function() e.boxOuter:Destroy() end) end
     if e.corners then for i = 1, #e.corners do pcall(function() e.corners[i]:Destroy() end) end end
+    if e.roleLabel then pcall(function() e.roleLabel:Destroy() end) end
     if e.name then pcall(function() e.name:Destroy() end) end
     if e.info then pcall(function() e.info:Destroy() end) end
     if e.wicon then pcall(function() e.wicon:Destroy() end) end
@@ -1565,7 +1570,7 @@ local function destroyEsp(player)
 end
 
 local function smoothAlpha(dt)
-    local rate = math.max(tonumber(CFG.EspSmooth) or 28, 20)
+    local rate = 120
     return 1 - math.exp(-rate * math.max(dt or 0.016, 0.001))
 end
 
@@ -1623,7 +1628,7 @@ local function updateEsp(player, dt)
     end
     local vp = viewport()
     local visible = TARGET.cachedSee(player, char)
-    local fade = (not visible) and (tonumber(CFG.EspOccludeDim) or 0.45) or 0
+    local fade = 0
     if CFG.EspMaxDist > 0 then
         if dist > CFG.EspMaxDist * 0.7 then fade = math.min(1, fade + 0.35) end
     else
@@ -1631,8 +1636,7 @@ local function updateEsp(player, dt)
     end
     local role = roleOf(player)
     local roleCol = roleColor(role)
-    local accent = CFG.EspRoleColors and dim(roleCol, fade) or nil
-    local boxColor = accent or dim(CFG.EspBoxColor, fade)
+    local boxColor = dim(CFG.EspBoxColor, fade)
 
     local w, h = maxX - minX, maxY - minY
     local offScreen = (minX == math.huge) or (not anyOnScreen) or (w > vp.X * 3 or h > vp.Y * 3)
@@ -1726,7 +1730,12 @@ local function updateEsp(player, dt)
             e.hpBg.Size = UDim2.fromOffset(3, math.max(bh, 1))
             e.hp.Position = UDim2.fromOffset(x - 7, topY)
             e.hp.Size = UDim2.fromOffset(3, fillH)
-            setColor(e.hp, "BackgroundColor3", hpCol)
+            setColor(e.hp, "BackgroundColor3", Color3.new(1, 1, 1))
+            local hi, mi, lo = CFG.EspHealthHigh, CFG.EspHealthMid, CFG.EspHealthLow
+            if e.hpHi ~= hi or e.hpMi ~= mi or e.hpLo ~= lo then
+                e.hpHi, e.hpMi, e.hpLo = hi, mi, lo
+                e.hpGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, hi), ColorSequenceKeypoint.new(0.5, mi), ColorSequenceKeypoint.new(1, lo) })
+            end
             if CFG.EspHealthText and hpFrac < 0.99 then
                 local hpVal = tostring(math.max(0, math.floor(hum.Health + 0.5)))
                 if e.hpText.Text ~= hpVal then e.hpText.Text = hpVal end
@@ -1740,12 +1749,21 @@ local function updateEsp(player, dt)
             setVisible(e.hpText, false)
         end
 
+        -- Role tag above username
+        if CFG.EspRoleTag then
+            local rTxt = string.upper(role)
+            if e.roleLabel.Text ~= rTxt then e.roleLabel.Text = rTxt end
+            e.roleLabel.Position = UDim2.fromOffset(x + bw * 0.5, y - (CFG.EspName and 16 or 3))
+            setColor(e.roleLabel, "TextColor3", roleCol)
+            setVisible(e.roleLabel, true)
+        else
+            setVisible(e.roleLabel, false)
+        end
         -- Name above box
         if CFG.EspName then
             if e.name.Text ~= player.Name then e.name.Text = player.Name end
             e.name.Position = UDim2.fromOffset(x + bw * 0.5, y - 3)
-            local nameCol = CFG.EspRoleColors and roleCol or CFG.EspNameColor
-            setColor(e.name, "TextColor3", nameCol)
+            setColor(e.name, "TextColor3", CFG.EspNameColor)
             setVisible(e.name, true)
         else
             setVisible(e.name, false)
@@ -1768,7 +1786,7 @@ local function updateEsp(player, dt)
         local icon = e.wiconInfo
         local iconOn = false
         if CFG.EspWeaponIcon and icon then
-            local iconOffset = CFG.EspName and 19 or 4
+            local iconOffset = (CFG.EspName and 16 or 3) + (CFG.EspRoleTag and 14 or 0)
             e.wicon.Position = UDim2.fromOffset(x + bw * 0.5, y - iconOffset)
             e.wicon.ImageTransparency = 0.02 + fade * 0.28
             iconOn = true
@@ -1778,14 +1796,13 @@ local function updateEsp(player, dt)
         -- Bottom metadata: [Role] Â· 42m Â· Weapon
         if CFG.EspDistance or CFG.EspRoleTag or CFG.EspWeaponText then
             local parts = {}
-            if CFG.EspRoleTag then parts[#parts + 1] = "[" .. role .. "]" end
             if CFG.EspDistance then parts[#parts + 1] = tostring(math.floor(dist)) .. "m" end
             if CFG.EspWeaponText and wid ~= "" then
                 local wn = ESP_Z.formatWeapon(wid)
                 if wn then parts[#parts + 1] = wn end
             end
             if #parts > 0 then
-                local txt = table.concat(parts, " Â· ")
+                local txt = table.concat(parts, " | ")
                 if e.info.Text ~= txt then e.info.Text = txt end
                 e.info.Position = UDim2.fromOffset(x + bw * 0.5, y + bh + 3)
                 setVisible(e.info, true)
@@ -1827,7 +1844,7 @@ local function updateEsp(player, dt)
         end
 
         -- Skeleton
-        local skelColor = accent or dim(CFG.EspSkellyColor, fade)
+        local skelColor = dim(CFG.EspSkellyColor, fade)
         local limitX, limitY = vp.X * 2, vp.Y * 2
         local bones = info.bones
         local joints = CFG.EspSkeleton and rigJoints(char, info) or nil
@@ -4105,8 +4122,6 @@ EspSec:AddDropdown("EspRoleFilter", { Text = "Team Filter", Values = { "All", "C
 EspSec:AddToggle("EspChams", { Text = "Chams", Default = CFG.EspChams, Callback = function(v) CFG.EspChams = v end })
 EspSec:AddToggle("EspChamsOutline", { Text = "Chams Outline", Default = CFG.EspChamsOutline, Callback = function(v) CFG.EspChamsOutline = v end })
 EspSec:AddSlider("EspMaxDist", { Text = "Max Distance (0 = inf)", Default = CFG.EspMaxDist, Min = 0, Max = 2500, Rounding = 0, Callback = function(v) CFG.EspMaxDist = v end })
-EspSec:AddSlider("EspSmooth", { Text = "Smoothing (Hz)", Default = CFG.EspSmooth, Min = 20, Max = 120, Rounding = 0, Callback = function(v) CFG.EspSmooth = v end })
-EspSec:AddSlider("EspOccludeDim", { Text = "Occlude Dim", Default = CFG.EspOccludeDim, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.EspOccludeDim = v end })
 -- ESP Colors
 local EspColorsSec = Tabs.Visuals:AddRightGroupbox("ESP Colors")
 EspColorsSec:AddLabel("Box Color"):AddColorPicker("EspBoxColor", { Default = CFG.EspBoxColor, Title = "Box Color", Callback = function(v) CFG.EspBoxColor = v end })
@@ -4861,7 +4876,7 @@ function LootESP.attach(ctx)
                 end
                 if STATE.showDistance then parts[#parts + 1] = string.format("%dm", math.floor(entry.dist)) end
 
-                local text = table.concat(parts, "  ")
+                local text = table.concat(parts, " | ")
                 if STATE.showContents and node.seen and node.seen.n > 0 then
                     local names = {}
                     for i = 1, math.min(3, node.seen.n) do
@@ -5703,4 +5718,3 @@ task.defer(function()
     end
 end)
 
-print("[Zex Hub] Rob Rush loaded successfully")
