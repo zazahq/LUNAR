@@ -2526,7 +2526,7 @@ end)
 
 -- Hover lock: keeps the character above the target every Heartbeat so
 -- gravity and punch animations cannot drag it into melee range.
-RunService.Heartbeat:Connect(function()
+game:GetService("RunService").Heartbeat:Connect(function()
     if not State.Running then return end
     local active = Toggles.AutoKill and Toggles.AutoKill.Value
         and Toggles.AntiKill and Toggles.AntiKill.Value
