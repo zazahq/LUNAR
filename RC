@@ -1,0 +1,1791 @@
+-- LUNAR | RoChess Auto Play
+-- UI: Zex UI (Linoria fork). Play: the game's own server analysis (VortexAnalyse),
+-- submitted through App.onBoardMove - the same path as human input.
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+-- Unload every previous instance. One shared registry, so instances loaded
+-- before this fix are still found and their Heartbeat loops disconnected.
+do
+	local registry = getgenv().__ROC_AUTO_REG
+	if type(registry) ~= "table" then
+		registry = {}
+		getgenv().__ROC_AUTO_REG = registry
+	end
+	if getgenv().__ROC_AUTO then
+		registry[#registry + 1] = getgenv().__ROC_AUTO
+	end
+	for _, old in ipairs(registry) do
+		if type(old) == "table" and type(old.destroy) == "function" then
+			pcall(old.destroy)
+		end
+	end
+	local keep = {}
+	for _, old in ipairs(registry) do
+		if type(old) == "table" and old.destroyed ~= true then
+			keep[#keep + 1] = old
+		end
+	end
+	getgenv().__ROC_AUTO_REG = keep
+	getgenv().__ROC_AUTO = nil
+end
+
+-- Drop menu windows left behind by an earlier load, so re-executing the file
+-- never stacks two copies of the same UI.
+do
+	local roots = {}
+	local okHui, hui = pcall(gethui)
+	if okHui and hui then
+		roots[#roots + 1] = hui
+	end
+	local okCg, coreGui = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if okCg and coreGui then
+		roots[#roots + 1] = coreGui
+	end
+	local playerGui = game.Players.LocalPlayer:FindFirstChild("PlayerGui")
+	if playerGui then
+		roots[#roots + 1] = playerGui
+	end
+	for _, root in ipairs(roots) do
+		local doomed = {}
+		for _, child in ipairs(root:GetDescendants()) do
+			if child:IsA("ScreenGui") and (child.Name == "Obsidian" or child.Name == "ZexUI" or child.Name == "Linoria") then
+				doomed[#doomed + 1] = child
+			end
+		end
+		for _, child in ipairs(doomed) do
+			pcall(function()
+				child:Destroy()
+			end)
+		end
+	end
+end
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+-- Icons: the original Lucide repo in Library.lua returns 404, so tabs render
+-- with no icon. Load the maintained fork BEFORE creating any tab.
+if not Library:GetIcon("user") then
+	pcall(function()
+		local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+		local icons = loadstring(source)()
+		if type(icons) == "table" and type(icons.GetAsset) == "function" then
+			Library:SetIconModule(icons)
+		end
+	end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+	Title = "LUNAR",
+	Subtitle = "RoChess",
+	Footer = "LUNAR",
+	Icon = 99631978572502,
+	NotifySide = "Right",
+	ShowCustomCursor = false,
+	DisableSearch = true,
+	DisableNotificationBell = true,
+	Center = true,
+	AutoShow = true,
+	Closable = true,
+	Minimizable = true,
+
+	MobileToggleIcon = 99631978572502,
+	MobileToggleSize = 54,
+	ShowMobileButtons = true,
+	Snow = true,
+	SnowCount = 28,
+})
+
+local Tabs = {
+	Main = Window:AddTab("Main", "user"),
+	["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local State = {
+	enabled = false,
+	thinkTime = 10,
+	humanDelay = 0.5,
+	strength = "Strong",
+	busy = false,
+	force = false,
+	moves = 0,
+	best = "-",
+	eval = "-",
+	depth = 0,
+	status = "waiting for a game",
+	sessionText = "no game",
+	lastSession = nil,
+	lastPly = nil,
+	lastOverSession = nil,
+	nextAllowed = 0,
+	autoQueue = false,
+	queueMode = "Off",
+	queueDelay = 3.0,
+	lastQueueId = nil,
+	nextQueueAt = 0,
+	showEval = true,
+	showArrow = true,
+	useBook = true,
+}
+
+-- Client-side name override. Display name and @username both read this.
+local PROFILE_NAME = "LUNAR HUB"
+
+-- Mirrors Config.TIME_CONTROLS / Config.BOTS. Kept static because the menu is
+-- built before the game modules load.
+local QUEUE_OPTIONS = {
+	{ label = "Online | 1+0 bullet", kind = "online", id = "1+0" },
+	{ label = "Online | 1+1 bullet", kind = "online", id = "1+1" },
+	{ label = "Online | 2+1 bullet", kind = "online", id = "2+1" },
+	{ label = "Online | 3+0 blitz", kind = "online", id = "3+0" },
+	{ label = "Online | 3+2 blitz", kind = "online", id = "3+2" },
+	{ label = "Online | 5+0 blitz", kind = "online", id = "5+0" },
+	{ label = "Online | 10+0 rapid", kind = "online", id = "10+0" },
+	{ label = "Online | 15+10 rapid", kind = "online", id = "15+10" },
+	{ label = "Online | 30+0 rapid", kind = "online", id = "30+0" },
+	{ label = "Bot | Pebble 250", kind = "bot", id = "pebble" },
+	{ label = "Bot | Milo 400", kind = "bot", id = "milo" },
+	{ label = "Bot | Poppy 500", kind = "bot", id = "poppy" },
+	{ label = "Bot | Clara 600", kind = "bot", id = "clara" },
+	{ label = "Bot | Benny 700", kind = "bot", id = "benny" },
+	{ label = "Bot | Jasper 800", kind = "bot", id = "jasper" },
+	{ label = "Bot | Ivy 900", kind = "bot", id = "ivy" },
+	{ label = "Bot | Nova 1000", kind = "bot", id = "nova" },
+	{ label = "Bot | Felix 1100", kind = "bot", id = "felix" },
+	{ label = "Bot | Atlas 1200", kind = "bot", id = "atlas" },
+	{ label = "Bot | Vega 1400", kind = "bot", id = "vega" },
+	{ label = "Bot | Marco 1500", kind = "bot", id = "marco" },
+	{ label = "Bot | Orion 1600", kind = "bot", id = "orion" },
+	{ label = "Bot | Sable 1700", kind = "bot", id = "sable" },
+	{ label = "Bot | Titan 1800", kind = "bot", id = "titan" },
+	{ label = "Bot | Hector 1900", kind = "bot", id = "hector" },
+	{ label = "Bot | Maximus 2000", kind = "bot", id = "maximus" },
+	{ label = "Bot | Zenith 2100", kind = "bot", id = "zenith" },
+	{ label = "Bot | Apex 2200", kind = "bot", id = "apex" },
+	{ label = "Bot | Vortex 2800", kind = "bot", id = "vortex" },
+}
+
+local QUEUE_BY_LABEL = {}
+for _, option in ipairs(QUEUE_OPTIONS) do
+	QUEUE_BY_LABEL[option.label] = option
+end
+
+local QUEUE_VALUES = { "Off", "Repeat last" }
+for _, option in ipairs(QUEUE_OPTIONS) do
+	QUEUE_VALUES[#QUEUE_VALUES + 1] = option.label
+end
+
+local PROMO = { q = 5, r = 4, b = 3, n = 2 }
+
+-- rolling trace, written to workspace/RoChess_log.txt
+local logLines = {}
+local function log(text)
+	logLines[#logLines + 1] = string.format("%7.2f %s", os.clock(), text)
+	if #logLines > 240 then
+		table.remove(logLines, 1)
+	end
+	pcall(function()
+		writefile("RoChess_log.txt", table.concat(logLines, "\n"))
+	end)
+end
+
+-- Forward declarations: UI callbacks capture these upvalues.
+local setEnabled, setStatus, refreshStats, playNow, clearLog, copyLog
+
+-- ============================================================
+-- MAIN TAB
+-- ============================================================
+local AutoGroup = Tabs.Main:AddGroupbox({
+	Side = "Left",
+	Name = "Auto Play",
+})
+
+local autoToggle = AutoGroup:AddToggle("AutoPlay", {
+	Text = "Auto Play",
+	Default = false,
+	Tooltip = "Plays the best move from the game's own engine",
+	Callback = function(Value)
+		if State.enabled ~= Value then
+			setEnabled(Value)
+		end
+	end,
+})
+
+local bindOk = pcall(function()
+	autoToggle:AddKeyPicker("AutoPlayKey", {
+		Default = "P",
+		SyncToggleState = true,
+		Mode = "Toggle",
+		Text = "Auto Play",
+		NoUI = false,
+	})
+end)
+if not bindOk then
+	AutoGroup:AddLabel("Toggle key"):AddKeyPicker("AutoPlayKey", {
+		Default = "P",
+		Mode = "Toggle",
+		Text = "Auto Play",
+		Callback = function()
+			local toggle = Toggles and Toggles.AutoPlay
+			if toggle then
+				toggle:SetValue(not toggle.Value)
+			end
+		end,
+	})
+end
+
+AutoGroup:AddSlider("ThinkTime", {
+	Text = "Time cap",
+	Default = 10,
+	Min = 1,
+	Max = 20,
+	Rounding = 0,
+	Suffix = " s",
+	Tooltip = "Hard ceiling per search. Online games spend a share of the clock instead.",
+	Callback = function(Value)
+		State.thinkTime = Value
+	end,
+})
+
+AutoGroup:AddDropdown("Strength", {
+	Text = "Strength",
+	Default = "Strong",
+	Values = { "Fast", "Strong", "Max" },
+	Tooltip = "Strong and Max search each candidate move on a probe board and keep the best reply.",
+	Callback = function(Value)
+		State.strength = Value
+		log("strength " .. tostring(Value))
+	end,
+})
+
+AutoGroup:AddToggle("OpeningBook", {
+	Text = "Opening book",
+	Default = true,
+	Tooltip = "Plays the game's built-in book move instantly for the first moves",
+	Callback = function(Value)
+		State.useBook = Value
+		log("book " .. (Value and "on" or "off"))
+	end,
+})
+
+AutoGroup:AddSlider("HumanDelay", {
+	Text = "Move delay",
+	Default = 0.5,
+	Min = 0,
+	Max = 3.0,
+	Rounding = 1,
+	Suffix = " s",
+	Tooltip = "Pause between the engine answer and the move being submitted",
+	Callback = function(Value)
+		State.humanDelay = Value
+	end,
+})
+
+AutoGroup:AddDivider()
+
+AutoGroup:AddToggle("AutoQueue", {
+	Text = "Auto Queue",
+	Default = false,
+	Tooltip = "Starts the next game on its own when the current one ends",
+	Callback = function(Value)
+		State.autoQueue = Value
+		State.nextQueueAt = os.clock() + math.max(State.queueDelay, 1)
+		log("auto queue " .. (Value and "on" or "off"))
+	end,
+})
+
+AutoGroup:AddDropdown("QueueMode", {
+	Text = "Queue mode",
+	Default = "Off",
+	Values = QUEUE_VALUES,
+	Tooltip = "Online time control or bot to start when the game ends",
+	Callback = function(Value)
+		State.queueMode = Value
+		log("queue mode " .. tostring(Value))
+	end,
+})
+
+AutoGroup:AddSlider("QueueDelay", {
+	Text = "Queue delay",
+	Default = 3,
+	Min = 1,
+	Max = 15,
+	Rounding = 0,
+	Suffix = " s",
+	Tooltip = "Wait after the game ends before starting the next one",
+	Callback = function(Value)
+		State.queueDelay = Value
+	end,
+})
+
+AutoGroup:AddDivider()
+
+AutoGroup:AddButton({
+	Text = "Play one move",
+	Tooltip = "Compute and submit a move right now, even with Auto Play off",
+	Func = function()
+		playNow()
+	end,
+})
+
+AutoGroup:AddButton({
+	Text = "Copy log",
+	Tooltip = "Copy the trace to the clipboard",
+	Func = function()
+		copyLog()
+	end,
+})
+
+AutoGroup:AddButton({
+	Text = "Clear log",
+	Func = function()
+		clearLog()
+	end,
+})
+
+local LiveGroup = Tabs.Main:AddGroupbox({
+	Side = "Right",
+	Name = "Live",
+})
+
+LiveGroup:AddStatGrid("LiveStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "-", Text = "Best" },
+		{ Value = "-", Text = "Eval" },
+		{ Value = "0", Text = "Depth" },
+		{ Value = "0", Text = "Moves" },
+	},
+})
+
+LiveGroup:AddLabel("waiting for a game", true, "StatusText")
+LiveGroup:AddLabel("session: no game", true, "SessionText")
+
+LiveGroup:AddDivider()
+
+
+local OverlayGroup = Tabs.Main:AddGroupbox({
+	Side = "Left",
+	Name = "Board Overlay",
+})
+
+OverlayGroup:AddToggle("ShowEvalBar", {
+	Text = "Eval bar",
+	Default = true,
+	Tooltip = "Feeds the game's own eval bar from the engine",
+	Callback = function(Value)
+		State.showEval = Value
+		if not Value then
+			pcall(function()
+				if App then
+					App.setEval(nil)
+				end
+			end)
+		end
+	end,
+})
+
+OverlayGroup:AddToggle("ShowArrow", {
+	Text = "Best move arrow",
+	Default = true,
+	Tooltip = "Draws the engine's best move on the board",
+	Callback = function(Value)
+		State.showArrow = Value
+		if not Value then
+			pcall(function()
+				if App and App.board then
+					App.board:setArrow("best", nil)
+				end
+			end)
+		end
+	end,
+})
+
+-- ============================================================
+-- GAME MODULES
+-- ============================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- Anti-AFK: Idled is the event the client uses before it kicks for being away.
+-- CaptureController + ClickButton2 is the same trick as the standalone snippet.
+local antiAfkConnection = nil
+do
+	local ok, connection = pcall(function()
+		local VirtualUser = game:GetService("VirtualUser")
+		return Players.LocalPlayer.Idled:Connect(function()
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end)
+			log("anti-afk: idle kick blocked")
+		end)
+	end)
+	if ok and connection then
+		antiAfkConnection = connection
+	else
+		log("anti-afk failed: " .. tostring(connection))
+	end
+end
+
+local App, Engine, Config, Session, Bot
+local moduleError = nil
+
+do
+	local ok, err = pcall(function()
+		Players.LocalPlayer:WaitForChild("PlayerGui", 10)
+		local Chess = ReplicatedStorage:WaitForChild("Chess", 15)
+		local ChessClient = ReplicatedStorage:WaitForChild("ChessClient", 15)
+		Engine = require(Chess:WaitForChild("Engine", 10))
+		Bot = require(Chess:WaitForChild("Bot", 10))
+		Config = require(Chess:WaitForChild("Config", 10))
+		Session = require(ChessClient:WaitForChild("Session", 10))
+		App = require(ChessClient:WaitForChild("App", 10))
+	end)
+	if not ok then
+		moduleError = tostring(err)
+		log("module load failed: " .. moduleError)
+	end
+end
+
+-- ============================================================
+-- PROFILE NAME
+-- ============================================================
+-- The profile page and the stats card build their labels from the player's
+-- own DisplayName / Name. They re-render, so the override is reapplied on a
+-- throttled Heartbeat. RichText carries one colour tag per character; the
+-- hue advances every tick, which is the rainbow.
+local profileStop = false
+local profileConnection = nil
+
+local function rainbowText(text, phase)
+	local parts = {}
+	local length = math.max(1, #text)
+	for index = 1, length do
+		local char = string.sub(text, index, index)
+		if char == " " then
+			parts[#parts + 1] = " "
+		else
+			local color = Color3.fromHSV((phase + (index - 1) / length) % 1, 0.85, 1)
+			parts[#parts + 1] = string.format(
+				'<font color="#%02X%02X%02X">%s</font>',
+				math.floor(color.R * 255 + 0.5),
+				math.floor(color.G * 255 + 0.5),
+				math.floor(color.B * 255 + 0.5),
+				char
+			)
+		end
+	end
+	return table.concat(parts)
+end
+
+local profileCache = {}
+local profileNextScan = 0
+
+local function profileIsOurs(label, display, user)
+	local text = label.Text
+	local applied = label:GetAttribute("LunarApplied")
+	if text == display or text == user then
+		return true
+	end
+	return applied ~= nil and text == applied
+end
+
+-- Full scan is expensive on the chess UI, so it runs about once a second.
+-- The animation only walks the handful of cached labels in between.
+local function scanProfileTargets()
+	local player = Players.LocalPlayer
+	local playerGui = player and player:FindFirstChild("PlayerGui")
+	local cache = {}
+	if not playerGui then
+		profileCache = cache
+		return
+	end
+	local display = player.DisplayName
+	local user = "@" .. player.Name
+	for _, label in ipairs(playerGui:GetDescendants()) do
+		if label:IsA("TextLabel") then
+			local mode = label:GetAttribute("LunarName")
+			local text = label.Text
+			if not mode then
+				if text == display then
+					mode = "display"
+				elseif text == user then
+					mode = "user"
+				end
+			end
+			if mode then
+				if profileIsOurs(label, display, user) then
+					cache[#cache + 1] = { label = label, mode = mode }
+				else
+					-- The card now shows a different player; stop touching it.
+					label:SetAttribute("LunarName", nil)
+					label:SetAttribute("LunarApplied", nil)
+				end
+			end
+		end
+	end
+	profileCache = cache
+end
+
+local function animateProfile()
+	local phase = (os.clock() * 0.12) % 1
+	local alive = {}
+	for index, item in ipairs(profileCache) do
+		local label = item.label
+		if label.Parent and label:IsA("TextLabel") then
+			local body = (item.mode == "user") and ("@" .. PROFILE_NAME) or PROFILE_NAME
+			local rich = rainbowText(body, phase + index * 0.07)
+			label:SetAttribute("LunarName", item.mode)
+			label:SetAttribute("LunarApplied", rich)
+			label.RichText = true
+			label.Text = rich
+			alive[#alive + 1] = item
+		end
+	end
+	profileCache = alive
+end
+
+local function restoreProfileName()
+	local player = Players.LocalPlayer
+	local playerGui = player and player:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+	local display = player.DisplayName
+	local user = "@" .. player.Name
+	for _, label in ipairs(playerGui:GetDescendants()) do
+		if label:IsA("TextLabel") then
+			local mode = label:GetAttribute("LunarName")
+			if mode then
+				label.RichText = false
+				label.Text = (mode == "user") and user or display
+				label:SetAttribute("LunarName", nil)
+				label:SetAttribute("LunarApplied", nil)
+			end
+		end
+	end
+	profileCache = {}
+end
+
+do
+	local lastTick = 0
+	local ok, err = pcall(function()
+		profileConnection = RunService.Heartbeat:Connect(function()
+			if profileStop then
+				return
+			end
+			local now = os.clock()
+			if now - lastTick < 0.08 then
+				return
+			end
+			lastTick = now
+			if now >= profileNextScan or #profileCache == 0 then
+				scanProfileTargets()
+				profileNextScan = now + 1.0
+			end
+			animateProfile()
+		end)
+	end)
+	if not ok then
+		log("profile spoofer failed: " .. tostring(err))
+	end
+end
+
+-- ============================================================
+-- UI PLUMBING
+-- ============================================================
+local function setLabel(index, text)
+	local label = nil
+	local labels = Library.Labels
+	if labels then
+		label = labels[index]
+	end
+	if not label and Options then
+		label = Options[index]
+	end
+	if label and label.SetText then
+		pcall(function()
+			label:SetText(text)
+		end)
+	end
+end
+
+local gridFailLogged = false
+refreshStats = function()
+	local labels = Library.Labels
+	local grid = labels and labels.LiveStats
+	if not grid then
+		return
+	end
+	local ok, err = pcall(function()
+		grid:SetValue("Best", tostring(State.best))
+		grid:SetValue("Eval", tostring(State.eval))
+		grid:SetValue("Depth", tostring(State.depth))
+		grid:SetValue("Moves", tostring(State.moves))
+	end)
+	if not ok and not gridFailLogged then
+		gridFailLogged = true
+		log("grid update failed: " .. tostring(err))
+	end
+end
+
+setStatus = function(text)
+	if State.status == text then
+		return
+	end
+	State.status = text
+	setLabel("StatusText", text)
+end
+
+local function setSessionText(text)
+	if State.sessionText == text then
+		return
+	end
+	State.sessionText = text
+	setLabel("SessionText", text)
+end
+
+clearLog = function()
+	logLines = {}
+	pcall(function()
+		writefile("RoChess_log.txt", "")
+	end)
+	log("log cleared")
+end
+
+copyLog = function()
+	local text = table.concat(logLines, "\n")
+	local ok = pcall(function()
+		setclipboard(text)
+	end)
+	if not ok then
+		Library:Notify({
+			Title = "Copy failed",
+			Description = "Use workspace/RoChess_log.txt instead.",
+			Time = 4,
+		})
+		return
+	end
+	Library:Notify({
+		Title = "Log copied",
+		Description = string.format("%d lines on the clipboard", #logLines),
+		Time = 3,
+	})
+end
+
+setEnabled = function(value)
+	State.enabled = value
+	State.lastSession = nil
+	State.lastPly = nil
+	log("enabled=" .. tostring(value))
+	setStatus(value and "armed, waiting for turn" or "disabled")
+	local toggle = Toggles and Toggles.AutoPlay
+	if toggle and toggle.Value ~= value then
+		pcall(function()
+			toggle:SetValue(value)
+		end)
+	end
+end
+
+playNow = function()
+	State.force = true
+	State.lastSession = nil
+	State.lastPly = nil
+	State.nextAllowed = 0
+	setStatus("forcing one move")
+	log("force requested")
+end
+
+-- ============================================================
+-- MOVE PATH
+-- ============================================================
+-- Elevated execution identities are blocked from the lazy require inside
+-- pages.game.refresh, which aborts App.afterMove halfway (and skips botTurn).
+-- Swallow that one failure so the move finishes normally.
+local patchedPage = nil
+local refreshBlockedLogged = false
+local function patchGamePage()
+	if not App then
+		return
+	end
+	local gamePage = App.pages and App.pages.game
+	if not gamePage or gamePage == patchedPage then
+		return
+	end
+	if type(gamePage.refresh) == "function" and not gamePage.__lunarPatched then
+		local original = gamePage.refresh
+		gamePage.refresh = function(...)
+			local ok, err = pcall(original, ...)
+			if not ok and not refreshBlockedLogged then
+				refreshBlockedLogged = true
+				log("page refresh blocked: " .. tostring(err))
+			end
+		end
+		gamePage.__lunarPatched = true
+		log("page refresh patched")
+	end
+	patchedPage = gamePage
+end
+
+-- ============================================================
+-- BOARD OVERLAY
+-- ============================================================
+-- The bar and the arrow are the game's own: App.setEval drives EvalBar,
+-- App.board:setArrow draws into the board arrow layer.
+local function overlayClear()
+	if not App then
+		return
+	end
+	pcall(function()
+		App.setEval(nil)
+	end)
+	pcall(function()
+		if App.board then
+			App.board:setArrow("best", nil)
+		end
+	end)
+end
+
+local function overlayApply(session, result)
+	if not App or not session then
+		return
+	end
+	local score = tonumber(result.score)
+	local mate = tonumber(result.mate)
+	-- Every engine path here returns a White-relative score: Bot.analyse does
+	-- score * side internally, the remote is the same engine, and App.setEval
+	-- is fed the analysis page's White-relative score. No black flip.
+	if State.showEval then
+		local ok, err = pcall(function()
+			App.setEval(score, mate)
+		end)
+		if not ok then
+			log("eval bar failed: " .. tostring(err))
+		end
+	end
+	if State.showArrow then
+		local uci = type(result.best) == "string" and string.lower(result.best) or nil
+		if uci and #uci >= 4 then
+			local from64 = Engine.algToIndex64(string.sub(uci, 1, 2))
+			local to64 = Engine.algToIndex64(string.sub(uci, 3, 4))
+			if from64 and to64 then
+				local ok, err = pcall(function()
+					App.board:setArrow("best", from64, to64)
+				end)
+				if not ok then
+					log("arrow failed: " .. tostring(err))
+				end
+			end
+		end
+	end
+end
+
+local function legalByUci(session, uci)
+	local ok, moves = pcall(function()
+		return session.engine:legalMoves()
+	end)
+	if not ok or type(moves) ~= "table" then
+		return false
+	end
+	for _, move in ipairs(moves) do
+		local u
+		pcall(function()
+			u = session.engine:moveToUci(move)
+		end)
+		if u == uci then
+			return true
+		end
+	end
+	return false
+end
+
+local function applyBest(session, result)
+	local uci = type(result.best) == "string" and string.lower(result.best) or nil
+	if not uci or #uci < 4 then
+		log("no move in result")
+		setStatus("engine returned no move")
+		return false
+	end
+	if not legalByUci(session, uci) then
+		log("illegal " .. uci)
+		setStatus("illegal engine move: " .. uci)
+		return false
+	end
+	local fromAlg = string.sub(uci, 1, 2)
+	local toAlg = string.sub(uci, 3, 4)
+	local promo = PROMO[string.sub(uci, 5, 5)] or 0
+	local from64 = Engine.algToIndex64(fromAlg)
+	local to64 = Engine.algToIndex64(toAlg)
+	if not from64 or not to64 then
+		log("bad square " .. uci)
+		setStatus("bad square in " .. uci)
+		return false
+	end
+	local before = #session.ucis
+	local ok, res = pcall(function()
+		return App.onBoardMove(from64, to64, promo, false)
+	end)
+	local advanced = #session.ucis > before
+	if (not ok or not res) and not advanced then
+		log(string.format("submit %s ok=%s res=%s advanced=%s", uci, tostring(ok), tostring(res), tostring(advanced)))
+		setStatus("move rejected locally: " .. uci)
+		return false
+	end
+	-- The board is the source of truth: if the square pair did not land as the
+	-- engine asked, the log says so instead of silently drifting.
+	if advanced then
+		local applied = string.lower(tostring(session.ucis[#session.ucis] or ""))
+		if applied ~= uci then
+			log(string.format("MISMATCH wanted=%s applied=%s ply=%d", uci, applied, #session.ucis))
+		end
+	end
+	if not ok or not res then
+		log("afterMove fallback: " .. tostring(res))
+		pcall(function()
+			App.render({ instant = true })
+		end)
+		pcall(function()
+			App.refreshBars()
+		end)
+		if session.kind == "bot" and not session.over and not session:isMyTurn() then
+			pcall(function()
+				App.botTurn()
+			end)
+		end
+	end
+	-- Grid is from your side; the eval bar stays White-relative like the game's.
+	local myColor = session.myColor or 1
+	local myMate = tonumber(result.mate)
+	if myMate then
+		myMate = myMate * myColor
+	end
+	local myScore = (tonumber(result.score) or 0) * myColor
+	local evalText
+	if myMate then
+		evalText = string.format("M%d", myMate)
+	else
+		evalText = string.format("%+.2f", myScore / 100)
+	end
+	State.best = uci
+	State.eval = evalText
+	State.depth = tonumber(result.depth) or 0
+	State.moves = State.moves + 1
+	log(string.format("played %s from=%d to=%d promo=%d ply=%d", uci, from64, to64, promo, #session.ucis))
+	setStatus("played " .. uci)
+	refreshStats()
+	return true
+end
+
+-- ============================================================
+-- SEARCH
+-- ============================================================
+-- The server engine is time sliced and not deterministic: the same position
+-- at the same budget can return different moves. So the move is chosen by
+-- playing each candidate on a probe board and searching the position the
+-- opponent then gets. That scores the move, not the engine's mood.
+local STRENGTH = {
+	Fast = { verify = false, factor = 0.65, localDepth = 9 },
+	Strong = { verify = true, factor = 1.0, localDepth = 11 },
+	Max = { verify = true, factor = 1.6, localDepth = 13 },
+}
+
+-- Wall-clock now. os.clock is CPU time in some hosts, which undercounts a
+-- coroutine that is yielding inside InvokeServer. The server clock is real.
+local function wallNow()
+	local ok, value = pcall(function()
+		return workspace:GetServerTimeNow()
+	end)
+	if ok and type(value) == "number" then
+		return value
+	end
+	return os.clock()
+end
+
+-- Seconds the whole move may cost, verification and delay included.
+local function moveTime(session)
+	local cap = State.thinkTime
+	if session.kind ~= "online" or not session.clocks then
+		-- Bot games are untimed. Spend the cap: the 2800 bot gets outsearched.
+		return math.clamp(cap, 2, 12)
+	end
+	local ok, remaining = pcall(function()
+		return session:clockFor(session.myColor, workspace:GetServerTimeNow()) / 1000
+	end)
+	if not ok or type(remaining) ~= "number" then
+		return cap
+	end
+	local inc = 0
+	local okTc, tc = pcall(function()
+		return session.tc
+	end)
+	if okTc and type(tc) == "table" and tonumber(tc.inc) then
+		inc = tc.inc
+	end
+	-- Reserve: below 10 s the only goal is not flagging. The increment is
+	-- free time, so spend some of it instead of playing the whole endgame at
+	-- 0.2 s per move.
+	if remaining <= 4 then
+		return 0.15
+	end
+	if remaining <= 10 then
+		return math.clamp(0.4 + inc * 0.3, 0.4, 1.2)
+	end
+	local ply = #session.ucis
+	local movesLeft = math.max(14, 40 - math.floor(ply / 2))
+	-- 55% of the clock spread over the moves still to play, plus the increment.
+	local perMove = remaining * 0.55 / movesLeft + inc * 0.6
+	-- One move never eats more than 15% of what is left, and leave 2 s spare.
+	perMove = math.min(perMove, remaining * 0.15)
+	perMove = math.min(perMove, remaining - 2)
+	return math.clamp(perMove, 0.35, math.min(cap, 9))
+end
+
+-- Direct call to the same RemoteFunction the analysis page uses. The game's
+-- VortexBot.analyse wrapper falls back to a second full local search when the
+-- remote is slow; that doubles wall time and loses bullet games. This wrapper
+-- abandons the wait at the deadline and lets the caller fall back instead.
+local function remoteSearch(session, budget, timeout)
+	local Chess = ReplicatedStorage:FindFirstChild("Chess")
+	local remote = Chess and Chess:FindFirstChild("VortexAnalyse")
+	if not remote then
+		return nil, "no remote"
+	end
+	local okArgs, fen, moves = pcall(function()
+		local f, m = session:searchArgs()
+		return f, m
+	end)
+	if not okArgs then
+		return nil, "search args"
+	end
+	local box = { done = false, result = nil }
+	task.spawn(function()
+		local ok, res = pcall(function()
+			return remote:InvokeServer({
+				startFen = fen,
+				moves = moves,
+				seconds = budget,
+			})
+		end)
+		if ok and type(res) == "table" and (res.best ~= nil or res.terminal ~= nil) then
+			res.score = tonumber(res.score) or 0
+			res.depth = tonumber(res.depth) or 0
+			box.result = res
+		end
+		box.done = true
+	end)
+	local started = wallNow()
+	local limit = math.max(0.35, timeout or (budget + 1.0))
+	while not box.done do
+		if wallNow() - started >= limit then
+			return nil, "timeout"
+		end
+		task.wait(0.02)
+	end
+	if not box.result then
+		return nil, "empty"
+	end
+	return box.result
+end
+
+-- The same Bot module the game uses for its own bots. Two jobs: a quick
+-- fallback when the remote times out, and a safety move when the clock is
+-- nearly gone. No extra dependency, no HTTP, no external process.
+local function localSearch(session, budget, depth)
+	if not Bot then
+		return nil
+	end
+	local ok, res = pcall(function()
+		local fen, moves = session:searchArgs()
+		return Bot.analyse(fen, moves, budget, depth or 11, { slice = 0.004 })
+	end)
+	if ok and type(res) == "table" then
+		return res
+	end
+	return nil
+end
+
+local function search(session, budget, timeout, localBudget, localDepth)
+	local res, err = remoteSearch(session, budget, timeout)
+	if res then
+		return res
+	end
+	if localBudget and localBudget > 0 then
+		local fallback = localSearch(session, localBudget, localDepth)
+		if fallback then
+			fallback.localFallback = true
+			return fallback
+		end
+	end
+	return nil, err
+end
+
+-- White-relative score turned into "mine is bigger" numbers.
+local function evalOf(res, myColor)
+	if type(res) ~= "table" then
+		return nil
+	end
+	local mate = tonumber(res.mate)
+	if mate then
+		return (mate > 0 and 20000 or -20000) * myColor
+	end
+	return (tonumber(res.score) or 0) * myColor
+end
+
+local function positionAfter(session, uci)
+	local ucis = {}
+	for index = 1, #session.ucis do
+		ucis[index] = session.ucis[index]
+	end
+	ucis[#ucis + 1] = uci
+	local ok, probe = pcall(function()
+		return Session.new("analysis", { ucis = ucis, myColor = session.myColor })
+	end)
+	if not ok or not probe then
+		return nil
+	end
+	return probe
+end
+
+-- Plays the move, searches what the opponent gets back, returns that eval.
+local function evaluateMove(session, uci, budget, timeout)
+	local probe = positionAfter(session, uci)
+	if not probe then
+		return nil, nil
+	end
+	local res = search(probe, budget, timeout or (budget + 0.5), 0, 0)
+	if not res then
+		return nil, nil
+	end
+	return evalOf(res, session.myColor), res
+end
+
+local function resultFrom(res)
+	return {
+		best = type(res.best) == "string" and string.lower(res.best) or nil,
+		score = tonumber(res.score) or 0,
+		mate = tonumber(res.mate),
+		depth = tonumber(res.depth) or 0,
+		trace = tostring(res.best),
+		terminal = res.terminal,
+		localFallback = res.localFallback and true or false,
+	}
+end
+
+-- One search, then the move is played on a probe board and the position the
+-- opponent gets is searched back. A big drop against the pre-move eval means
+-- the engine's own move was a blunder: a second, longer search is compared
+-- and the better reply is kept. A wall-clock deadline caps the whole thing;
+-- no branch can run the clock out.
+local function chooseMove(session, plan, budget, canExtend, lowTime, totalTime)
+	local started = wallNow()
+	local total = totalTime or ((plan.verify and (budget * 1.45)) or budget)
+	total = math.max(0.4, total)
+	local deadline = started + total
+	local function left()
+		return deadline - wallNow()
+	end
+
+	-- Opening book first: instant, sound, and it saves clock in bullet.
+	if State.useBook and Bot and #session.ucis < 16 then
+		local okBook, book = pcall(function()
+			return Bot.bookMove(session.ucis)
+		end)
+		if okBook and type(book) == "string" and legalByUci(session, book) then
+			log("book " .. book)
+			return {
+				best = book,
+				score = 0,
+				mate = nil,
+				depth = 0,
+				trace = "book",
+				book = true,
+			}
+		end
+	end
+
+	-- Clock nearly gone: a local move now beats a remote timeout.
+	if lowTime or left() < 0.35 then
+		local quick = localSearch(session, math.min(0.18, math.max(0.06, budget)), plan.localDepth or 9)
+		if quick and quick.best then
+			local result = resultFrom(quick)
+			result.trace = "quick " .. tostring(result.best)
+			return result
+		end
+	end
+
+	local mainBudget = math.max(0.1, math.min(budget, left() - 0.15))
+	if mainBudget <= 0.05 then
+		return nil, "no time"
+	end
+	local timeout = math.min(mainBudget + 0.9, math.max(0.35, left()))
+	local main = search(session, mainBudget, timeout, 0.12, plan.localDepth)
+	if not main then
+		return nil, "engine returned no move"
+	end
+	if main.terminal and not main.best then
+		return resultFrom(main)
+	end
+	if not main.best then
+		return nil, "engine returned no move"
+	end
+	local result = resultFrom(main)
+	if main.localFallback then
+		result.trace = "local " .. result.best
+	end
+	if not plan.verify then
+		return result
+	end
+	local pre = evalOf(main, session.myColor) or 0
+	local postBudget = math.min(budget * 0.45, left() - 0.25)
+	if postBudget < 0.1 then
+		return result
+	end
+	local postTimeout = math.min(postBudget + 0.4, left() - 0.05)
+	if postTimeout <= 0.05 then
+		return result
+	end
+	local post, postRes = evaluateMove(session, result.best, postBudget, postTimeout)
+	if not post then
+		return result
+	end
+	result.score = tonumber(postRes.score) or 0
+	result.mate = tonumber(postRes.mate)
+	result.depth = math.max(result.depth, tonumber(postRes.depth) or 0)
+	result.trace = string.format("%s pre=%.0f post=%.0f", result.best, pre, post)
+	if post >= pre - 100 or canExtend == false or left() < 0.55 then
+		return result
+	end
+	local altBudget = math.min(budget * 1.35, left() - 0.25)
+	if altBudget < 0.12 then
+		return result
+	end
+	local alt = search(session, altBudget, math.min(altBudget + 0.9, left()), 0, 0)
+	if alt and alt.best and alt.best ~= result.best then
+		local altPostBudget = math.min(budget * 0.45, left() - 0.15)
+		local altPostTimeout = math.min(altPostBudget + 0.35, left() - 0.05)
+		local altPost, altRes = nil, nil
+		if altPostBudget > 0.05 and altPostTimeout > 0.05 then
+			altPost, altRes = evaluateMove(session, alt.best, altPostBudget, altPostTimeout)
+		end
+		if altPost and altPost > post + 10 then
+			log(string.format("blunder guard: %s=%.0f -> %s=%.0f", result.best, post, alt.best, altPost))
+			result.best = alt.best
+			result.score = tonumber(altRes.score) or 0
+			result.mate = tonumber(altRes.mate)
+			result.depth = math.max(result.depth, tonumber(altRes.depth) or 0)
+			result.trace = string.format("%s=%.0f vs %s=%.0f", result.best, altPost, tostring(main.best), post)
+		end
+	end
+	return result
+end
+
+-- ============================================================
+-- AUTO QUEUE
+-- ============================================================
+local function queueTarget()
+	local mode = State.queueMode
+	if not mode or mode == "Off" then
+		return nil
+	end
+	if mode == "Repeat last" then
+		return State.lastQueueId
+	end
+	return QUEUE_BY_LABEL[mode]
+end
+
+-- setSession reaches Pages -> canSummon, which lazy-requires Admins and is
+-- blocked under an elevated executor identity. That throw lands after the
+-- session is installed, so the game exists but the tail of startBotGame
+-- (page switch, first bot move) never runs. Re-run that tail by hand.
+local function startBotGameSafe(botId)
+	local original = App.canSummon
+	App.canSummon = function()
+		return false
+	end
+	local ok, err = pcall(function()
+		App.startBotGame(botId, "random")
+	end)
+	App.canSummon = original
+	if not ok then
+		log("bot start tail: " .. tostring(err))
+	end
+	local session = App.session
+	if not session or session.kind ~= "bot" then
+		return false
+	end
+	pcall(function()
+		App.pages.show("game")
+	end)
+	pcall(function()
+		App.render({ instant = true })
+	end)
+	pcall(function()
+		App.refreshBars()
+	end)
+	if not session.over and not session:isMyTurn() then
+		pcall(function()
+			App.botTurn()
+		end)
+	end
+	return true
+end
+
+local function startQueue(target)
+	if not target then
+		return false
+	end
+	if target.kind == "online" then
+		local ok, err = pcall(function()
+			App.startSearch(target.id)
+		end)
+		if not ok then
+			log("queue start error: " .. tostring(err))
+		end
+		return App.searching ~= nil
+	end
+	return startBotGameSafe(target.id)
+end
+
+local function autoQueueTick()
+	if not State.autoQueue or not App then
+		return
+	end
+	if State.queueMode == "Off" then
+		return
+	end
+	local now = os.clock()
+	if now < State.nextQueueAt then
+		return
+	end
+	local session = App.session
+	if not session then
+		return
+	end
+	if session.kind == "online" or session.kind == "bot" then
+		if not session.over then
+			return
+		end
+	elseif session.kind == "watch" then
+		return
+	end
+	if App.searching then
+		local since = tonumber(App.searching.since) or now
+		if now - since < 90 then
+			return
+		end
+		pcall(function()
+			App.cancelSearch()
+		end)
+		log("queue timed out, retrying")
+	end
+	local target = queueTarget()
+	if not target then
+		return
+	end
+	State.nextQueueAt = now + math.max(State.queueDelay, 1)
+	State.lastQueueId = target
+	log("auto queue -> " .. target.label)
+	if startQueue(target) then
+		setStatus("queued: " .. target.label)
+	else
+		log("auto queue failed: " .. target.label)
+		State.nextQueueAt = now + 5
+	end
+end
+
+-- ============================================================
+-- LOOP
+-- ============================================================
+local lastReason = nil
+local function note(reason)
+	if lastReason == reason then
+		return
+	end
+	lastReason = reason
+	log("loop: " .. reason)
+end
+
+local function step()
+	if moduleError then
+		note("modules: " .. tostring(moduleError))
+		setStatus("game modules not ready")
+		return
+	end
+	if not State.enabled and not State.force then
+		note("disabled")
+		if State.status ~= "disabled" then
+			setStatus("disabled")
+		end
+		return
+	end
+	if State.busy then
+		note("busy")
+		return
+	end
+	local now = os.clock()
+	if now < State.nextAllowed then
+		note("cooldown")
+		return
+	end
+	local session = App.session
+	if not session then
+		note("no session")
+		setSessionText("no game")
+		setStatus("waiting for a game")
+		return
+	end
+	if session.over then
+		note("session over")
+		if State.lastOverSession ~= session then
+			State.lastOverSession = session
+			overlayClear()
+			Library:Notify({
+				Title = "Game over",
+				Description = "Moves played: " .. tostring(State.moves),
+				Time = 4,
+			})
+		end
+		State.nextQueueAt = math.min(State.nextQueueAt, os.clock() + math.max(State.queueDelay, 1))
+		setSessionText("no game")
+		setStatus("waiting for a game")
+		return
+	end
+	if session.kind == "online" and session.clocks then
+		local okC, mine = pcall(function()
+			return session:clockFor(session.myColor, workspace:GetServerTimeNow()) / 1000
+		end)
+		local okO, theirs = pcall(function()
+			return session:clockFor(-session.myColor, workspace:GetServerTimeNow()) / 1000
+		end)
+		if okC and okO then
+			setSessionText(string.format("online | you %.0fs | opp %.0fs", mine, theirs))
+		else
+			setSessionText("online")
+		end
+	elseif session.kind == "bot" then
+		setSessionText("vs bot")
+	else
+		setSessionText(tostring(session.kind))
+	end
+	if session.kind ~= "online" and session.kind ~= "bot" then
+		note("kind=" .. tostring(session.kind))
+		setStatus("waiting for a game")
+		return
+	end
+	local okTurn, isTurn = pcall(function()
+		return session:isMyTurn()
+	end)
+	if not okTurn or not isTurn then
+		note("opponent turn")
+		setStatus("opponent to move")
+		return
+	end
+	if session.viewPly ~= #session.ucis then
+		note("history view")
+		setStatus("history view, jump to live")
+		return
+	end
+	local ply = #session.ucis
+	if State.lastSession == session and State.lastPly == ply then
+		note("already played ply=" .. tostring(ply))
+		return
+	end
+	lastReason = nil
+	patchGamePage()
+	local forced = State.force
+	State.force = false
+	State.busy = true
+	State.lastSession = session
+	State.lastPly = ply
+	setStatus("thinking...")
+
+	local plan = STRENGTH[State.strength] or STRENGTH.Strong
+	local perMove = moveTime(session)
+	local delay = math.clamp(State.humanDelay or 0, 0, 3)
+	if perMove <= 1.2 then
+		delay = math.min(delay, 0.1)
+	end
+	local searchTime = math.max(0.12, perMove - delay)
+	local cost = plan.verify and 1.45 or 1
+	local budget = math.clamp(searchTime * plan.factor / cost, 0.2, State.thinkTime)
+	log(string.format("think ply=%d kind=%s strength=%s budget=%.2f perMove=%.2f delay=%.2f search=%.2f",
+		ply, session.kind, tostring(State.strength), budget, perMove, delay, searchTime))
+	local t0 = os.clock()
+	local okRem, rem = pcall(function()
+		return session:clockFor(session.myColor, workspace:GetServerTimeNow()) / 1000
+	end)
+	local lowTime = (session.kind == "online" and okRem and type(rem) == "number" and rem <= 4) or false
+	local canExtend = (not okRem or type(rem) ~= "number" or rem > 45)
+	log(string.format("clock rem=%s lowTime=%s canExtend=%s",
+		tostring(rem), tostring(lowTime), tostring(canExtend)))
+	local result, engineError = chooseMove(session, plan, budget, canExtend, lowTime, searchTime)
+	local okResult = result ~= nil
+
+	State.busy = false
+	if not State.enabled and not forced then
+		log("aborted, disabled mid-think")
+		return
+	end
+	if App.session ~= session or session.over or #session.ucis ~= ply then
+		State.lastSession = nil
+		State.lastPly = nil
+		log("position changed mid-think")
+		setStatus("position changed, retrying")
+		State.nextAllowed = os.clock() + 0.2
+		return
+	end
+	if not okResult or type(result) ~= "table" then
+		State.lastSession = nil
+		State.lastPly = nil
+		log("engine fail: " .. tostring(engineError))
+		setStatus("engine call failed")
+		State.nextAllowed = os.clock() + 1.0
+		return
+	end
+	log(string.format("result %.2fs best=%s score=%s depth=%s mate=%s trace=%s",
+		os.clock() - t0, tostring(result.best), tostring(result.score), tostring(result.depth),
+		tostring(result.mate), tostring(result.trace)))
+	if result.terminal then
+		setStatus("game over: " .. tostring(result.terminal))
+		return
+	end
+	overlayApply(session, result)
+
+	if delay > 0 then
+		task.wait(delay)
+		if not State.enabled and not forced then
+			log("aborted after delay")
+			return
+		end
+		if App.session ~= session or session.over or #session.ucis ~= ply then
+			State.lastSession = nil
+			State.lastPly = nil
+			log("position changed during delay")
+			setStatus("position changed, retrying")
+			State.nextAllowed = os.clock() + 0.2
+			return
+		end
+	end
+
+	if not applyBest(session, result) then
+		State.lastSession = nil
+		State.lastPly = nil
+		State.nextAllowed = os.clock() + 1.0
+	end
+end
+
+local lastStatsKey = nil
+local function syncStats(force)
+	local key = string.format("%s|%s|%s|%s", tostring(State.best), tostring(State.eval), tostring(State.depth), tostring(State.moves))
+	if not force and key == lastStatsKey then
+		return
+	end
+	lastStatsKey = key
+	refreshStats()
+end
+
+local connection = nil
+State.nextQueueAt = os.clock() + 5
+if not moduleError then
+	connection = RunService.Heartbeat:Connect(function()
+		pcall(step)
+		pcall(autoQueueTick)
+		pcall(syncStats)
+	end)
+else
+	setStatus("game modules not ready")
+end
+
+syncStats(true)
+setLabel("StatusText", State.status)
+setLabel("SessionText", State.sessionText)
+
+-- ============================================================
+-- UI SETTINGS TAB
+-- ============================================================
+local MenuGroup = Tabs["UI Settings"]:AddGroupbox({
+	Side = "Left",
+	Name = "Menu",
+	IconName = "wrench",
+})
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+	Default = Library.KeybindFrame.Visible,
+	Text = "Open Keybind Menu",
+	Callback = function(value)
+		Library.KeybindFrame.Visible = value
+	end,
+})
+MenuGroup:AddToggle("ShowCustomCursor", {
+	Text = "Custom Cursor",
+	Default = Library.ShowCustomCursor,
+	Callback = function(Value)
+		Library.ShowCustomCursor = Value
+	end,
+})
+MenuGroup:AddToggle("AlwaysOnTop", {
+	Text = "Always On Top",
+	Default = Window.AlwaysOnTop,
+	Callback = function(Value)
+		Window:SetAlwaysOnTop(Value)
+	end,
+})
+MenuGroup:AddToggle("SnowEffect", {
+	Text = "Snow Background",
+	Default = true,
+	Tooltip = "Falling snowflakes behind the UI",
+	Callback = function(Value)
+		if Window.SetSnowEnabled then
+			Window:SetSnowEnabled(Value)
+		end
+	end,
+})
+MenuGroup:AddDropdown("NotificationSide", {
+	Values = { "Left", "Right" },
+	Default = "Right",
+
+	Text = "Notification Side",
+
+	Callback = function(Value)
+		Library:SetNotifySide(Value)
+	end,
+})
+MenuGroup:AddDropdown("DPIDropdown", {
+	Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+	Default = "100%",
+
+	Text = "DPI Scale",
+
+	Callback = function(Value)
+		Value = tostring(Value or "100%"):gsub("%%", "")
+		local DPI = tonumber(Value) or 100
+		Library:SetDPIScale(DPI)
+	end,
+})
+
+do
+	local dpiValue = Options.DPIDropdown and Options.DPIDropdown.Value
+	if typeof(dpiValue) == "table" then
+		for k, v in dpiValue do
+			if v == true then
+				dpiValue = k
+				break
+			elseif typeof(k) == "number" then
+				dpiValue = v
+				break
+			end
+		end
+	end
+	if typeof(dpiValue) == "string" then
+		local cleaned = dpiValue:gsub("%%", "")
+		Library:SetDPIScale(tonumber(cleaned) or 100)
+	elseif typeof(dpiValue) == "number" then
+		Library:SetDPIScale(dpiValue)
+	end
+end
+
+MenuGroup:AddSlider("UICornerSlider", {
+	Text = "Corner Radius",
+	Default = Library.CornerRadius,
+	Min = 0,
+	Max = 20,
+	Rounding = 0,
+	Callback = function(value)
+		Window:SetCornerRadius(value)
+	end,
+})
+
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind")
+	:AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+
+MenuGroup:AddButton("Unload", function()
+	Library:Unload()
+end)
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+-- ============================================================
+-- ADDONS
+-- ============================================================
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+if SaveManager.Ignore then
+	for _, Key in {
+		"BackgroundColor", "MainColor", "AccentColor", "OutlineColor",
+		"FontColor", "FontFace", "BackgroundImage",
+		"ThemeManager_ThemeList", "ThemeManager_CustomThemeList",
+		"ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON",
+	} do
+		SaveManager.Ignore[Key] = nil
+	end
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/RoChess")
+SaveManager:SetSubFolder("place-130878180532794")
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+
+-- Load the config marked as autoload (if any). Runs after the logic is wired.
+SaveManager:LoadAutoloadConfig()
+
+task.defer(function()
+	local dpiValue = Options.DPIDropdown and Options.DPIDropdown.Value
+	if typeof(dpiValue) == "table" then
+		for k, v in dpiValue do
+			if v == true then
+				dpiValue = k
+				break
+			elseif typeof(k) == "number" then
+				dpiValue = v
+				break
+			end
+		end
+	end
+	if typeof(dpiValue) == "string" then
+		local cleaned = dpiValue:gsub("%%", "")
+		Library:SetDPIScale(tonumber(cleaned) or 100)
+	elseif typeof(dpiValue) == "number" then
+		Library:SetDPIScale(dpiValue)
+	end
+
+	if Window.SetSnowEnabled then
+		local snowOn = true
+		if Toggles and Toggles.SnowEffect then
+			snowOn = Toggles.SnowEffect.Value == true
+		end
+		Window:SetSnowEnabled(false)
+		task.wait()
+		Window:SetSnowEnabled(snowOn)
+	end
+end)
+
+-- ============================================================
+-- API / TEARDOWN
+-- ============================================================
+local api
+
+local teardown = false
+local function destroy()
+	if teardown then
+		return
+	end
+	teardown = true
+	State.enabled = false
+	State.autoQueue = false
+	profileStop = true
+	pcall(restoreProfileName)
+	if profileConnection then
+		pcall(function()
+			profileConnection:Disconnect()
+		end)
+		profileConnection = nil
+	end
+	pcall(overlayClear)
+	if connection then
+		pcall(function()
+			connection:Disconnect()
+		end)
+		connection = nil
+	end
+	if antiAfkConnection then
+		pcall(function()
+			antiAfkConnection:Disconnect()
+		end)
+		antiAfkConnection = nil
+	end
+	if getgenv().__ROC_AUTO == api then
+		getgenv().__ROC_AUTO = nil
+	end
+	pcall(function()
+		Library:Unload()
+	end)
+	pcall(function()
+		if Library.ScreenGui then
+			Library.ScreenGui:Destroy()
+		end
+	end)
+	local registry = getgenv().__ROC_AUTO_REG
+	if type(registry) == "table" then
+		for index = #registry, 1, -1 do
+			if registry[index] == api then
+				table.remove(registry, index)
+			end
+		end
+	end
+	if api then
+		api.destroyed = true
+	end
+end
+
+Library:OnUnload(function()
+	destroy()
+end)
+
+api = {
+	State = State,
+	Toggle = function()
+		setEnabled(not State.enabled)
+	end,
+	PlayNow = playNow,
+	destroy = destroy,
+	Grid = function()
+		refreshStats()
+		local grid = Library.Labels and Library.Labels.LiveStats
+		if not grid then
+			return "no grid"
+		end
+		local parts = { tostring(grid) }
+		for _, item in ipairs(grid.Items or {}) do
+			parts[#parts + 1] = tostring(item.Text) .. "=" .. tostring(item.Value)
+		end
+		return table.concat(parts, " ")
+	end,
+	AntiAfk = function()
+		return antiAfkConnection ~= nil
+	end,
+	Probe = function(ucis, budget, strength)
+		local plan = STRENGTH[strength or State.strength] or STRENGTH.Strong
+		local session = Session.new("analysis", { ucis = ucis, myColor = -1 })
+		local b = tonumber(budget) or 1.5
+		local result, err = chooseMove(session, plan, b, nil, nil, b * 1.45)
+		if not result then
+			return "fail: " .. tostring(err)
+		end
+		return string.format("%s score=%s depth=%s trace=%s",
+			tostring(result.best), tostring(result.score), tostring(result.depth), tostring(result.trace))
+	end,
+}
+
+getgenv().__ROC_AUTO = api
+do
+	local registry = getgenv().__ROC_AUTO_REG
+	if type(registry) ~= "table" then
+		registry = {}
+		getgenv().__ROC_AUTO_REG = registry
+	end
+	registry[#registry + 1] = api
+end
+
+log("script loaded")
