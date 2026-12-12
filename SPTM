@@ -1548,6 +1548,11 @@ local function actionBT()
     end
 
     if chain then
+        -- Reset chain state if character respawned so the server re-applies the weight
+        if State.BTChainChar ~= char then
+            State.BTChainSent = nil
+            State.BTChainChar = char
+        end
         -- The request is what equips the chain on the server. The tool can
         -- arrive one tick later, so never gate the request on it being here.
         if State.BTChainSent ~= chain then
@@ -1556,10 +1561,17 @@ local function actionBT()
             State.BTChainAt = os.clock()
             State.AutoChain = true
         end
-        if char and not char:FindFirstChild("BTWeight") then
+        local btTool = char and char:FindFirstChild("BTWeight")
+        if not btTool then
             equipTool("BTWeight")
+            btTool = char and char:FindFirstChild("BTWeight")
         end
-        if char and char:FindFirstChild("BTWeight") then
+        if btTool then
+            if btTool:IsA("Tool") then
+                pcall(function()
+                    btTool:Activate()
+                end)
+            end
             return
         end
         if (os.clock() - (State.BTChainAt or 0)) < 3 then
@@ -3234,7 +3246,6 @@ Library:OnUnload(function()
         getgenv().ZEX_PWT_TOGGLES = nil
     end
 
-    print("[ZEX] Muscle Legends hub unloaded")
 end)
 
-notify("ZEX HUB", "Muscle Legends loaded. Tabs: Auto Train, Auto Farm, Misc.", 5)
+
