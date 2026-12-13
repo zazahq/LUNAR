@@ -23,20 +23,18 @@ do
     end
 end
 
-local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/Library.lua"))()
 
--- Load icons async to not block UI
-task.spawn(function()
-    if not Library:GetIcon("user") then
-        pcall(function()
-            local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
-            local icons = loadstring(source)()
-            if type(icons) == "table" and type(icons.GetAsset) == "function" then
-                Library:SetIconModule(icons)
-            end
-        end)
-    end
-end)
+-- Load Lucide icons before creating tabs so tab icons render immediately
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
 
 local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
@@ -49,22 +47,22 @@ Library.ShowToggleFrameInKeybinds = true
 
 local Window = Library:CreateWindow({
     Title = "LUNAR",
-    Subtitle = "Rob Rush",
-    Footer = "LUNAR",
-    Icon = 99631978572502,
+    Subtitle = "Rob Rush · Premium",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640,
     NotifySide = "Right",
     ShowCustomCursor = false,
-    DisableSearch = true,
-    DisableNotificationBell = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
     Center = true,
     AutoShow = true,
     Closable = true,
     Minimizable = true,
-    MobileToggleIcon = 99631978572502,
-    MobileToggleSize = 54,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
     ShowMobileButtons = true,
     Snow = true,
-    SnowCount = 28,
+    SnowCount = 24,
 })
 
 -- ============================================================
@@ -6118,7 +6116,7 @@ if SaveManager.Ignore then
     end
 end
 
-SaveManager:SetIgnoreIndexes({ "MenuKeybind", "AimBotSmooth", "AimBotFOV", "AutoShootEnabled", "AutoShootKey", "AutoShootRoles", "AutoShootMaxDist", "AutoShootUseFOV", "SilentEnabled", "SilentFOV", "SilentPart", "SilentCircle", "TargetHighlight", "SilentVisible", "SilentPreferUp", "SilentSAPlayers", "SilentSANpcs", "SilentSACivilians", "TargetRoles" })
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
 ThemeManager:SetFolder("ZexHub")
 SaveManager:SetFolder("ZexHub/rob-rush")
 SaveManager:SetSubFolder("main")
@@ -6149,4 +6147,4 @@ task.defer(function()
     end
 end)
 
-print("[Zex Hub] Rob Rush loaded successfully")
+
