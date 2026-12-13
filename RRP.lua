@@ -79,8 +79,9 @@ local CFG = {
 
     -- Silent Aim (Terdsak module)
     SilentEnabled   = false,
-    SilentPart      = "Head",
+    SilentPart      = "Smart",
     SilentFOV       = 150,
+    SilentPredict   = 0, -- 0 = Auto (half RTT + Roblox interp lead)
     SilentVisible   = true,
     SilentCircle    = true,
     TargetHighlight = true,
@@ -344,7 +345,7 @@ local function cfgEmit(v)
             if not s then return nil end
             parts[#parts + 1] = s
         end
-        return "{ " .. table.concat(parts, " | ") .. " }"
+        return "{ " .. table.concat(parts, ", ") .. " }"
     end
     if t == "EnumItem" then
         local enumName, itemName = tostring(v):match("^Enum%.([%w_]+)%.([%w_]+)$")
@@ -466,7 +467,7 @@ local function cfgLoad()
     saved.AimBotFOV = math.clamp(tonumber(saved.AimBotFOV) or CFG.AimBotFOV, 0, 350)
     saved.AimBotSmooth = math.clamp(tonumber(saved.AimBotSmooth) or CFG.AimBotSmooth, 1, 100)
     saved.SilentFOV = math.clamp(tonumber(saved.SilentFOV) or CFG.SilentFOV, 30, 600)
-    if saved.SilentPart ~= "Head" and saved.SilentPart ~= "Chest" then saved.SilentPart = "Head" end
+    if saved.SilentPart ~= "Smart" and saved.SilentPart ~= "Head" and saved.SilentPart ~= "Chest" then saved.SilentPart = "Smart" end
     saved.AutoShootMaxDist = math.clamp(tonumber(saved.AutoShootMaxDist) or CFG.AutoShootMaxDist, 5, 1000)
     for k, v in pairs(saved) do
         local cur = CFG[k]
@@ -686,44 +687,193 @@ end
 local CarHitModule
 local function carHitModule()
     if CarHitModule ~= nil then return CarHitModule or nil end
+    local oldId = getthreadidentity and getthreadidentity()
     local ok, mod = pcall(function()
-        local folder = ReplicatedStorage:FindFirstChild("RobRunCharacter")
+        local folder = ReplicatedStorage:FindFirstChild("RobRushCharacter")
         local carScript = folder and folder:FindFirstChild("CarHit")
         return carScript and require(carScript)
     end)
+    if setthreadidentity and oldId then pcall(setthreadidentity, oldId) end
     CarHitModule = (ok and type(mod) == "table") and mod or false
     return CarHitModule or nil
 end
+task.defer(carHitModule)
 
-function TARGET.carPerson(inst, origin, delta, targetChar)
-    if typeof(inst) ~= "Instance" or typeof(origin) ~= "Vector3" then return nil end
-    if typeof(delta) ~= "Vector3" or delta.Magnitude < 0.5 then return nil end
-    local carHit = carHitModule()
-    if not carHit or type(carHit.carOf) ~= "function" or type(carHit.cast) ~= "function" then return nil end
-    local ok, car, shape = pcall(carHit.carOf, inst)
-    if not ok or not car then return nil end
+TARGET.carShapeCache = setmetatable({}, { __mode = "k" })
+TARGET.partCarCache = setmetatable({}, { __mode = "k" })
+TARGET.seatCache = setmetatable({}, { __mode = "k" })
+
+function TARGET.getCarShape(car)
+    if not car then return nil, nil, true end
+    local cached = TARGET.carShapeCache[car]
+    if cached then
+        if cached.chassis and cached.chassis.Parent then
+            return cached.shape, cached.chassis, cached.noShape
+        end
+        TARGET.carShapeCache[car] = nil
+    end
     local chassis = car:FindFirstChild("Chassis")
-    if not chassis or not chassis:IsA("BasePart") then return nil end
-    local cf = chassis.CFrame
+    if not (chassis and chassis:IsA("BasePart")) then
+        chassis = car.PrimaryPart
+    end
+    local carHit = carHitModule()
+    if not carHit then
+        return nil, chassis, true
+    end
+    local shape = nil
+    -- Primary path: CarHit.carOf(basePart) is the game's native resolver used across all vehicles.
+    if type(carHit.carOf) == "function" then
+        if chassis then
+            local okC, c, s = pcall(carHit.carOf, chassis)
+            if okC and c and s then
+                shape = s
+                chassis = c:FindFirstChild("Chassis") or chassis
+            end
+        end
+        if not shape then
+            for _, desc in ipairs(car:GetDescendants()) do
+                if desc:IsA("BasePart") then
+                    local okC, c, s = pcall(carHit.carOf, desc)
+                    if okC and c and s then
+                        shape = s
+                        chassis = c:FindFirstChild("Chassis") or chassis or desc
+                        break
+                    end
+                end
+            end
+        end
+    end
+    -- Secondary path: only accept carHit.shapes(car) when it returns BOTH shape AND chassis.
+    if not shape and type(carHit.shapes) == "function" then
+        local okS, s, ch = pcall(carHit.shapes, car)
+        if okS and s and ch and typeof(ch) == "Instance" and ch:IsA("BasePart") then
+            shape = s
+            chassis = ch
+        end
+    end
+    local valid = (shape ~= nil) and (chassis ~= nil) and chassis:IsA("BasePart")
+    local entry = {
+        shape = valid and shape or nil,
+        chassis = (chassis and chassis:IsA("BasePart")) and chassis or nil,
+        noShape = not valid,
+    }
+    TARGET.carShapeCache[car] = entry
+    return entry.shape, entry.chassis, entry.noShape
+end
+
+function TARGET.carPerson(inst, origin, delta, targetChar, targetCar, cfOverride)
+    if typeof(origin) ~= "Vector3" or typeof(delta) ~= "Vector3" or delta.Magnitude < 0.5 then return nil end
+    local carHit = carHitModule()
+    if not carHit or type(carHit.cast) ~= "function" then return nil end
+    local car, shape, chassis
+    local instInTargetCar = (targetCar ~= nil) and (typeof(inst) == "Instance") and inst:IsDescendantOf(targetCar)
+    if typeof(inst) == "Instance" and not instInTargetCar then
+        local pCached = TARGET.partCarCache[inst]
+        if pCached then
+            car, shape, chassis = pCached.car, pCached.shape, pCached.chassis
+        elseif type(carHit.carOf) == "function" then
+            local ok, c, s = pcall(carHit.carOf, inst)
+            if ok and c and s then
+                car, shape = c, s
+                chassis = c:FindFirstChild("Chassis")
+                if chassis and chassis:IsA("BasePart") then
+                    TARGET.partCarCache[inst] = { car = c, shape = s, chassis = chassis }
+                    TARGET.carShapeCache[c] = { shape = s, chassis = chassis, noShape = false }
+                end
+            end
+        end
+    end
+    if (not car or not shape) and targetCar then
+        local s, ch = TARGET.getCarShape(targetCar)
+        if s and ch then
+            car, shape, chassis = targetCar, s, ch
+        end
+    end
+    if (not car or not shape) and typeof(inst) == "Instance" and type(carHit.carOf) == "function" then
+        local pCached = TARGET.partCarCache[inst]
+        if pCached then
+            car, shape, chassis = pCached.car, pCached.shape, pCached.chassis
+        else
+            local ok, c, s = pcall(carHit.carOf, inst)
+            if ok and c and s then
+                car, shape = c, s
+                chassis = c:FindFirstChild("Chassis")
+                if chassis and chassis:IsA("BasePart") then
+                    TARGET.partCarCache[inst] = { car = c, shape = s, chassis = chassis }
+                end
+            end
+        end
+    end
+    if not car or not shape or not chassis or not chassis:IsA("BasePart") then
+        return nil
+    end
+    local cf = (typeof(cfOverride) == "CFrame") and cfOverride or chassis.CFrame
+    local castLen = math.max(delta.Magnitude - 0.04, 0.35)
     local ok2, kind, _, person = pcall(carHit.cast, car, shape, cf,
         cf:PointToObjectSpace(origin), cf:VectorToObjectSpace(delta.Unit),
-        delta.Magnitude, LocalPlayer.Character)
-    if not ok2 or kind ~= "person" or type(person) ~= "table" then return nil end
-    local pInst = person.Instance
-    if typeof(pInst) ~= "Instance" then return nil end
-    if targetChar and not pInst:IsDescendantOf(targetChar) then return nil end
-    return person, car
+        castLen, LocalPlayer.Character)
+    if not ok2 then return nil end
+    if kind == "person" and (type(person) == "table" or typeof(person) == "RaycastResult") then
+        local pInst = person.Instance
+        if typeof(pInst) == "Instance" and (not targetChar or pInst:IsDescendantOf(targetChar)) then
+            return person, car, "person"
+        end
+    elseif kind == "through" then
+        return true, car, "through"
+    end
+    return nil, car, kind
 end
 
 function TARGET.seatCar(char)
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not char then return nil end
+    local now = os.clock()
+    local rec = TARGET.seatCache[char]
+    if rec and (now - rec.at) < 0.12 then
+        return rec.car
+    end
+    local hum = (rec and rec.hum and rec.hum.Parent == char and rec.hum) or char:FindFirstChildOfClass("Humanoid")
     local seat = hum and hum.SeatPart
+    if not seat then
+        if rec then
+            rec.hum, rec.seat, rec.car, rec.at = hum, nil, nil, now
+        else
+            TARGET.seatCache[char] = { hum = hum, seat = nil, car = nil, at = now }
+        end
+        return nil
+    end
+    if rec and rec.seat == seat and rec.car and rec.car.Parent then
+        rec.at = now
+        return rec.car
+    end
+    -- Also ask CarHit.carOf(seat) directly so seatCar always matches CarHit's exact vehicle root
+    local carHit = carHitModule()
+    if carHit and type(carHit.carOf) == "function" then
+        local okC, c, s = pcall(carHit.carOf, seat)
+        if okC and c and s then
+            local ch = c:FindFirstChild("Chassis")
+            if ch and ch:IsA("BasePart") then
+                TARGET.carShapeCache[c] = { shape = s, chassis = ch, noShape = false }
+            end
+            TARGET.seatCache[char] = { hum = hum, seat = seat, car = c, at = now }
+            return c
+        end
+    end
     local node = seat
+    local found = nil
+    local fallback = nil
     while node and node ~= Workspace do
-        if node:IsA("Model") then return node end
+        if node:IsA("Model") then
+            if node:GetAttribute("CarKey") ~= nil or node:GetAttribute("RRHeliName") ~= nil or node:FindFirstChild("Chassis") then
+                found = node
+                break
+            end
+            fallback = node
+        end
         node = node.Parent
     end
-    return nil
+    local car = found or fallback
+    TARGET.seatCache[char] = { hum = hum, seat = seat, car = car, at = now }
+    return car
 end
 
 -- Knocked / arrested / surrendered players lie on the ground waiting for a
@@ -740,8 +890,7 @@ end
 -- occupants when there is no standing, visible player.
 function TARGET.seated(char)
     if not char then return false end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    return hum ~= nil and hum.SeatPart ~= nil
+    return TARGET.seatCar(char) ~= nil
 end
 
 TARGET.SEATED_PENALTY = 50000
@@ -769,7 +918,13 @@ end
 -- render, so they must not block either.
 function TARGET.phased(inst)
     if typeof(inst) ~= "Instance" then return false end
-    if inst.Name == "WallTop" or inst:FindFirstAncestor("RRWallTops") then return true end
+    if inst.Name == "WallTop" or inst:FindFirstAncestor("RRWallTops")
+        or inst:FindFirstAncestor("RRInteractFx") or inst:FindFirstAncestor("RRVfx") then
+        return true
+    end
+    if inst:IsA("BasePart") and not inst.CanCollide and inst.Transparency >= 0.95 then
+        return true
+    end
     return TARGET.glass(inst)
 end
 
@@ -791,30 +946,91 @@ function TARGET.rayThrough(origin, direction, params)
     return nil
 end
 
-function TARGET.canSeePoint(char, point)
+function TARGET.muzzlePos(targetPoint)
+    local myChar = LocalPlayer.Character
+    if not myChar then
+        local cam = currentCamera()
+        return cam and cam.CFrame.Position or nil
+    end
+    if type(TARGET.tripodOrigin) == "function" and typeof(targetPoint) == "Vector3" then
+        local gp = TARGET.tripodOrigin(myChar, targetPoint)
+        if typeof(gp) == "Vector3" then return gp end
+    end
+    local root = myChar:FindFirstChild("HumanoidRootPart")
+    if root and root:IsA("BasePart") then
+        local base = root.Position + Vector3.new(0, 1.45, 0)
+        if typeof(targetPoint) == "Vector3" then
+            local d = targetPoint - base
+            if d.Magnitude > 1.8 then
+                return base + d.Unit * 1.35
+            end
+        end
+        return base
+    end
+    local head = myChar:FindFirstChild("RRHitHead") or myChar:FindFirstChild("Head") or myChar:FindFirstChild("UpperTorso")
+    return head and head.Position or nil
+end
+
+function TARGET.canSeePoint(char, point, muzzleOnly)
     local cam = currentCamera()
     if not cam or not char or typeof(point) ~= "Vector3" then return false end
-    local filter = { char }
+    local baseFilter = { char }
     local myChar = LocalPlayer.Character
-    if myChar and myChar ~= char then filter[#filter + 1] = myChar end
+    if myChar and myChar ~= char then baseFilter[#baseFilter + 1] = myChar end
     local myCar = myChar and TARGET.seatCar(myChar)
-    if myCar and myCar ~= char then filter[#filter + 1] = myCar end
-    local params = TARGET.params
-    params.FilterDescendantsInstances = filter
+    if myCar and myCar ~= char then baseFilter[#baseFilter + 1] = myCar end
     local own = TARGET.seatCar(char)
+
     local function clear(from)
-        local delta = point - from
-        if delta.Magnitude < 0.5 then return true end
-        local hit = TARGET.rayThrough(from, delta, params)
-        if not hit then return true end
-        if TARGET.carPerson(hit.Instance, from, delta, char) ~= nil then return true end
-        if own and hit.Instance:IsDescendantOf(own) then return true end
+        if typeof(from) ~= "Vector3" then return false end
+        local totalDelta = point - from
+        if totalDelta.Magnitude < 0.45 then return true end
+        local params = TARGET.params
+        local filter = baseFilter
+        params.FilterDescendantsInstances = filter
+        local copied = false
+        for _ = 1, 4 do
+            local hit = TARGET.rayThrough(from, point - from, params)
+            if not hit then return true end
+            local hitOwn = (own ~= nil) and hit.Instance:IsDescendantOf(own)
+            local res, hitCar, kind = TARGET.carPerson(hit.Instance, from, point - from, char, hitOwn and own or nil)
+            if kind == "person" and res ~= nil then
+                return true
+            end
+            if kind == "through" and hitCar then
+                if own and hitCar == own then
+                    -- Point lies inside occupant hitbox and ray cleared the vehicle's window frame
+                    return true
+                end
+                -- Ray passed cleanly through an intermediate vehicle's windows; keep tracing behind it
+                if not copied then
+                    local nextFilter = {}
+                    for i = 1, #baseFilter do nextFilter[i] = baseFilter[i] end
+                    filter = nextFilter
+                    copied = true
+                end
+                filter[#filter + 1] = hitCar
+                params.FilterDescendantsInstances = filter
+            elseif hitOwn then
+                local _, _, noShape = TARGET.getCarShape(own)
+                return noShape == true
+            else
+                return false
+            end
+        end
+        return false
+    end
+
+    local muzzle = TARGET.muzzlePos(point)
+    if muzzle and clear(muzzle) then return true end
+    if muzzleOnly then
         return false
     end
     if clear(cam.CFrame.Position) then return true end
-    -- third person: the camera can sit behind cover while the muzzle is exposed
     local head = myChar and (myChar:FindFirstChild("RRHitHead") or myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
-    if head and (head.Position - point).Magnitude >= 0.5 then return clear(head.Position) end
+    if head and (not muzzle or (head.Position - muzzle).Magnitude > 0.35) and (head.Position - point).Magnitude >= 0.45 then
+        return clear(head.Position)
+    end
     return false
 end
 
@@ -1205,11 +1421,11 @@ local function rigJoints(char, info)
             R15_BONES.attachCache = cache
         end
         local map = cache[char]
-        if not map then
+        if not map or (map.__retryAt and os.clock() > map.__retryAt) then
             map = {}
             local found = 0
             for key, spec in pairs(specs) do
-                local part = char:FindFirstChild(spec[1])
+                local part = rigPart(char, info, spec[1])
                 if part then
                     for i = 2, #spec do
                         local att = part:FindFirstChild(spec[i])
@@ -1222,11 +1438,16 @@ local function rigJoints(char, info)
                 end
             end
             map.__found = found
-            if found >= 16 then cache[char] = map end
+            if found < 14 then
+                map.__retryAt = os.clock() + 1.0
+            end
+            cache[char] = map
         end
-        if (map.__found or 0) >= 12 then
+        if (map.__found or 0) >= 10 then
             for key, att in pairs(map) do
-                if key ~= "__found" and att then j[key] = att.WorldPosition end
+                if key ~= "__found" and key ~= "__retryAt" and att and att.Parent then
+                    j[key] = att.WorldPosition
+                end
             end
             if j.lHip and j.rHip then
                 j.pelvis = (j.lHip + j.rHip) * 0.5
@@ -1236,50 +1457,80 @@ local function rigJoints(char, info)
                 j.pelvis = j.rHip
             end
         end
-        -- fill anything the attachments did not provide
-        local head = char:FindFirstChild("Head")
-        local upper = char:FindFirstChild("UpperTorso")
-        local lower = char:FindFirstChild("LowerTorso")
-        local luarm = char:FindFirstChild("LeftUpperArm")
-        local llarm = char:FindFirstChild("LeftLowerArm")
-        local lhand = char:FindFirstChild("LeftHand")
-        local ruarm = char:FindFirstChild("RightUpperArm")
-        local rlarm = char:FindFirstChild("RightLowerArm")
-        local rhand = char:FindFirstChild("RightHand")
-        local luleg = char:FindFirstChild("LeftUpperLeg")
-        local llleg = char:FindFirstChild("LeftLowerLeg")
-        local lfoot = char:FindFirstChild("LeftFoot")
-        local ruleg = char:FindFirstChild("RightUpperLeg")
-        local rlleg = char:FindFirstChild("RightLowerLeg")
-        local rfoot = char:FindFirstChild("RightFoot")
-        j.head = j.head or (head and (head.CFrame * Vector3.new(0, -head.Size.Y * 0.5, 0)))
-        j.headTop = j.headTop or edge(head, true)
-        j.neck = j.neck or (upper and (upper.CFrame * Vector3.new(0, upper.Size.Y * 0.5, 0)))
+        -- fill only missing joints via cached rigPart (zero uncached FindFirstChild per frame)
+        if not (j.head and j.headTop) then
+            local head = rigPart(char, info, "Head")
+            j.head = j.head or (head and (head.CFrame * Vector3.new(0, -head.Size.Y * 0.5, 0)))
+            j.headTop = j.headTop or edge(head, true)
+        end
+        if not j.neck then
+            local upper = rigPart(char, info, "UpperTorso")
+            j.neck = upper and (upper.CFrame * Vector3.new(0, upper.Size.Y * 0.5, 0))
+        end
         j.chest = j.neck
-        j.pelvis = j.pelvis or (lower and (lower.CFrame * Vector3.new(0, -lower.Size.Y * 0.5, 0)))
-        j.lShoulder = j.lShoulder or edge(luarm, true)
-        j.lElbow = j.lElbow or edge(luarm, false)
-        j.lWrist = j.lWrist or edge(llarm, false)
-        j.lHand = j.lHand or (lhand and lhand.Position)
-        j.rShoulder = j.rShoulder or edge(ruarm, true)
-        j.rElbow = j.rElbow or edge(ruarm, false)
-        j.rWrist = j.rWrist or edge(rlarm, false)
-        j.rHand = j.rHand or (rhand and rhand.Position)
-        j.lHip = j.lHip or edge(luleg, true)
-        j.lKnee = j.lKnee or edge(luleg, false)
-        j.lAnkle = j.lAnkle or edge(llleg, false)
-        j.lFoot = j.lFoot or (lfoot and lfoot.Position)
-        j.rHip = j.rHip or edge(ruleg, true)
-        j.rKnee = j.rKnee or edge(ruleg, false)
-        j.rAnkle = j.rAnkle or edge(rlleg, false)
-        j.rFoot = j.rFoot or (rfoot and rfoot.Position)
+        if not j.pelvis then
+            local lower = rigPart(char, info, "LowerTorso")
+            j.pelvis = lower and (lower.CFrame * Vector3.new(0, -lower.Size.Y * 0.5, 0))
+        end
+        if not (j.lShoulder and j.lElbow) then
+            local luarm = rigPart(char, info, "LeftUpperArm")
+            j.lShoulder = j.lShoulder or edge(luarm, true)
+            j.lElbow = j.lElbow or edge(luarm, false)
+        end
+        if not j.lWrist then
+            local llarm = rigPart(char, info, "LeftLowerArm")
+            j.lWrist = edge(llarm, false)
+        end
+        if not j.lHand then
+            local lhand = rigPart(char, info, "LeftHand")
+            j.lHand = lhand and lhand.Position
+        end
+        if not (j.rShoulder and j.rElbow) then
+            local ruarm = rigPart(char, info, "RightUpperArm")
+            j.rShoulder = j.rShoulder or edge(ruarm, true)
+            j.rElbow = j.rElbow or edge(ruarm, false)
+        end
+        if not j.rWrist then
+            local rlarm = rigPart(char, info, "RightLowerArm")
+            j.rWrist = edge(rlarm, false)
+        end
+        if not j.rHand then
+            local rhand = rigPart(char, info, "RightHand")
+            j.rHand = rhand and rhand.Position
+        end
+        if not (j.lHip and j.lKnee) then
+            local luleg = rigPart(char, info, "LeftUpperLeg")
+            j.lHip = j.lHip or edge(luleg, true)
+            j.lKnee = j.lKnee or edge(luleg, false)
+        end
+        if not j.lAnkle then
+            local llleg = rigPart(char, info, "LeftLowerLeg")
+            j.lAnkle = edge(llleg, false)
+        end
+        if not j.lFoot then
+            local lfoot = rigPart(char, info, "LeftFoot")
+            j.lFoot = lfoot and lfoot.Position
+        end
+        if not (j.rHip and j.rKnee) then
+            local ruleg = rigPart(char, info, "RightUpperLeg")
+            j.rHip = j.rHip or edge(ruleg, true)
+            j.rKnee = j.rKnee or edge(ruleg, false)
+        end
+        if not j.rAnkle then
+            local rlleg = rigPart(char, info, "RightLowerLeg")
+            j.rAnkle = edge(rlleg, false)
+        end
+        if not j.rFoot then
+            local rfoot = rigPart(char, info, "RightFoot")
+            j.rFoot = rfoot and rfoot.Position
+        end
     else
-        local head = char:FindFirstChild("Head")
-        local torso = char:FindFirstChild("Torso")
-        local larm = char:FindFirstChild("Left Arm")
-        local rarm = char:FindFirstChild("Right Arm")
-        local lleg = char:FindFirstChild("Left Leg")
-        local rleg = char:FindFirstChild("Right Leg")
+        local head = rigPart(char, info, "Head")
+        local torso = rigPart(char, info, "Torso")
+        local larm = rigPart(char, info, "Left Arm")
+        local rarm = rigPart(char, info, "Right Arm")
+        local lleg = rigPart(char, info, "Left Leg")
+        local rleg = rigPart(char, info, "Right Leg")
         j.head = head and (head.CFrame * Vector3.new(0, -head.Size.Y * 0.5, 0))
         j.headTop = edge(head, true)
         j.neck = torso and (torso.CFrame * Vector3.new(0, torso.Size.Y * 0.5, 0))
@@ -1384,12 +1635,14 @@ function ESP_Z.formatWeapon(wid)
     return clean
 end
 
+ESP_Z.segStrokes = setmetatable({}, { __mode = "k" })
 function ESP_Z.placeSeg(f, x, y, w, h, col, outlineOn)
     f.Position = UDim2.fromOffset(x, y)
     f.Size = UDim2.fromOffset(math.max(w, 1), math.max(h, 1))
     setColor(f, "BackgroundColor3", col)
-    if f:FindFirstChild("Stroke") then
-        if f.Stroke.Enabled ~= outlineOn then f.Stroke.Enabled = outlineOn end
+    local st = ESP_Z.segStrokes[f]
+    if st and st.Enabled ~= outlineOn then
+        st.Enabled = outlineOn
     end
     setVisible(f, true)
 end
@@ -1488,6 +1741,7 @@ local function makeEsp(player)
         cs.Transparency = 0.25
         cs.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
         cs.Parent = seg
+        ESP_Z.segStrokes[seg] = cs
         e.corners[i] = seg
     end
 
@@ -1650,7 +1904,7 @@ local function updateEsp(player, dt)
         end
     end
     local vp = viewport()
-    local visible = TARGET.cachedSee(player, char)
+    local visible = CFG.EspChams and TARGET.cachedSee(player, char) or true
     local fade = 0
     if CFG.EspMaxDist > 0 then
         if dist > CFG.EspMaxDist * 0.7 then fade = math.min(1, fade + 0.35) end
@@ -1952,33 +2206,211 @@ end
 local SA = {
     cacheAt = -1, cache = nil,
     autoAt = -1, auto = nil,
+    shotAt = -1, shot = nil,
     hidden = setmetatable({}, { __mode = "k" }),
+    velTrack = setmetatable({}, { __mode = "k" }),
+    rigParts = setmetatable({}, { __mode = "k" }),
+    npcList = {}, npcAt = -1,
+    graceModel = nil, gracePick = nil, graceUntil = 0,
+    autoGracePick = nil, autoGraceUntil = 0,
+    pingSec = 0.075, pingAt = -1,
+    forcedAimAt = -1, forcedWeapon = nil,
     budget = 0,
     target = nil,
 }
 
--- Terdsak part order: head first, then chest and body, regardless of Aim Part.
+-- Fast cached character/NPC hitbox lookup (auto-upgrades once RRHitHead/Hitbox_Chest attach).
+function SA.getRig(model)
+    local r = SA.rigParts[model]
+    if r then
+        local hrp = r.hrp
+        if hrp and hrp.Parent == model then
+            if r.hitReady or (os.clock() - r.at < 0.4) then
+                return r
+            end
+        end
+    end
+    local rrHead = model:FindFirstChild("RRHitHead")
+    local rrChest = model:FindFirstChild("Hitbox_Chest")
+    r = {
+        hum = model:FindFirstChildOfClass("Humanoid"),
+        hrp = model:FindFirstChild("HumanoidRootPart"),
+        head = rrHead or model:FindFirstChild("Head"),
+        chest = rrChest or model:FindFirstChild("UpperTorso"),
+        belly = model:FindFirstChild("Hitbox_Belly"),
+        legs = model:FindFirstChild("Hitbox_Legs"),
+        hitReady = (rrHead ~= nil and rrChest ~= nil),
+        at = os.clock(),
+    }
+    SA.rigParts[model] = r
+    return r
+end
+
+-- Live EMA-smoothed ping sampler (4Hz).
+function SA.pingSeconds()
+    local now = os.clock()
+    if now - SA.pingAt < 0.25 then return SA.pingSec end
+    SA.pingAt = now
+    pcall(function()
+        local item = game:GetService("Stats").Network.ServerStatsItem["Data Ping"]
+        local p = item and item:GetValue()
+        if type(p) == "number" and p > 0 then
+            local s = math.clamp(p / 1000, 0.012, 0.30)
+            SA.pingSec = (SA.pingSec > 0) and (SA.pingSec * 0.72 + s * 0.28) or s
+        end
+    end)
+    return SA.pingSec
+end
+
+-- 2nd-order kinematics tracker: samples over >=25ms replication windows (preventing sub-frame
+-- division jitter), tracks smoothed acceleration (braking/cornering/strafe flips), and measures
+-- directional stability cosine so straight runners/cars get full lead while ADAD jukes damp cleanly.
+function SA.sampleKinematics(key, refPart, physVel)
+    if not key or not refPart or not refPart:IsA("BasePart") then
+        return physVel or Vector3.zero, physVel or Vector3.zero, 1, Vector3.zero
+    end
+    local now = os.clock()
+    local pos = refPart.Position
+    local raw = physVel or refPart.AssemblyLinearVelocity or Vector3.zero
+    local rec = SA.velTrack[key]
+    if not rec then
+        rec = { pos = pos, vel = raw, smooth = raw, accel = Vector3.zero, stab = 1, at = now }
+        SA.velTrack[key] = rec
+        return raw, raw, 1, Vector3.zero
+    end
+    local dt = now - rec.at
+    if dt < 0.024 then
+        -- Within same replication window: blend fresh physics velocity without finite-difference spike
+        if raw.Magnitude > 0.2 then
+            return raw * 0.55 + rec.vel * 0.45, rec.smooth, rec.stab, rec.accel
+        end
+        return rec.vel, rec.smooth, rec.stab, rec.accel
+    end
+    if dt <= 0.40 then
+        local fdVel = (pos - rec.pos) / dt
+        local blended = (raw.Magnitude > 0.5) and (raw * 0.58 + fdVel * 0.42) or fdVel
+        local prevSmooth = rec.smooth
+        local prevHoriz = Vector3.new(prevSmooth.X, 0, prevSmooth.Z)
+        local curHoriz = Vector3.new(blended.X, 0, blended.Z)
+        local stab = 1
+        if prevHoriz.Magnitude > 3.0 and curHoriz.Magnitude > 1.8 then
+            local cosSim = math.clamp(prevHoriz.Unit:Dot(curHoriz.Unit), -1, 1)
+            stab = math.clamp(0.26 + 0.74 * math.max(0, cosSim), 0.26, 1.0)
+        elseif curHoriz.Magnitude < 1.8 and prevHoriz.Magnitude > 4.5 then
+            stab = 0.28
+        end
+        local rawAccel = (blended - prevSmooth) / dt
+        local horizAccel = Vector3.new(rawAccel.X, 0, rawAccel.Z)
+        if horizAccel.Magnitude > 140 then
+            horizAccel = horizAccel.Unit * 140
+        end
+        local alpha = math.clamp(dt / 0.050, 0.30, 0.85)
+        rec.smooth = prevSmooth:Lerp(blended, alpha)
+        rec.accel = rec.accel:Lerp(horizAccel, math.clamp(dt / 0.065, 0.25, 0.70))
+        rec.vel = blended
+        -- Drop stability immediately on reversal; recover smoothly on sustained runs
+        local stabRate = (stab < rec.stab) and 0.85 or math.clamp(dt / 0.055, 0.30, 0.75)
+        rec.stab = rec.stab + (stab - rec.stab) * stabRate
+        rec.pos = pos
+        rec.at = now
+    else
+        rec.pos = pos
+        rec.vel = raw
+        rec.smooth = raw
+        rec.accel = Vector3.zero
+        rec.stab = 1
+        rec.at = now
+    end
+    return rec.vel, rec.smooth, rec.stab, rec.accel
+end
+
+-- Respect SilentPart order so Head aims head-first and Chest aims chest-first.
 local SA_SEE = { "RRHitHead", "Head", "Hitbox_Chest", "UpperTorso", "Hitbox_Belly", "Hitbox_Legs" }
+SA.seeChest = { "Hitbox_Chest", "UpperTorso", "HumanoidRootPart", "RRHitHead", "Head", "Hitbox_Belly", "Hitbox_Legs" }
+SA.seeSeated = { "RRHitHead", "Head", "Hitbox_Chest", "UpperTorso" }
+
 local SA_OFF = {
     Vector3.new(0, 0, 0),
     Vector3.new(0, 1, 0),
     Vector3.new(0, -1, 0),
     Vector3.new(1, 0, 0),
     Vector3.new(-1, 0, 0),
+    Vector3.new(0, 0, 1),
+    Vector3.new(0, 0, -1),
 }
 
--- Aim Part only feeds the screen projection used for scoring; the shot itself
--- lands on the first visible part from SA_SEE, same as Terdsak.
-local function saPart(model)
-    if CFG.SilentPart == "Chest" then
-        return model:FindFirstChild("Hitbox_Chest") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("HumanoidRootPart")
+-- Compact 10-point 3D window grid for seated occupants: covers upper glass band + fore/aft (±Z)
+-- + lateral (±X) with zero redundant overlap, tested via pure-Lua CarHit after a 1-ray wall precheck.
+SA.offSeated = {
+    Vector3.new(0, 0.26, 0),
+    Vector3.new(0, 0.42, 0),
+    Vector3.new(0, 0.06, 0),
+    Vector3.new(0, 0.26, 0.42),
+    Vector3.new(0, 0.26, -0.42),
+    Vector3.new(0.38, 0.26, 0),
+    Vector3.new(-0.38, 0.26, 0),
+    Vector3.new(0.32, 0.38, 0.34),
+    Vector3.new(-0.32, 0.38, -0.34),
+    Vector3.new(0, -0.10, 0.34),
+}
+
+local function saPart(model, rig)
+    rig = rig or SA.getRig(model)
+    if TARGET.seated(model) then
+        return rig.head or rig.chest or rig.hrp
     end
-    return model:FindFirstChild("RRHitHead") or model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
+    if CFG.SilentPart == "Chest" then
+        return rig.chest or rig.hrp
+    elseif CFG.SilentPart == "Smart" then
+        local hrp, head, chest = rig.hrp, rig.head, rig.chest
+        local cam = currentCamera()
+        if hrp and chest and cam then
+            local dist = (hrp.Position - cam.CFrame.Position).Magnitude
+            local vel = hrp.AssemblyLinearVelocity
+            local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+            if (dist > 95 and speed > 24) or dist > 140 then
+                return chest
+            end
+        end
+        return head or chest or hrp
+    end
+    return rig.head or rig.hrp
 end
 
--- Config.range is already converted to studs by the game (rr.dmg.range * M),
--- while rr.dmg.range is the raw meter value. Gating on the raw value cut the
--- picker to ~150 studs on a rifle that actually reaches ~535.
+-- Zero-allocation screen distance: projects primary part ONCE, and only checks extra body parts
+-- when close (< 26 studs) or near the FOV rim (eliminates 85%+ projections when people enter POV).
+function SA.screenDist(cam, cx, cy, rig, primaryPart, bodyDist, effFov)
+    local best2 = nil
+    if primaryPart then
+        local sp, onScreen = cam:WorldToViewportPoint(primaryPart.Position)
+        if sp.Z <= 0 then return nil end
+        local dx, dy = sp.X - cx, sp.Y - cy
+        local d2 = dx * dx + dy * dy
+        if onScreen then best2 = d2 end
+        -- Fast reject: at >26 studs, body height on screen is <115px; if primary part is far outside
+        -- effFov + 125px, no other limb can reach the FOV circle.
+        if bodyDist > 26 then
+            local gate = effFov + 125
+            if d2 > gate * gate then
+                return best2 and math.sqrt(best2) or nil
+            end
+        end
+    end
+    local extras = { rig.head, rig.chest, rig.hrp, rig.legs }
+    for i = 1, 4 do
+        local p = extras[i]
+        if p and p ~= primaryPart then
+            local sp, onScreen = cam:WorldToViewportPoint(p.Position)
+            if sp.Z > 0 and onScreen then
+                local dx, dy = sp.X - cx, sp.Y - cy
+                local d2 = dx * dx + dy * dy
+                if not best2 or d2 < best2 then best2 = d2 end
+            end
+        end
+    end
+    return best2 and math.sqrt(best2) or nil
+end
+
 local function saRange()
     local char = LocalPlayer.Character
     local id = char and char:GetAttribute("Weapon")
@@ -1992,26 +2424,175 @@ local function saRange()
     return 650
 end
 
--- 5 samples per part (center, up, down, right, left, each scaled by 0.35 of
--- the part size). Hidden models are cached for 0.3s, so a full sweep runs at
--- most once per model per cache window.
-local function saVisible(model, origin)
+-- Ultra-fast seated visibility solver (~2 Workspace raycasts total instead of 1,000+):
+--   1. Coarse raycast excluding targetCar + occupants checks if a building wall blocks the car.
+--   2. Pure-Lua CarHit.cast sweeps the 10 window samples in memory (muzzle first, then camera).
+--   3. One confirmation raycast verifies no thin pole/prop blocks the winning window point.
+function SA.visibleSeated(model, rig, ownCar)
+    local anchor = rig.head or rig.chest or rig.hrp
+    if not anchor then return nil end
+    local cam = currentCamera()
+    if not cam then return nil end
+
+    local myChar = LocalPlayer.Character
+    local myCar = myChar and TARGET.seatCar(myChar)
+    local filter = { model, ownCar }
+    if myChar and myChar ~= model then filter[#filter + 1] = myChar end
+    if myCar and myCar ~= ownCar then filter[#filter + 1] = myCar end
+    local params = TARGET.params
+    params.FilterDescendantsInstances = filter
+
+    local function worldClear(from, toPt)
+        if typeof(from) ~= "Vector3" then return false end
+        local d = toPt - from
+        if d.Magnitude < 0.45 then return true end
+        if SA.budget <= 0 then return false end
+        SA.budget = SA.budget - 1
+        local hit = TARGET.rayThrough(from, d, params)
+        if not hit then return true end
+        local hInst = hit.Instance
+        if hInst:IsDescendantOf(ownCar) or hInst:IsDescendantOf(model) then
+            return true
+        end
+        -- Ignore other passengers riding in the same target vehicle
+        local hitChar = hInst:FindFirstAncestorOfClass("Model")
+        if hitChar and hitChar ~= ownCar and TARGET.seatCar(hitChar) == ownCar then
+            local fPass = { hitChar }
+            for i = 1, #filter do fPass[#fPass + 1] = filter[i] end
+            params.FilterDescendantsInstances = fPass
+            local hitAfter = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            if not hitAfter then return true end
+            hInst = hitAfter.Instance
+        end
+        -- If hInst belongs to an external collider of ownCar, ignore it during the wall check
+        -- (CarHit.cast below handles ownCar's window vs. pillar bodywork).
+        local _, hitCar, kind = TARGET.carPerson(hInst, from, d, model, nil)
+        if hitCar == ownCar then
+            local fOwn = { hitCar, hInst }
+            for i = 1, #filter do fOwn[#fOwn + 1] = filter[i] end
+            params.FilterDescendantsInstances = fOwn
+            local hitBehind = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            return hitBehind == nil
+        end
+        if (kind == "through" or kind == "person") and hitCar then
+            local f2 = { hitCar }
+            for i = 1, #filter do f2[#f2 + 1] = filter[i] end
+            params.FilterDescendantsInstances = f2
+            local hit2 = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            return hit2 == nil
+        end
+        return false
+    end
+
+    local anchorPos = anchor.Position
+    local muzzle = TARGET.muzzlePos(anchorPos)
+    local camPos = cam.CFrame.Position
+    local muzzleWallClear = muzzle and worldClear(muzzle, anchorPos) or false
+    local camWallClear = worldClear(camPos, anchorPos)
+    if not muzzleWallClear and not camWallClear then
+        -- Entire vehicle is behind a building wall or terrain hill: 2 rays total and done!
+        return nil
+    end
+
+    local shape, chassis, noShape = TARGET.getCarShape(ownCar)
+    if noShape or not shape or not chassis then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.18, 0)
+    end
+    local carHit = carHitModule()
+    if not carHit or type(carHit.cast) ~= "function" then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.18, 0)
+    end
+
+    local cf = chassis.CFrame
+    local origins = {}
+    if muzzleWallClear and muzzle then origins[#origins + 1] = muzzle end
+    if camWallClear and camPos then origins[#origins + 1] = camPos end
+
+    local parts = { rig.head, rig.chest }
+    local offsets = SA.offSeated
+    local castWorked = false
+
+    for oIdx = 1, #origins do
+        local rayOrigin = origins[oIdx]
+        local maxK = (oIdx == 1) and #offsets or math.min(6, #offsets)
+        for pIdx = 1, 2 do
+            local part = parts[pIdx]
+            if part and part:IsA("BasePart") then
+                local sz = part.Size
+                local pcf = part.CFrame
+                for k = 1, maxK do
+                    local u = offsets[k]
+                    local off = Vector3.new(u.X * sz.X, u.Y * sz.Y, u.Z * sz.Z)
+                    local worldPt = pcf:PointToWorldSpace(off)
+                    local delta = worldPt - rayOrigin
+                    local dist = delta.Magnitude
+                    if dist >= 0.5 then
+                        local ok2, kind, _, person = pcall(carHit.cast, ownCar, shape, cf,
+                            cf:PointToObjectSpace(rayOrigin), cf:VectorToObjectSpace(delta.Unit),
+                            math.max(dist - 0.04, 0.35), myChar)
+                        if ok2 then
+                            castWorked = true
+                            local pass = (kind == "through")
+                                or (kind == "person" and (type(person) == "table" or typeof(person) == "RaycastResult")
+                                    and typeof(person.Instance) == "Instance" and person.Instance:IsDescendantOf(model))
+                            if pass and worldClear(rayOrigin, worldPt) then
+                                return part, off
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Safety fallback if CarHit.cast threw due to executor identity / unindexed custom vehicle
+    if not castWorked then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.20, 0)
+    end
+    return nil
+end
+
+local function saVisible(model, origin, rig)
+    rig = rig or SA.getRig(model)
+    local ownCar = TARGET.seatCar(model)
+    if ownCar then
+        return SA.visibleSeated(model, rig, ownCar)
+    end
     if (SA.hidden[model] or 0) > os.clock() then return nil end
-    for i = 1, #SA_SEE do
-        local part = model:FindFirstChild(SA_SEE[i])
+    local useChest = (CFG.SilentPart == "Chest")
+    local speed = 0
+    local hrp = rig.hrp
+    if hrp then
+        local vel = hrp.AssemblyLinearVelocity
+        speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+        if CFG.SilentPart == "Smart" and origin then
+            local dist = (hrp.Position - origin).Magnitude
+            if (dist > 95 and speed > 24) or dist > 140 then useChest = true end
+        end
+    end
+    local order = useChest and SA.seeChest or SA_SEE
+    for i = 1, #order do
+        local part = model:FindFirstChild(order[i])
         if part and part:IsA("BasePart") then
-            local scaled = part.Size * 0.35
+            local sz = part.Size * 0.22
+            local pcf = part.CFrame
             for k = 1, #SA_OFF do
                 if SA.budget <= 0 then return nil end
                 SA.budget = SA.budget - 1
-                local off = SA_OFF[k] * scaled
-                if TARGET.canSeePoint(model, part.CFrame:PointToWorldSpace(off)) then
+                local off = SA_OFF[k] * sz
+                if TARGET.canSeePoint(model, pcf:PointToWorldSpace(off), true) then
+                    SA.hidden[model] = nil
                     return part, off
                 end
             end
         end
     end
-    if SA.budget > 0 then SA.hidden[model] = os.clock() + 0.3 end
+    if SA.budget > 0 and speed < 14 then
+        SA.hidden[model] = os.clock() + 0.045
+    end
     return nil
 end
 
@@ -2033,33 +2614,53 @@ local function saIsEnemy(t)
     return false
 end
 
--- Ally test copied from Terdsak's target build: whitelist (friend), same
--- party, or same Police role counts as friendly and is never picked.
+-- Throttled NPC cache (4Hz instead of 120Hz) + live player scan: eliminates massive table/bridge
+-- churn when dozens of RRNpcs exist on the map.
 local function saTargets()
     local out = {}
     local myParty = LocalPlayer:GetAttribute("RRParty")
     local myRole = LocalPlayer:GetAttribute("RRRole")
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer then
-            local char, hum = getChar(plr)
-            if char and hum then
-                local role = plr:GetAttribute("RRRole")
-                local ally = whitelisted(plr)
-                if not ally and myParty ~= nil and myParty ~= "" and plr:GetAttribute("RRParty") == myParty then ally = true end
-                if not ally and myRole == "Police" and role == "Police" then ally = true end
-                out[#out + 1] = { model = char, kind = "player", plr = plr, role = role, ally = ally }
+    if CFG.SilentSAPlayers then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local char, hum = getChar(plr)
+                if char and hum then
+                    local role = plr:GetAttribute("RRRole")
+                    local ally = whitelisted(plr)
+                    if not ally and myParty ~= nil and myParty ~= "" and plr:GetAttribute("RRParty") == myParty then ally = true end
+                    if not ally and myRole == "Police" and role == "Police" then ally = true end
+                    if not ally then
+                        out[#out + 1] = { model = char, kind = "player", plr = plr, role = role, ally = false }
+                    end
+                end
             end
         end
     end
-    local folder = Workspace:FindFirstChild("RRNpcs")
-    if folder then
-        for _, model in ipairs(folder:GetChildren()) do
-            if model:IsA("Model") then
-                local hum = model:FindFirstChildOfClass("Humanoid")
-                if hum and hum.Health > 0 and model:GetAttribute("RRState") ~= "Dead" then
-                    local kind = model:GetAttribute("RRKind") or model.Name
-                    out[#out + 1] = { model = model, kind = "npc", civ = kind == "Civilian", role = kind }
+    if CFG.SilentSANpcs then
+        local now = os.clock()
+        if now - SA.npcAt >= 0.25 then
+            SA.npcAt = now
+            local list = {}
+            local folder = Workspace:FindFirstChild("RRNpcs")
+            if folder then
+                for _, model in ipairs(folder:GetChildren()) do
+                    if model:IsA("Model") then
+                        local rig = SA.getRig(model)
+                        local hum = rig.hum
+                        if hum and hum.Health > 0 and model:GetAttribute("RRState") ~= "Dead" then
+                            local kind = model:GetAttribute("RRKind") or model.Name
+                            list[#list + 1] = { model = model, kind = "npc", civ = kind == "Civilian", role = kind, hum = hum }
+                        end
+                    end
                 end
+            end
+            SA.npcList = list
+        end
+        local wantCiv = CFG.SilentSACivilians
+        for i = 1, #SA.npcList do
+            local n = SA.npcList[i]
+            if (not n.civ or wantCiv) and n.model.Parent and n.hum and n.hum.Health > 0 then
+                out[#out + 1] = n
             end
         end
     end
@@ -2068,16 +2669,22 @@ end
 
 -- auto = true is the Auto Shoot pass: player-only, role enemy, not knocked,
 -- within AutoShootMaxDist of the root. Manual pass ignores roles.
-local function saPick(auto)
+-- forceFresh = true bypasses the render cache at the exact instant a shot fires.
+local function saPick(auto, forceFresh)
     if UserInputService:GetFocusedTextBox() then return nil end
     local cam = currentCamera(); if not cam then return nil end
     local now = os.clock()
-    local last = auto and SA.autoAt or SA.cacheAt
-    local cached = auto and SA.auto or SA.cache
-    if now - last < 0.08 then return cached end
+    if not forceFresh then
+        local last = auto and SA.autoAt or SA.cacheAt
+        local cached = auto and SA.auto or SA.cache
+        -- 35Hz render scan keeps CPU near 0% while targetMarkerStep projects at full FPS
+        if now - last < 0.028 then return cached end
+    elseif now - SA.shotAt < 0.003 and SA.shot ~= nil then
+        return SA.shot
+    end
 
     local vp = cam.ViewportSize
-    local centre = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local cx, cy = vp.X * 0.5, vp.Y * 0.5
     local camPos = cam.CFrame.Position
     local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     local from = myRoot and myRoot.Position or camPos
@@ -2085,51 +2692,57 @@ local function saPick(auto)
     local fov = math.clamp(tonumber(CFG.SilentFOV) or 150, 30, 600)
     local shootDist = math.clamp(tonumber(CFG.AutoShootMaxDist) or 250, 5, 1000)
     local rows = {}
-    SA.budget = 200
+    local inFovModels = {}
+    SA.budget = 72
 
     for _, t in ipairs(saTargets()) do
         local allowed = true
-        if t.kind == "player" then
-            if not CFG.SilentSAPlayers then allowed = false end
-            if t.ally then allowed = false end
-        else
-            if not CFG.SilentSANpcs then allowed = false end
-            if t.civ and not CFG.SilentSACivilians then allowed = false end
-        end
-        -- Terdsak applies the role filter to the manual pass too whenever Auto
-        -- Shoot is on; knocked/arrested/distance gates stay auto-only.
-        if allowed and (auto or CFG.AutoShootEnabled) then
-            if not saIsEnemy(t) then allowed = false end
-        end
-        if allowed and auto then
-            local state = t.model:GetAttribute("RRState")
-            if state == "Knocked" or state == "Arrested" or state == "Dead"
-                or t.model:GetAttribute("ArrestingSince") then allowed = false end
-            if allowed then
-                local root = t.model:FindFirstChild("HumanoidRootPart")
-                if not root or (root.Position - from).Magnitude > shootDist then allowed = false end
+        if auto then
+            if not saIsEnemy(t) then
+                allowed = false
+            else
+                local state = t.model:GetAttribute("RRState")
+                if state == "Knocked" or state == "Arrested" or state == "Dead"
+                    or t.model:GetAttribute("ArrestingSince") then
+                    allowed = false
+                end
             end
         end
         if allowed then
-            local part = saPart(t.model)
-            if part then
-                local dist3d = (part.Position - camPos).Magnitude
-                if dist3d <= maxRange then
-                    if auto and not CFG.AutoShootUseFOV then
-                        local k = (CFG.SilentPreferUp and t.model:GetAttribute("RRState") == "Knocked") and 1 or 0
-                        rows[#rows + 1] = { t = t, part = part, d = (part.Position - from).Magnitude, k = k }
-                    else
-                        local sp, onScreen = cam:WorldToViewportPoint(part.Position)
-                        if sp.Z > 0 and onScreen then
-                            local d = (Vector2.new(sp.X, sp.Y) - centre).Magnitude
-                            if d <= fov then
+            local rig = SA.getRig(t.model)
+            local anchor = rig.hrp or rig.head or rig.chest
+            if anchor then
+                local bodyDist = (anchor.Position - from).Magnitude
+                if (not auto or bodyDist <= shootDist) and math.min(bodyDist, (anchor.Position - camPos).Magnitude) <= maxRange then
+                    local part = saPart(t.model, rig)
+                    if part then
+                        if auto and not CFG.AutoShootUseFOV then
+                            local k = (CFG.SilentPreferUp and t.model:GetAttribute("RRState") == "Knocked") and 1 or 0
+                            rows[#rows + 1] = { t = t, part = part, rig = rig, d = bodyDist, k = k }
+                            inFovModels[t.model] = t
+                        else
+                            local effFov = (bodyDist < 14) and math.max(fov, fov * (1 + (14 - bodyDist) * 0.045)) or fov
+                            local d = SA.screenDist(cam, cx, cy, rig, part, bodyDist, effFov)
+                            if d and d <= effFov then
                                 local k = (CFG.SilentPreferUp and t.model:GetAttribute("RRState") == "Knocked") and 1 or 0
-                                rows[#rows + 1] = { t = t, part = part, d = d, k = k }
+                                rows[#rows + 1] = { t = t, part = part, rig = rig, d = d, k = k }
+                                inFovModels[t.model] = t
                             end
                         end
                     end
                 end
             end
+        end
+    end
+
+    -- Only sample kinematics on candidates actually inside FOV / AutoShoot range (typically 0-3 models!)
+    for i = 1, #rows do
+        local m = rows[i].t.model
+        local seatCar = TARGET.seatCar(m)
+        local _, chassis = TARGET.getCarShape(seatCar)
+        local kinPart = chassis or rows[i].rig.hrp or rows[i].part
+        if kinPart then
+            SA.sampleKinematics(seatCar or m, kinPart)
         end
     end
 
@@ -2139,16 +2752,14 @@ local function saPick(auto)
     end)
 
     local result
-    for i = 1, math.min(#rows, 6) do
+    for i = 1, math.min(#rows, 4) do
         local r = rows[i]
         if r.part.Parent == r.t.model then
-            local vpart, off = saVisible(r.t.model, camPos)
+            local vpart, off = saVisible(r.t.model, from, r.rig)
             if vpart then
                 result = { t = r.t, part = vpart, off = off }
                 break
             end
-            -- Visible Only off: the aim part is used through walls, no offset.
-            -- Auto Shoot always demands a clear line, same as Terdsak.
             if not CFG.SilentVisible and not auto then
                 result = { t = r.t, part = r.part }
                 break
@@ -2157,6 +2768,36 @@ local function saPick(auto)
         if SA.budget <= 0 then break end
     end
 
+    -- 140ms pillar-grace hold for moving vehicle occupants
+    if result then
+        if TARGET.seated(result.t.model) then
+            if auto then
+                SA.autoGracePick = result
+                SA.autoGraceUntil = now + 0.14
+            else
+                SA.graceModel = result.t.model
+                SA.gracePick = result
+                SA.graceUntil = now + 0.14
+            end
+        elseif not auto then
+            SA.graceModel = result.t.model
+            SA.gracePick = result
+            SA.graceUntil = now + 0.05
+        end
+    else
+        local gp = auto and SA.autoGracePick or SA.gracePick
+        local gUntil = auto and SA.autoGraceUntil or SA.graceUntil
+        if gp and now < gUntil and gp.part and gp.part.Parent == gp.t.model and inFovModels[gp.t.model] then
+            local rig = SA.getRig(gp.t.model)
+            if rig.hum and rig.hum.Health > 0 and TARGET.seated(gp.t.model) then
+                result = gp
+            end
+        end
+    end
+
+    if forceFresh then
+        SA.shotAt, SA.shot = now, result
+    end
     if auto then
         SA.autoAt, SA.auto = now, result
         SA.target = result and result.t.model or nil
@@ -2193,37 +2834,331 @@ if GunFeel then
     ORIGINAL_CAST = GunFeel.__ZEX_ORIG_CAST
 end
 
--- ============================================================
--- SILENT AIM (HOOKS GunFeel.computeShot)
--- ============================================================
--- Rewriting the camera CFrame before GunFeel builds the shot moves the whole
--- pellet pattern and the direction the server receives. Terdsak does the same:
--- pick inside the screen FOV, then lookAt the visible part plus its offset.
-if GunFeel and type(GunFeel.computeShot) == "function" then
-    GunFeel.__ZEX_ORIG_COMPUTE = GunFeel.__ZEX_ORIG_COMPUTE or GunFeel.computeShot
-    local installed = pcall(function()
-        GunFeel.computeShot = function(weaponCfg, character, aimFrac, camCF, aimed, ignore)
-            if CFG.SilentEnabled and typeof(camCF) == "CFrame" and not UserInputService:GetFocusedTextBox() then
-                local r = (CFG.AutoShootEnabled and not CFG.AutoShootUseFOV) and saPick(true) or saPick(false)
-                if r then
-                    local point = r.part.CFrame:PointToWorldSpace(r.off or Vector3.zero)
-                    local dist = (point - camCF.Position).Magnitude
-                    if dist > 0.5 then
-                        camCF = CFrame.lookAt(camCF.Position, point)
-                        local stats = GENV.__ZEX_STATS
-                        if stats then
-                            stats.computeAims = (stats.computeAims or 0) + 1
-                            stats.lastAim = math.floor(dist)
-                        end
+-- Wire exact server-validated GunFeel.tripod barrel helper into TARGET.muzzlePos so all
+-- visibility checks originate from the real bullet spawn point rather than 3rd-person camera.
+if GunFeel and type(GunFeel.tripod) == "function" and type(GunFeel.lerpTri) == "function" then
+    TARGET.tripodOrigin = function(myChar, targetPos)
+        local root = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if not root or not root:IsA("BasePart") then return nil end
+        local id = myChar:GetAttribute("Weapon")
+        local w = id and WeaponConfig and WeaponConfig[id]
+        local shotPos = w and type(w.rr) == "table" and w.rr.shotPos
+        if not shotPos then return nil end
+        local crouchFrac = (myChar:GetAttribute("RRCrouch") == true) and 1 or 0
+        local okTri, shotTri = pcall(GunFeel.lerpTri, shotPos.stand, shotPos.crouch, crouchFrac)
+        if not okTri or not shotTri then return nil end
+        local rootPos = root.Position
+        local d = targetPos - (rootPos + Vector3.new(0, 1.45, 0))
+        if d.Magnitude < 0.2 then return nil end
+        local okG, _, gp = pcall(GunFeel.tripod, rootPos, d.Unit, shotTri)
+        return (okG and typeof(gp) == "Vector3") and gp or nil
+    end
+end
+
+-- Solve exact tripod barrel origin + unit aim direction with 3 fixed-point iterations.
+function SA.solveTripodShot(weaponCfg, characterPos, aimFrac, fallbackOrigin, fallbackDir, targetPt)
+    local gunPos = fallbackOrigin
+    local aimDir = fallbackDir
+    if type(GunFeel) == "table" and type(GunFeel.tripod) == "function" and type(GunFeel.lerpTri) == "function"
+        and type(weaponCfg) == "table" and type(weaponCfg.rr) == "table" and weaponCfg.rr.shotPos then
+        local okTri, shotTri = pcall(GunFeel.lerpTri, weaponCfg.rr.shotPos.stand, weaponCfg.rr.shotPos.crouch, aimFrac or 0)
+        if okTri and shotTri then
+            local gp = (typeof(fallbackOrigin) == "Vector3" and fallbackOrigin) or (characterPos + Vector3.new(0, 1.45, 0))
+            for _ = 1, 3 do
+                local d = targetPt - gp
+                if d.Magnitude <= 0.08 then break end
+                local okG, _, nextGp = pcall(GunFeel.tripod, characterPos, d.Unit, shotTri)
+                if not okG or typeof(nextGp) ~= "Vector3" then break end
+                gp = nextGp
+            end
+            local finalDelta = targetPt - gp
+            if finalDelta.Magnitude > 0.08 then
+                gunPos = gp
+                aimDir = finalDelta.Unit
+            end
+        end
+    elseif typeof(gunPos) == "Vector3" and (targetPt - gunPos).Magnitude > 0.08 then
+        aimDir = (targetPt - gunPos).Unit
+    end
+    return gunPos, aimDir
+end
+
+-- 2nd-order Auto-Prediction:
+--   • Vehicles: exact circular-arc yaw integration + longitudinal accel/braking + radial approach guard.
+--   • On-foot: transverse/radial decomposition relative to barrel ray + RTT+interp reconciliation +
+--     instant strafe-reversal/deceleration damping + ground-clamped parabolic jump/fall gravity arc.
+function SA.computeLeadDelta(tModel, tCar, rawPt, shooterOrigin)
+    local rig = tModel and SA.getRig(tModel)
+    local hum = rig and rig.hum
+    local seat = hum and hum.SeatPart
+    local isSeated = (seat ~= nil) or (tCar ~= nil)
+    local rayVec = (typeof(shooterOrigin) == "Vector3") and (rawPt - shooterOrigin) or Vector3.new(0, 0, -35)
+    local dist = math.max(rayVec.Magnitude, 0.5)
+    local flatRay = Vector3.new(rayVec.X, 0, rayVec.Z)
+    local rayDirH = (flatRay.Magnitude > 0.2) and flatRay.Unit or Vector3.new(0, 0, -1)
+    local pingSec = SA.pingSeconds()
+    local manualLead = tonumber(CFG.SilentPredict) or 0
+
+    if isSeated then
+        local _, chassis = TARGET.getCarShape(tCar)
+        chassis = chassis or (seat and seat:IsA("BasePart") and seat)
+        if not chassis or not chassis:IsA("BasePart") then return Vector3.zero, true end
+        local linVel, smoothVel, _, accel = SA.sampleKinematics(tCar or tModel, chassis, chassis.AssemblyLinearVelocity)
+        local useLin = linVel:Lerp(smoothVel, 0.25)
+        local angVel = chassis.AssemblyAngularVelocity or Vector3.zero
+        local relArm = rawPt - chassis.Position
+        local pointVel = useLin + angVel:Cross(relArm)
+        local vx, vz = pointVel.X, pointVel.Z
+        local flatSpeed = math.sqrt(vx * vx + vz * vz)
+        if flatSpeed < 1.5 and math.abs(pointVel.Y) < 2.0 then
+            return Vector3.zero, true
+        end
+
+        local lead = manualLead
+        if lead <= 0 then
+            -- Full RTT + server->client vehicle replicator interpolation buffer (~58ms)
+            local base = pingSec * 1.04 + 0.062
+            local speedBoost = math.clamp((flatSpeed - 12) / 75, 0, 0.32)
+            lead = math.clamp(base * (1 + speedBoost * 0.38), 0.075, 0.245)
+            if dist < 14 then
+                lead = lead * math.clamp(0.68 + 0.32 * (dist / 14), 0.68, 1.0)
+            end
+        end
+
+        -- Exact analytic circular-arc integration for turning / drifting vehicles
+        local wy = angVel.Y
+        local dx, dz
+        if math.abs(wy) > 0.08 and flatSpeed > 8 then
+            local theta = math.clamp(wy * lead, -1.05, 1.05)
+            local sinT, oneMinusCos = math.sin(theta), 1 - math.cos(theta)
+            -- Roblox Y-up yaw: d/dt(v) = wy × v = (wy*vz, 0, -wy*vx)
+            dx = (vx * sinT + vz * oneMinusCos) / wy
+            dz = (vz * sinT - vx * oneMinusCos) / wy
+        else
+            dx = vx * lead
+            dz = vz * lead
+        end
+
+        -- Longitudinal acceleration / braking compensation (prevents overshooting braking cars)
+        if accel.Magnitude > 2.5 and flatSpeed > 5 then
+            local moveDir = Vector3.new(vx / flatSpeed, 0, vz / flatSpeed)
+            local longAcc = math.clamp(accel:Dot(moveDir), -85, 65)
+            local accDisp = 0.28 * longAcc * lead * lead
+            dx = dx + moveDir.X * accDisp
+            dz = dz + moveDir.Z * accDisp
+        end
+
+        -- Prevent a vehicle ramming straight toward the shooter from crossing behind the gun barrel
+        local horizDelta = Vector3.new(dx, 0, dz)
+        local radialProj = horizDelta:Dot(rayDirH)
+        local minFront = math.max(2.4, dist * 0.38)
+        if dist + radialProj < minFront then
+            horizDelta = horizDelta + rayDirH * (minFront - (dist + radialProj))
+        end
+
+        local dy = math.clamp(pointVel.Y * lead * 0.55, -2.5, 2.5)
+        return Vector3.new(horizDelta.X, dy, horizDelta.Z), true
+    end
+
+    -- On-foot prediction: transverse/radial split + accel/decel awareness + floor-clamped gravity arc
+    local refPart = rig and rig.hrp
+    if not refPart or not refPart:IsA("BasePart") then return Vector3.zero, false end
+    local instVel, smoothVel, stab, accel = SA.sampleKinematics(tModel, refPart, refPart.AssemblyLinearVelocity)
+    local vel = instVel:Lerp(smoothVel, 1 - stab * 0.60)
+    local horiz = Vector3.new(vel.X, 0, vel.Z)
+    local horizSpeed = horiz.Magnitude
+    local vertSpeed = vel.Y
+    if horizSpeed < 1.1 and math.abs(vertSpeed) < 2.8 then
+        return Vector3.zero, false
+    end
+
+    local lead = manualLead
+    if lead <= 0 then
+        -- Server-time hitboxes require full RTT + Humanoid network interpolation (~52ms)
+        local base = pingSec * 0.96 + 0.052
+        local speedBoost = math.clamp((horizSpeed - 10) / 32, 0, 0.28)
+        lead = math.clamp(base * (1 + speedBoost * 0.28), 0.065, 0.215)
+    end
+
+    -- Deceleration damping: if target is actively braking or reversing a strafe, trim lead immediately
+    local decelFactor = 1.0
+    if horizSpeed > 2.5 and accel.Magnitude > 4.0 then
+        local alongAcc = accel:Dot(horiz.Unit)
+        if alongAcc < -12 then
+            decelFactor = math.clamp(1.0 + alongAcc / 110, 0.48, 1.0)
+        elseif alongAcc > 10 and stab > 0.8 then
+            decelFactor = math.clamp(1.0 + alongAcc / 220, 1.0, 1.12)
+        end
+    end
+
+    -- Decompose horizontal velocity into transverse (cross-screen) and radial (along barrel ray)
+    local radialSpeed = horiz:Dot(rayDirH)
+    local radialVel = rayDirH * radialSpeed
+    local transVel = horiz - radialVel
+
+    local cqcScale = 1.0
+    if dist < 26 then
+        local u = math.clamp((dist - 3.0) / 23.0, 0, 1)
+        cqcScale = 0.42 + 0.58 * (u * u * (3 - 2 * u))
+    end
+
+    local transLead = lead * cqcScale * math.max(stab, 0.45) * decelFactor
+    local radialLead = lead * math.clamp(cqcScale * 0.85, 0.25, 0.95) * math.max(stab, 0.50)
+    local horizDelta = transVel * transLead + radialVel * radialLead
+
+    -- CQC hitbox envelope + anti-barrel-flip guard when an enemy sprints straight into your face
+    if dist < 24 then
+        local maxTrans = math.clamp(dist * 0.105, 0.48, 2.55)
+        local transDelta = transVel * transLead
+        if transDelta.Magnitude > maxTrans then
+            transDelta = transDelta.Unit * maxTrans
+        end
+        local radDisp = radialSpeed * radialLead
+        local minFront = math.max(2.0, dist * 0.42)
+        if dist + radDisp < minFront then
+            radDisp = minFront - dist
+        end
+        horizDelta = transDelta + rayDirH * radDisp
+    end
+
+    local vertDelta = 0
+    if math.abs(vertSpeed) > 2.8 then
+        local g = Workspace.Gravity or 196.2
+        local vLead = lead * math.clamp(cqcScale, 0.55, 1.0)
+        -- Parabolic vertical displacement with floor clamp so falling targets don't aim underground
+        vertDelta = vertSpeed * (vLead * 0.58) - 0.5 * g * (vLead * 0.48) * (vLead * 0.48)
+        if vertSpeed < 0 and hum and hum.FloorMaterial ~= Enum.Material.Air then
+            vertDelta = 0
+        else
+            vertDelta = math.clamp(vertDelta, -1.05, 0.95)
+        end
+    end
+
+    return Vector3.new(horizDelta.X, vertDelta, horizDelta.Z), false
+end
+
+-- Re-verify vehicle window penetration at the FUTURE predicted angle (virtualOrigin = gunPos - leadDelta)
+-- using pure-Lua cached CarHit shapes while keeping gunPos strictly on GunFeel.tripod.
+function SA.resolveCarWindowPoint(tModel, tCar, preferredPart, preferredRawPt, gunPos, leadDelta)
+    if not tModel or not tCar or typeof(gunPos) ~= "Vector3" then return preferredRawPt end
+    local virtualOrigin = gunPos - leadDelta
+    local d0 = preferredRawPt - virtualOrigin
+    if d0.Magnitude >= 0.5 then
+        local _, _, kind0 = TARGET.carPerson(nil, virtualOrigin, d0, tModel, tCar)
+        if kind0 == "person" or kind0 == "through" then
+            return preferredRawPt
+        end
+    end
+    local rig = SA.getRig(tModel)
+    local parts = { preferredPart, rig.head, rig.chest }
+    local offsets = SA.offSeated
+    local seen = {}
+    for i = 1, 3 do
+        local part = parts[i]
+        if part and not seen[part] and part:IsA("BasePart") then
+            seen[part] = true
+            local sz = part.Size
+            local pcf = part.CFrame
+            for k = 1, #offsets do
+                local u = offsets[k]
+                local off = Vector3.new(u.X * sz.X, u.Y * sz.Y, u.Z * sz.Z)
+                local candPt = pcf:PointToWorldSpace(off)
+                local dc = candPt - virtualOrigin
+                if dc.Magnitude >= 0.5 then
+                    local _, _, kindC = TARGET.carPerson(nil, virtualOrigin, dc, tModel, tCar)
+                    if kindC == "person" or kindC == "through" then
+                        return candPt
                     end
                 end
             end
-            -- spread is a number upvalue on GunFeel.spread; zero it for this shot
-            if CFG.NoSpread and type(GunFeel.spread) == "function" and type(debug) == "table" then
+        end
+    end
+    return preferredRawPt
+end
+
+-- ============================================================
+-- SILENT AIM (HOOKS GunFeel.computeShot — Rob Rush v2 compatible)
+-- ============================================================
+-- Uses GunFeel.tripod(character, aimDir, shotPos) directly for inputOrigin so
+-- the shot ALWAYS spawns at the server-validated gun barrel position (~1.6 studs
+-- from torso) at EVERY angle and distance — eliminating 3rd-person camera
+-- sideways drift (which server v2 rejects) and close-range v70 overshoot.
+if GunFeel and type(GunFeel.computeShot) == "function" then
+    GunFeel.__ZEX_ORIG_COMPUTE = GunFeel.__ZEX_ORIG_COMPUTE or GunFeel.computeShot
+    SA.combatRemote = ReplicatedStorage:FindFirstChild("RobRushWeapons")
+        and ReplicatedStorage.RobRushWeapons:FindFirstChild("Combat")
+    local installed = pcall(function()
+        GunFeel.computeShot = function(weaponCfg, character, aimFrac, camCF, aimed, ignore)
+            local picked, rawPt = nil, nil
+            if CFG.SilentEnabled and typeof(camCF) == "CFrame" and not UserInputService:GetFocusedTextBox() then
+                -- Resolve fresh at shot time so CQC motion and fast vehicles have zero cache lag
+                local r = (CFG.AutoShootEnabled and not CFG.AutoShootUseFOV)
+                    and (saPick(true, true) or saPick(false, true))
+                    or saPick(false, true)
+                if r and r.part and r.part.Parent then
+                    rawPt = r.part.CFrame:PointToWorldSpace(r.off or Vector3.zero)
+                    picked = r
+                end
+            end
+            -- Zero spread upvalue on GunFeel.spread whenever NoSpread is on OR Silent Aim is rewriting
+            -- the shot so rapid CQC hipfire never drifts off the solved hitbox vector.
+            if (CFG.NoSpread or picked ~= nil) and type(GunFeel.spread) == "function" and type(debug) == "table" then
                 local okUp, up = pcall(debug.getupvalue, GunFeel.spread, 1)
                 if okUp and type(up) == "table" then up.value = 0 end
             end
-            return GunFeel.__ZEX_ORIG_COMPUTE(weaponCfg, character, aimFrac, camCF, aimed, ignore)
+            local spec = GunFeel.__ZEX_ORIG_COMPUTE(weaponCfg, character, aimFrac, camCF, aimed, ignore)
+            if picked and rawPt and type(spec) == "table" and typeof(character) == "Vector3" then
+                local tModel = picked.t and picked.t.model
+                local tCar = tModel and TARGET.seatCar(tModel)
+                local seedOrigin = (typeof(spec.inputOrigin) == "Vector3" and spec.inputOrigin) or (character + Vector3.new(0, 1.45, 0))
+                local leadDelta, isSeated = SA.computeLeadDelta(tModel, tCar, rawPt, seedOrigin)
+                local targetPoint = rawPt + leadDelta
+
+                local gunPos, aimDir = SA.solveTripodShot(weaponCfg, character, aimFrac, spec.inputOrigin, spec.inputDir, targetPoint)
+
+                -- For moving/parked vehicles, ensure the future barrel-to-target ray clears car pillars
+                -- by re-selecting an open-window hitbox sample while preserving exact tripod gunPos.
+                if isSeated and tCar and typeof(gunPos) == "Vector3" then
+                    local clearRawPt = SA.resolveCarWindowPoint(tModel, tCar, picked.part, rawPt, gunPos, leadDelta)
+                    if (clearRawPt - rawPt).Magnitude > 0.01 then
+                        rawPt = clearRawPt
+                        leadDelta = SA.computeLeadDelta(tModel, tCar, rawPt, gunPos)
+                        targetPoint = rawPt + leadDelta
+                        gunPos, aimDir = SA.solveTripodShot(weaponCfg, character, aimFrac, spec.inputOrigin, spec.inputDir, targetPoint)
+                    end
+                end
+
+                if typeof(gunPos) == "Vector3" and typeof(aimDir) == "Vector3" then
+                    spec.origin = gunPos
+                    spec.inputOrigin = gunPos
+                    spec.inputDir = aimDir
+                    spec.dir = aimDir
+                    spec.start = 0
+                    if type(spec.pellets) == "table" then
+                        for i = 1, #spec.pellets do spec.pellets[i] = aimDir end
+                    end
+                    if SA.combatRemote and SA.combatRemote:IsA("RemoteEvent") then
+                        pcall(function()
+                            local now = os.clock()
+                            local curWep = LocalPlayer.Character and LocalPlayer.Character:GetAttribute("Weapon")
+                            if (CFG.NoSpread or CFG.SilentEnabled) and (not SA.forcedAim or curWep ~= SA.forcedWeapon or (now - SA.forcedAimAt) > 0.4) then
+                                SA.forcedAim = true
+                                SA.forcedAimAt = now
+                                SA.forcedWeapon = curWep
+                                SA.combatRemote:FireServer("aimstate", true, false)
+                            end
+                            local aimModel = (tModel and tModel:GetAttribute("RRKind")) and tModel or nil
+                            SA.combatRemote:FireServer("aim", aimModel, aimDir, gunPos)
+                        end)
+                    end
+                    local stats = GENV.__ZEX_STATS
+                    if stats then
+                        stats.computeAims = (stats.computeAims or 0) + 1
+                        stats.lastAim = math.floor((targetPoint - gunPos).Magnitude)
+                    end
+                end
+            end
+            return spec
         end
     end)
     GunFeel.__ZEX_COMPUTE_HOOKED = installed
@@ -2810,7 +3745,7 @@ local function targetMarkerStep()
     end
     local hs, hon = cam:WorldToViewportPoint(head.Position)
     local rs, ron = cam:WorldToViewportPoint(hrp.Position)
-    if not hon or not ron or hs.Z <= 0 or rs.Z <= 0 then
+    if (not hon and not ron) or hs.Z <= 0 or rs.Z <= 0 then
         if root then root.Visible = false end
         return
     end
@@ -4361,6 +5296,7 @@ end
 local ESP_WAS_ON = false
 local ESP_SCRUB_AT = 0
 local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
+    if setthreadidentity then pcall(setthreadidentity, 8) end
     CAM_FRAME = Workspace.CurrentCamera
     VIS.budget = VIS.perFrame
     if ESP_GUI then setEnabled(ESP_GUI, CFG.EspEnabled) end
@@ -4478,6 +5414,9 @@ local Tabs = {
     Settings = Window:AddTab("Settings", "settings"),
 }
 
+-- Function scope to stay under Luau 200-local register limit
+local function __ZEX_BUILD_UI()
+
 -- ============================================================
 -- AIM TAB
 -- ============================================================
@@ -4507,8 +5446,9 @@ end
 -- Silent Aim (Terdsak)
 local SilentSec = Tabs.Aim:AddLeftGroupbox("Silent Aim")
 SilentSec:AddToggle("SilentEnabled", { Text = "Silent Aim", Default = CFG.SilentEnabled, Callback = function(v) CFG.SilentEnabled = v; if v then CFG.AimBotEnabled = false; Toggles.AimBotEnabled:SetValue(false) end; cfgSave() end })
-SilentSec:AddDropdown("SilentPart", { Text = "Aim Part", Values = { "Head", "Chest" }, Default = CFG.SilentPart, Callback = function(v) CFG.SilentPart = v; cfgSave() end })
+SilentSec:AddDropdown("SilentPart", { Text = "Aim Part", Values = { "Smart", "Head", "Chest" }, Default = CFG.SilentPart, Tooltip = "Smart = Head unless far AND sprinting hard (or extreme range).", Callback = function(v) CFG.SilentPart = v; cfgSave() end })
 SilentSec:AddSlider("SilentFOV", { Text = "FOV", Default = CFG.SilentFOV, Min = 30, Max = 600, Rounding = 0, Callback = function(v) CFG.SilentFOV = v; cfgSave() end })
+SilentSec:AddSlider("SilentPredict", { Text = "Prediction (0 = Auto Ping)", Default = CFG.SilentPredict, Min = 0, Max = 0.25, Rounding = 3, Tooltip = "0 = Auto (ping-scaled, strong lead). Raise manually only if Auto still undershoots.", Callback = function(v) CFG.SilentPredict = v; cfgSave() end })
 SilentSec:AddToggle("SilentCircle", { Text = "Show FOV Circle", Default = CFG.SilentCircle, Callback = function(v) CFG.SilentCircle = v; cfgSave() end })
 SilentSec:AddToggle("TargetHighlight", { Text = "Target Marker", Default = CFG.TargetHighlight, Tooltip = "Draws a clean corner-bracket reticle and tag on the current Silent Aim / Auto Shoot target.", Callback = function(v) CFG.TargetHighlight = v; cfgSave() end })
 SilentSec:AddToggle("SilentVisible", { Text = "Visible Only", Default = CFG.SilentVisible, Callback = function(v) CFG.SilentVisible = v; cfgSave() end })
@@ -6147,4 +7087,6 @@ task.defer(function()
     end
 end)
 
+end
+__ZEX_BUILD_UI()
 
