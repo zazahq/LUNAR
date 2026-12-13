@@ -3971,6 +3971,25 @@ local Tabs = {
 -- AIM TAB
 -- ============================================================
 -- Silent Aim Section
+do
+    local SilentSec = Tabs.Aim:AddLeftGroupbox("Silent Aim")
+    SilentSec:AddToggle("SilentEnabled", { Text = "Enabled", Default = CFG.SilentEnabled, Callback = function(v) CFG.SilentEnabled = v; if v then CFG.AimBotEnabled = false; Toggles.AimBotEnabled:SetValue(false) end end })
+    SilentSec:AddToggle("SilentCircle", { Text = "FOV Circle", Default = CFG.SilentCircle, Callback = function(v) CFG.SilentCircle = v end })
+    SilentSec:AddToggle("SilentVisible", { Text = "Visible Only", Default = CFG.SilentVisible, Callback = function(v) CFG.SilentVisible = v end })
+    SilentSec:AddToggle("SilentTeamCheck", { Text = "Team Check", Default = CFG.SilentTeamCheck, Callback = function(v) CFG.SilentTeamCheck = v end })
+    SilentSec:AddDropdown("SilentPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = aimPartDefault(CFG.SilentPart), Callback = function(v) CFG.SilentPart = v end })
+    SilentSec:AddSlider("SilentFOV", { Text = "FOV", Default = CFG.SilentFOV, Min = 0, Max = 360, Rounding = 0, Callback = function(v) CFG.SilentFOV = v end })
+    SilentSec:AddSlider("SilentPredict", { Text = "Prediction", Default = CFG.SilentPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.SilentPredict = v end })
+    SilentSec:AddSlider("SilentHitChance", { Text = "Hit Chance %", Default = CFG.SilentHitChance, Min = 0, Max = 100, Rounding = 0, Callback = function(v) CFG.SilentHitChance = v end })
+    SilentSec:AddSlider("SilentMaxDist", { Text = "Max Distance (0=unlimited)", Default = CFG.SilentMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.SilentMaxDist = v end })
+    SilentSec:AddLabel("Keybind"):AddKeyPicker("SilentKey", { Default = "LeftAlt", Text = "Silent Aim Key", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.SilentKey = n end end })
+    SilentSec:AddToggle("SilentUseFOV", { Text = "Use FOV", Default = CFG.SilentUseFOV, Tooltip = "On: FOV sweep. Off: locked target only", Callback = function(v) CFG.SilentUseFOV = v; CFG.SilentTargetMode = not v; if v then SILENT_TARGET = nil; hideSilentLine() end; cfgSave() end })
+    SilentSec:AddLabel("Target keybind"):AddKeyPicker("SilentTargetKey", { Default = "G", Text = "Lock / unlock target", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.SilentTargetKey = n end end })
+    SilentSec:AddToggle("SilentTargetToggle", { Text = "Toggle mode", Default = CFG.SilentTargetToggle, Tooltip = "On: tap to lock. Off: hold to lock", Callback = function(v) CFG.SilentTargetToggle = v end })
+    SilentSec:AddSlider("SilentTargetRadius", { Text = "Select radius (px)", Default = CFG.SilentTargetRadius, Min = 20, Max = 1200, Rounding = 0, Callback = function(v) CFG.SilentTargetRadius = v end })
+    SilentSec:AddToggle("SilentTargetLine", { Text = "Target dot", Default = CFG.SilentTargetLine, Tooltip = "Rainbow dot above the locked player's head", Callback = function(v) CFG.SilentTargetLine = v; if not v then hideSilentLine() end end })
+    SilentSec:AddSlider("SilentDotSize", { Text = "Dot size", Default = CFG.SilentDotSize, Min = 6, Max = 22, Rounding = 0, Callback = function(v) CFG.SilentDotSize = v end })
+end
 -- Aimbot Section
 local AimSec = Tabs.Aim:AddRightGroupbox("Aimbot (Mouse)")
 AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v; if v then CFG.SilentEnabled = false; Toggles.SilentEnabled:SetValue(false) end end })
@@ -5368,4 +5387,3 @@ task.defer(function()
     end
 end)
 
-print("[Zex Hub] Rob Rush loaded successfully")
