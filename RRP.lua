@@ -99,10 +99,11 @@ local CFG = {
     AvatarSkinOn = false,
     AvatarFit = 1,
 
-    -- Aimbot (Mouse)
+    -- Aimbot (Mouse / Camera Hybrid)
     AimBotEnabled   = false,
+    AimBotMethod    = "Auto",
     AimBotKeyHold   = true,
-    AimBotKey       = Enum.KeyCode.Q,
+    AimBotKey       = "Q",
     AimBotPart      = "Head",
     AimBotFOV       = 350,
     AimBotSmooth    = 50,
@@ -464,8 +465,11 @@ local function cfgLoad()
         end
     end
     -- Slider ranges are authoritative: old configs can hold values past them.
-    saved.AimBotFOV = math.clamp(tonumber(saved.AimBotFOV) or CFG.AimBotFOV, 0, 350)
+    saved.AimBotFOV = math.clamp(tonumber(saved.AimBotFOV) or CFG.AimBotFOV, 15, 600)
     saved.AimBotSmooth = math.clamp(tonumber(saved.AimBotSmooth) or CFG.AimBotSmooth, 1, 100)
+    if typeof(saved.AimBotKey) == "EnumItem" then saved.AimBotKey = saved.AimBotKey.Name end
+    if type(saved.AimBotPart) ~= "string" or saved.AimBotPart == "" then saved.AimBotPart = CFG.AimBotPart end
+    if saved.AimBotMethod ~= "Auto" and saved.AimBotMethod ~= "Mouse" and saved.AimBotMethod ~= "Camera" then saved.AimBotMethod = "Auto" end
     saved.SilentFOV = math.clamp(tonumber(saved.SilentFOV) or CFG.SilentFOV, 30, 600)
     if saved.SilentPart ~= "Smart" and saved.SilentPart ~= "Head" and saved.SilentPart ~= "Chest" then saved.SilentPart = "Smart" end
     saved.AutoShootMaxDist = math.clamp(tonumber(saved.AutoShootMaxDist) or CFG.AutoShootMaxDist, 5, 1000)
@@ -877,12 +881,16 @@ function TARGET.seatCar(char)
 end
 
 -- Knocked / arrested / surrendered players lie on the ground waiting for a
--- revive. They cannot fight back, so aim features must not spend shots on
--- them while a standing target is available.
+-- revive. Only treat actual incapacitated states as downed (never normal living states).
+TARGET.DOWNED_STATES = {
+    Knocked = true, Downed = true, Arrested = true,
+    Surrendered = true, Dead = true, Ragdoll = true, Cuffed = true,
+}
 function TARGET.downed(char)
     if not char then return false end
+    if char:GetAttribute("ArrestingSince") ~= nil then return true end
     local state = char:GetAttribute("RRState")
-    return state ~= nil and state ~= ""
+    return type(state) == "string" and TARGET.DOWNED_STATES[state] == true
 end
 
 -- A player sitting in a car is protected by the chassis and harder to hit.
@@ -1139,6 +1147,33 @@ end)
 UserInputService.WindowFocusReleased:Connect(function() table.clear(KEY_DOWN) end)
 UserInputService.TextBoxFocusReleased:Connect(function() table.clear(KEY_DOWN) end)
 
+TARGET.SPECIAL_INPUTS = {
+    MB1 = Enum.UserInputType.MouseButton1,
+    MB2 = Enum.UserInputType.MouseButton2,
+    MB3 = Enum.UserInputType.MouseButton3,
+    MouseButton1 = Enum.UserInputType.MouseButton1,
+    MouseButton2 = Enum.UserInputType.MouseButton2,
+    MouseButton3 = Enum.UserInputType.MouseButton3,
+    LShift = Enum.KeyCode.LeftShift,
+    RShift = Enum.KeyCode.RightShift,
+    LAlt = Enum.KeyCode.LeftAlt,
+    RAlt = Enum.KeyCode.RightAlt,
+    LCtrl = Enum.KeyCode.LeftControl,
+    RCtrl = Enum.KeyCode.RightControl,
+    Tab = Enum.KeyCode.Tab,
+    CapsLock = Enum.KeyCode.CapsLock,
+}
+
+function TARGET.menuOpen()
+    if not Library then return false end
+    if Library.Toggled == true or Library.Open == true then return true end
+    local win = Library.Window
+    if win and win.MainFrame and win.MainFrame.Visible == true and Library.Toggled ~= false then
+        return true
+    end
+    return false
+end
+
 local function keyHeld(key)
     if typeof(key) ~= "EnumItem" then return false end
     if KEY_DOWN[key] == true then return true end
@@ -1148,7 +1183,12 @@ local function keyHeld(key)
 end
 
 local function keyName(value)
-    if typeof(value) == "EnumItem" then return value.Name end
+    if typeof(value) == "EnumItem" then
+        if value == Enum.UserInputType.MouseButton1 then return "MB1" end
+        if value == Enum.UserInputType.MouseButton2 then return "MB2" end
+        if value == Enum.UserInputType.MouseButton3 then return "MB3" end
+        return value.Name
+    end
     if type(value) == "table" then
         for k, v in pairs(value) do
             if v == true then return keyName(k) end
@@ -1159,6 +1199,9 @@ local function keyName(value)
     if type(value) == "boolean" then return "" end
     local s = tostring(value or "")
     s = s:gsub("^Enum%.KeyCode%.", ""):gsub("^Enum%.UserInputType%.", "")
+    if s == "MouseButton1" then return "MB1" end
+    if s == "MouseButton2" then return "MB2" end
+    if s == "MouseButton3" then return "MB3" end
     if s == "" or s == "None" or s == "Unknown" then return "" end
     return s
 end
@@ -1167,6 +1210,8 @@ local function keyHeldValue(value)
     if typeof(value) == "EnumItem" then return keyHeld(value) end
     local name = keyName(value)
     if name ~= "" then
+        local special = TARGET.SPECIAL_INPUTS[name]
+        if special then return keyHeld(special) end
         local ok, code = pcall(function() return Enum.KeyCode[name] end)
         if ok and code then return keyHeld(code) end
         local ok2, btn = pcall(function() return Enum.UserInputType[name] end)
@@ -1188,15 +1233,43 @@ local function liveKey(cfgValue, pickerId)
     return cfgValue
 end
 
--- Hold mode: the key is the trigger. Toggle mode: the key flips the aimbot
--- on and off, and a latch keeps one press from flipping it twice per frame.
+-- Hold / Toggle / Always key state resolver compatible with LUNAR-UI KeyPicker
+-- (supports MB1/MB2/MB3, LShift/LAlt/LCtrl, modifier combos, and right-click Mode menu).
 local function aimbotKeyDown()
     local st = GENV.__ZEX_AIM_KEY
     if not st then
         st = { toggled = false, wasDown = false }
         GENV.__ZEX_AIM_KEY = st
     end
-    local down = keyHeldValue(liveKey(CFG.AimBotKey, "AimBotKey"))
+    local kp = Options and Options.AimBotKey
+    if kp and kp.Mode == "Always" then
+        return true
+    end
+    if Library and Library.IsPicking then
+        return false
+    end
+    local modsOk = true
+    if kp and type(kp.Modifiers) == "table" and #kp.Modifiers > 0 then
+        for i = 1, #kp.Modifiers do
+            if not keyHeldValue(kp.Modifiers[i]) then
+                modsOk = false
+                break
+            end
+        end
+    end
+    local keyVal = liveKey(CFG.AimBotKey, "AimBotKey")
+    if keyName(keyVal) == "" then
+        return not CFG.AimBotKeyHold
+    end
+    if kp and (kp.Mode == "Hold" or kp.Mode == "Toggle") and st.lastKpMode ~= kp.Mode then
+        st.lastKpMode = kp.Mode
+        local wantHold = (kp.Mode == "Hold")
+        if CFG.AimBotKeyHold ~= wantHold then
+            CFG.AimBotKeyHold = wantHold
+            pcall(function() if Toggles and Toggles.AimBotKeyHold then Toggles.AimBotKeyHold:SetValue(wantHold) end end)
+        end
+    end
+    local down = modsOk and keyHeldValue(keyVal)
     local wasDown = st.wasDown
     st.wasDown = down
     if CFG.AimBotKeyHold then
@@ -1204,7 +1277,7 @@ local function aimbotKeyDown()
         return down
     end
     local blocked = UserInputService:GetFocusedTextBox() ~= nil
-        or (CFG.AimBotMenuPause and Library and Library.Open)
+        or (CFG.AimBotMenuPause and TARGET.menuOpen())
     if down and not wasDown and not blocked then
         st.toggled = not st.toggled
     end
@@ -1213,14 +1286,14 @@ end
 
 local function resolveAimKey(value)
     if typeof(value) == "EnumItem" then return value end
-    local ok, code = pcall(function() return Enum.KeyCode[value] end)
+    local name = keyName(value)
+    local special = TARGET.SPECIAL_INPUTS[name]
+    if special then return special end
+    local ok, code = pcall(function() return Enum.KeyCode[name] end)
     if ok and code then return code end
-    local ok2, btn = pcall(function() return Enum.UserInputType[value] end)
-    if ok2 and btn and btn.Name:find("Mouse") then return btn end
-    for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
-        if item.Name == value then return item end
-    end
-    return Enum.KeyCode.LeftAlt
+    local ok2, btn = pcall(function() return Enum.UserInputType[name] end)
+    if ok2 and btn then return btn end
+    return Enum.KeyCode.Q
 end
 
 GENV.__ZEX_KEYS = KEY_DOWN
@@ -1240,6 +1313,7 @@ do
     if old then pcall(function() old:Disconnect() end) end
     GENV.__ZEX_RENDER_CONN = nil
     pcall(function() RunService:UnbindFromRenderStep("ZEX_SPRINT_FIX") end)
+    pcall(function() RunService:UnbindFromRenderStep("ZEX_AIMBOT_STEP") end)
     if GENV.__ZEX_SPRINT_HB then pcall(function() GENV.__ZEX_SPRINT_HB:Disconnect() end) end
     GENV.__ZEX_SPRINT_HB = nil
     -- a previous instance may have died mid-burst with the trigger held
@@ -3331,70 +3405,209 @@ end
 
 local function aimbotPick()
     local cam = currentCamera(); if not cam then return nil end
-    local vp = cam.ViewportSize; local centre = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-    local fov = math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 350) * (vp.Y / 1080)
+    local vp = cam.ViewportSize
+    local freeMouse = (UserInputService.MouseBehavior == Enum.MouseBehavior.Default) and (CFG.AimBotMethod == "Mouse")
+    local ref = freeMouse and cursorRef() or Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local fov = math.clamp(tonumber(CFG.AimBotFOV) or 350, 15, 600) * (vp.Y / 1080)
     local predict = tonumber(CFG.AimBotPredict) or 0
     local maxDist = tonumber(CFG.AimBotMaxDist) or 0
     local camPos = cam.CFrame.Position
+    local partChoice = (type(CFG.AimBotPart) == "string" and CFG.AimBotPart ~= "") and CFG.AimBotPart or "Head"
+    local myParty = LocalPlayer:GetAttribute("RRParty")
     local inCone = 0
     local best, bestPart, bestChar, bestScore, bestScreen
-    for _, player in ipairs(Players:GetPlayers()) do
-        local char, hum = getChar(player)
-        if char then
-            local part, base = aimSolve(char, CFG.AimBotPart, centre)
-            if part and base and (maxDist <= 0 or (base - camPos).Magnitude <= maxDist) and TARGET.valid(player, part, CFG.AimBotTeam, nil, char, hum) then
-                local point = base
-                if predict > 0 then point = point + part.AssemblyLinearVelocity * predict end
-                local sp, onScreen = cam:WorldToViewportPoint(point)
-                if onScreen and sp.Z > 0 then
-                    local screen = Vector2.new(sp.X, sp.Y)
-                    local score = (screen - centre).Magnitude
-                    if score <= fov then
-                        inCone = inCone + 1
-                        if not bestScore or score < bestScore then
-                            if not CFG.AimBotVisible or TARGET.cachedSee(player, char) then
-                                best, bestPart, bestChar, bestScore, bestScreen = point, part, char, score, screen
-                            end
-                        end
-                    end
+
+    local function evaluateModel(char, hum, player)
+        local part, base = aimSolve(char, partChoice, ref)
+        if not part or not base then return end
+        if maxDist > 0 and (base - camPos).Magnitude > maxDist then return end
+        if player then
+            if myParty ~= nil and myParty ~= "" and player:GetAttribute("RRParty") == myParty then return end
+            if not TARGET.valid(player, part, CFG.AimBotTeam, nil, char, hum) then return end
+        else
+            if not hum or hum.Health <= 0 or char:GetAttribute("RRState") == "Dead" then return end
+            if CFG.IgnoreDowned and TARGET.downed(char) then return end
+        end
+
+        local point = base
+        if predict > 0 then
+            local seatCar = TARGET.seatCar(char)
+            local _, chassis = TARGET.getCarShape(seatCar)
+            local velPart = chassis or char:FindFirstChild("HumanoidRootPart") or part
+            local vel = (velPart and velPart:IsA("BasePart") and velPart.AssemblyLinearVelocity) or Vector3.zero
+            point = point + Vector3.new(vel.X, vel.Y * 0.45, vel.Z) * predict
+        end
+
+        local sp, onScreen = cam:WorldToViewportPoint(point)
+        if not (onScreen and sp.Z > 0) then return end
+        local screen = Vector2.new(sp.X, sp.Y)
+        local distPx = (screen - ref).Magnitude
+        local isSticky = (AIMBOT.lockedChar ~= nil and char == AIMBOT.lockedChar)
+        local limitFov = isSticky and (fov * 1.35) or fov
+        if distPx > limitFov then return end
+
+        inCone = inCone + 1
+        -- Give active sticky target a gentle hysteresis bonus so aim doesn't bounce between overlapping enemies
+        local score = isSticky and (distPx * 0.72) or distPx
+        if not bestScore or score < bestScore then
+            local visOk = true
+            if CFG.AimBotVisible then
+                local ownCar = TARGET.seatCar(char)
+                if ownCar then
+                    visOk = SA.visibleSeated(char, SA.getRig(char), ownCar) ~= nil
+                elseif player then
+                    visOk = TARGET.cachedSee(player, char)
+                else
+                    visOk = TARGET.canSeePoint(char, base, false)
                 end
+            end
+            if visOk then
+                best, bestPart, bestChar, bestScore, bestScreen = point, part, char, score, screen
             end
         end
     end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local char, hum = getChar(player)
+            if char then
+                evaluateModel(char, hum, player)
+            end
+        end
+    end
+
+    -- Also target Rob Rush heist NPCs (guards / police / civilians) using the 4Hz cached NPC list
+    if CFG.SilentSANpcs then
+        local now = os.clock()
+        if now - SA.npcAt >= 0.25 then
+            pcall(saTargets)
+        end
+        local wantCiv = CFG.SilentSACivilians
+        for i = 1, #SA.npcList do
+            local n = SA.npcList[i]
+            if (not n.civ or wantCiv) and n.model and n.model.Parent and n.hum and n.hum.Health > 0 then
+                evaluateModel(n.model, n.hum, nil)
+            end
+        end
+    end
+
     AIMBOT.inCone = inCone
-    if not best then return nil end
-    return best, bestPart, bestChar, bestScreen
+    if not best then
+        AIMBOT.lockedChar = nil
+        return nil
+    end
+    AIMBOT.lockedChar = bestChar
+    return best, bestPart, bestChar, bestScreen, ref
+end
+
+local function aimbotRelease()
+    AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil
+    AIMBOT.lockedChar = nil
+    AIMBOT.remX, AIMBOT.remY = 0, 0
+    AIMBOT.probeFrames = 0
+    AIMBOT.prevLook = nil
 end
 
 local function aimbotStep(dt)
     AIMBOT.ticks = (AIMBOT.ticks or 0) + 1
     if not CFG.AimBotEnabled then
-        AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil
+        aimbotRelease()
         local st = GENV.__ZEX_AIM_KEY; if st then st.toggled = false end
         DIAG.aim = 1; return
     end
-    if not aimbotKeyDown() then AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil; DIAG.aim = 2; return end
+    if not aimbotKeyDown() then
+        aimbotRelease()
+        DIAG.aim = 2; return
+    end
     DIAG.aimAt = os.clock(); DIAG.aimHits = (DIAG.aimHits or 0) + 1
-    if UserInputService:GetFocusedTextBox() then DIAG.aim = 3; return end
-    if CFG.AimBotMenuPause and Library and Library.Open then DIAG.aim = 4; return end
-    local point, part, char, screen = aimbotPick()
+    if UserInputService:GetFocusedTextBox() then aimbotRelease(); DIAG.aim = 3; return end
+    if CFG.AimBotMenuPause and TARGET.menuOpen() then aimbotRelease(); DIAG.aim = 4; return end
+
+    local point, part, char, screen, ref = aimbotPick()
     AIMBOT.target, AIMBOT.part, AIMBOT.char = point, part, char
     if not point then DIAG.aim = (AIMBOT.inCone or 0) > 0 and 8 or 6; return end
+
     local cam = currentCamera(); if not cam then DIAG.aim = 5; return end
-    if (point - cam.CFrame.Position).Magnitude < 0.5 then DIAG.aim = 7; return end
-    local vp = cam.ViewportSize; local dx, dy = screen.X - vp.X * 0.5, screen.Y - vp.Y * 0.5
-    if math.abs(dx) < 0.5 and math.abs(dy) < 0.5 then DIAG.aim = 0; return end
+    local camPos = cam.CFrame.Position
+    if (point - camPos).Magnitude < 0.5 then DIAG.aim = 7; return end
+
     local smooth = math.clamp(tonumber(CFG.AimBotSmooth) or 50, 1, 100)
-    local stepX, stepY
-    if smooth >= 100 then stepX, stepY = dx, dy
-    else local rate = 2 + (smooth / 100) ^ 2 * 70; local k = 1 - math.exp(-rate * math.clamp(dt, 0, 0.1)); stepX, stepY = dx * k, dy * k end
+    local clampedDt = math.clamp(dt or 0.016, 0.001, 0.1)
+    local rate = 6 + (smooth / 100) ^ 1.65 * 120
+    local k = (smooth >= 100) and 1 or (1 - math.exp(-rate * clampedDt))
+
+    local method = CFG.AimBotMethod or "Auto"
+    local moveFn = mousemoverel or (Input and type(Input.MoveMouse) == "function" and Input.MoveMouse) or nil
+    local mouseLocked = UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+
+    -- Auto probes relative mouse delta first when cursor is locked; if the executor's mousemoverel
+    -- is missing, unlocked, or fails to rotate Camera.CFrame across 4 active frames, falls back to Camera CFrame.
+    local useCamera = (method == "Camera")
+        or (type(moveFn) ~= "function")
+        or (method == "Auto" and (not mouseLocked or AIMBOT.mouseDead == true))
+
+    if not useCamera and method == "Auto" and AIMBOT.prevLook then
+        local moved = (cam.CFrame.LookVector - AIMBOT.prevLook).Magnitude
+        if moved > 0.0002 then
+            AIMBOT.mouseVerified = true
+            AIMBOT.probeFrames = 0
+        elseif not AIMBOT.mouseVerified then
+            AIMBOT.probeFrames = (AIMBOT.probeFrames or 0) + 1
+            if AIMBOT.probeFrames >= 4 then
+                AIMBOT.mouseDead = true
+                useCamera = true
+            end
+        end
+    end
+
+    if useCamera then
+        local goalCF = CFrame.lookAt(camPos, point)
+        cam.CFrame = (k >= 0.999) and goalCF or cam.CFrame:Lerp(goalCF, math.clamp(k * 0.85, 0.02, 1))
+        DIAG.aim = 0
+        DIAG.aimMode = "Camera"
+        return
+    end
+
+    local vp = cam.ViewportSize
+    local origin2D = ref or Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local dx, dy = screen.X - origin2D.X, screen.Y - origin2D.Y
+    if math.abs(dx) < 0.35 and math.abs(dy) < 0.35 then
+        AIMBOT.prevLook = nil
+        DIAG.aim = 0
+        return
+    end
+
+    local stepX, stepY = dx * k, dy * k
     local maxStep = math.clamp(tonumber(CFG.AimBotStrength) or AIMBOT.maxStep, 40, 900)
     local mag = math.sqrt(stepX * stepX + stepY * stepY)
-    if mag > maxStep then local scale = maxStep / mag; stepX, stepY = stepX * scale, stepY * scale end
-    local move = mousemoverel
-    if type(move) ~= "function" then DIAG.aim = 9; return end
-    DIAG.aim = 0; AIMBOT.sentX, AIMBOT.sentY = stepX, stepY; pcall(move, stepX, stepY)
+    if mag > maxStep then
+        local scale = maxStep / mag
+        stepX, stepY = stepX * scale, stepY * scale
+    end
+
+    -- Sub-pixel remainder accumulation prevents C++ (int) cast in mousemoverel from creating a deadzone
+    local totX = stepX + (AIMBOT.remX or 0)
+    local totY = stepY + (AIMBOT.remY or 0)
+    local sendX = (totX >= 0) and math.floor(totX) or math.ceil(totX)
+    local sendY = (totY >= 0) and math.floor(totY) or math.ceil(totY)
+    AIMBOT.remX = totX - sendX
+    AIMBOT.remY = totY - sendY
+
+    if sendX ~= 0 or sendY ~= 0 then
+        if math.abs(sendX) + math.abs(sendY) >= 2 then
+            AIMBOT.prevLook = cam.CFrame.LookVector
+        end
+        AIMBOT.sentX, AIMBOT.sentY = sendX, sendY
+        pcall(moveFn, sendX, sendY)
+    end
+    DIAG.aim = 0
+    DIAG.aimMode = "Mouse"
 end
+
+pcall(function()
+    RunService:UnbindFromRenderStep("ZEX_AIMBOT_STEP")
+    RunService:BindToRenderStep("ZEX_AIMBOT_STEP", Enum.RenderPriority.Camera.Value + 5, aimbotStep)
+end)
 
 -- ============================================================
 -- TRIGGERBOT
@@ -3430,7 +3643,7 @@ local function triggerStep()
     if not CFG.TrigEnabled then TRIG.player, TRIG.char = nil, nil; DIAG.trig = 1; return end
     if AIMBOT.auto and AIMBOT.auto.armed then DIAG.trig = 9; return end
     if UserInputService:GetFocusedTextBox() then TRIG.player = nil; DIAG.trig = 2; return end
-    if Library and Library.Open then TRIG.player = nil; DIAG.trig = 3; return end
+    if TARGET.menuOpen() then TRIG.player = nil; DIAG.trig = 3; return end
     if type(isrbxactive) == "function" then local ok, active = pcall(isrbxactive); if ok and not active then TRIG.player = nil; DIAG.trig = 4; return end end
     local part, player, char, score = triggerPick()
     local now = os.clock()
@@ -3494,7 +3707,7 @@ AIMBOT.autoStep = function()
 
     S.armed = false
     if not CFG.AutoShootEnabled then AIMBOT.autoRelease(); S.target = nil; SA.target = nil; DIAG.auto = 1; return end
-    if blocked or (Library and Library.Open) then AIMBOT.autoRelease(); DIAG.auto = 2; return end
+    if blocked or TARGET.menuOpen() then AIMBOT.autoRelease(); DIAG.auto = 2; return end
 
     local char = LocalPlayer.Character
     local weapon = char and char:GetAttribute("Weapon")
@@ -3710,17 +3923,21 @@ function TARGET_MARK.make()
 end
 
 local function targetMarkerStep()
-    local enabled = CFG.TargetHighlight and (CFG.SilentEnabled or CFG.AutoShootEnabled)
+    local enabled = CFG.TargetHighlight and (CFG.SilentEnabled or CFG.AutoShootEnabled or CFG.AimBotEnabled)
         and not UserInputService:GetFocusedTextBox()
     local model = nil
     if enabled then
-        if CFG.AutoShootEnabled and not CFG.AutoShootUseFOV then
+        if CFG.AimBotEnabled and AIMBOT.char and AIMBOT.char:IsDescendantOf(Workspace) then
+            model = AIMBOT.char
+        elseif CFG.AutoShootEnabled and not CFG.AutoShootUseFOV then
             if SA.target and SA.target:IsDescendantOf(Workspace) then
                 model = SA.target
             end
         else
-            local r = saPick(false)
-            model = r and r.t and r.t.model or nil
+            if CFG.SilentEnabled or CFG.AutoShootEnabled then
+                local r = saPick(false)
+                model = r and r.t and r.t.model or nil
+            end
             if CFG.AutoShootEnabled and SA.target and SA.target:IsDescendantOf(Workspace) then
                 model = SA.target
             end
@@ -3854,7 +4071,7 @@ local function updateFovCircle()
     placeRing(FOV_CIRCLE, silentRadius, silentOn)
     if silentOn and FOV_STYLE.fov then fovStyle(FOV_STYLE.fov, silentRadius * 2, spin) end
     if not AIM_CIRCLE then AIM_CIRCLE = buildRing("aimfov") end
-    local aimRadius = math.min(math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 350) * (vp.Y / 1080), vp.X)
+    local aimRadius = math.min(math.clamp(tonumber(CFG.AimBotFOV) or 350, 15, 600) * (vp.Y / 1080), vp.X)
     local aimOn = CFG.FovEnabled and CFG.AimBotEnabled and CFG.AimBotCircle
     placeRing(AIM_CIRCLE, aimRadius, aimOn)
     if aimOn and FOV_STYLE.aimfov then fovStyle(FOV_STYLE.aimfov, aimRadius * 2, spin) end
@@ -5325,7 +5542,7 @@ local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
         end
         for player in pairs(CHAMS) do updateChams(player) end
     end
-    aimbotStep(dt)
+    -- aimbotStep runs at RenderPriority.Camera + 5 via BindToRenderStep("ZEX_AIMBOT_STEP")
     AIMBOT.autoStep(dt)
     AIMBOT.rapidStep()
     triggerStep()
@@ -5369,6 +5586,7 @@ Library:OnUnload(function()
     if AIMBOT and AIMBOT.autoRelease then AIMBOT.autoRelease() end
     if AIMBOT and AIMBOT.auto then AIMBOT.auto.armed = false end
     pcall(function() RunService:UnbindFromRenderStep("ZEX_SPRINT_FIX") end)
+    pcall(function() RunService:UnbindFromRenderStep("ZEX_AIMBOT_STEP") end)
     if GENV.__ZEX_SPRINT_HB then pcall(function() GENV.__ZEX_SPRINT_HB:Disconnect() end); GENV.__ZEX_SPRINT_HB = nil end
     lightRestore()
     postCleanup()
@@ -5463,24 +5681,53 @@ AutoAimSec:AddToggle("AutoShootEnabled", { Text = "Auto Shoot (enemies by role)"
 AutoAimSec:AddDropdown("AutoShootRoles", { Text = "Auto Shoot Roles (none = auto by my role)", Values = { "Criminal", "Police", "Civilian" }, Multi = true, Default = CFG.AutoShootRoles, Callback = roleListCallback("AutoShootRoles") })
 AutoAimSec:AddSlider("AutoShootMaxDist", { Text = "Auto Shoot Max Distance", Default = CFG.AutoShootMaxDist, Min = 5, Max = 1000, Rounding = 0, Callback = function(v) CFG.AutoShootMaxDist = v; cfgSave() end })
 AutoAimSec:AddToggle("AutoShootUseFOV", { Text = "Use FOV", Default = CFG.AutoShootUseFOV, Tooltip = "Only auto-shoot targets inside the Silent Aim FOV circle.", Callback = function(v) CFG.AutoShootUseFOV = v; cfgSave() end })
-AutoAimSec:AddLabel("Keybind"):AddKeyPicker("AutoShootKey", { Default = "None", Text = "Auto Shoot Key", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.AutoShootKey = n; cfgSave() end end })
+AutoAimSec:AddLabel("Keybind"):AddKeyPicker("AutoShootKey", {
+    Default = (keyName(CFG.AutoShootKey) ~= "" and keyName(CFG.AutoShootKey)) or "None",
+    Text = "Auto Shoot Key",
+    ChangedCallback = function(v) local n = keyName(v); CFG.AutoShootKey = (n ~= "" and n) or "None"; cfgSave() end,
+})
 AutoAimSec:AddLabel("Enemies by role, standing only, within max distance (360° unless Use FOV is on).")
 
 -- Aimbot Section
 local AimSec = Tabs.Aim:AddRightGroupbox("Aimbot (Mouse)")
-AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v; if v then CFG.SilentEnabled = false; Toggles.SilentEnabled:SetValue(false) end end })
-AimSec:AddToggle("AimBotCircle", { Text = "FOV Circle", Default = CFG.AimBotCircle, Callback = function(v) CFG.AimBotCircle = v end })
-AimSec:AddToggle("AimBotVisible", { Text = "Visible Only", Default = CFG.AimBotVisible, Callback = function(v) CFG.AimBotVisible = v end })
-AimSec:AddToggle("AimBotTeam", { Text = "Team Check", Default = CFG.AimBotTeam, Callback = function(v) CFG.AimBotTeam = v end })
-AimSec:AddToggle("AimBotMenuPause", { Text = "Pause in Menu", Default = CFG.AimBotMenuPause, Callback = function(v) CFG.AimBotMenuPause = v end })
-AimSec:AddDropdown("AimBotPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = aimPartDefault(CFG.AimBotPart), Callback = function(v) CFG.AimBotPart = v end })
-AimSec:AddSlider("AimBotFOV", { Text = "FOV", Default = CFG.AimBotFOV, Min = 0, Max = 350, Rounding = 0, Callback = function(v) CFG.AimBotFOV = v end })
-AimSec:AddSlider("AimBotSmooth", { Text = "Smoothing", Default = CFG.AimBotSmooth, Min = 1, Max = 100, Rounding = 0, Callback = function(v) CFG.AimBotSmooth = v end })
-AimSec:AddSlider("AimBotPredict", { Text = "Prediction", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.AimBotPredict = v end })
-AimSec:AddSlider("AimBotStrength", { Text = "Max Step", Default = CFG.AimBotStrength, Min = 40, Max = 900, Rounding = 0, Callback = function(v) CFG.AimBotStrength = v end })
-AimSec:AddSlider("AimBotMaxDist", { Text = "Max Distance (0=inf)", Default = CFG.AimBotMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.AimBotMaxDist = v end })
-AimSec:AddLabel("Keybind"):AddKeyPicker("AimBotKey", { Default = "Q", Text = "Aimbot Key", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.AimBotKey = n end end })
-AimSec:AddToggle("AimBotKeyHold", { Text = "Hold Mode", Default = CFG.AimBotKeyHold, Callback = function(v) CFG.AimBotKeyHold = v end })
+AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v; if v then CFG.SilentEnabled = false; Toggles.SilentEnabled:SetValue(false) end; cfgSave() end })
+AimSec:AddDropdown("AimBotMethod", {
+    Text = "Method",
+    Values = { "Auto", "Mouse", "Camera" },
+    Default = CFG.AimBotMethod or "Auto",
+    Tooltip = "Auto uses relative mouse delta when locked and seamlessly falls back to smooth Camera lock if blocked by executor/cursor.",
+    Callback = function(v) if type(v) == "string" and v ~= "" then CFG.AimBotMethod = v; AIMBOT.mouseDead = nil; AIMBOT.mouseVerified = nil; cfgSave() end end,
+})
+AimSec:AddToggle("AimBotCircle", { Text = "FOV Circle", Default = CFG.AimBotCircle, Callback = function(v) CFG.AimBotCircle = v; cfgSave() end })
+AimSec:AddToggle("AimBotVisible", { Text = "Visible Only", Default = CFG.AimBotVisible, Callback = function(v) CFG.AimBotVisible = v; cfgSave() end })
+AimSec:AddToggle("AimBotTeam", { Text = "Team Check", Default = CFG.AimBotTeam, Callback = function(v) CFG.AimBotTeam = v; cfgSave() end })
+AimSec:AddToggle("AimBotMenuPause", { Text = "Pause in Menu", Default = CFG.AimBotMenuPause, Callback = function(v) CFG.AimBotMenuPause = v; cfgSave() end })
+AimSec:AddDropdown("AimBotPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = tostring(CFG.AimBotPart or "Head"), Callback = function(v) if type(v) == "string" and v ~= "" then CFG.AimBotPart = v; cfgSave() end end })
+AimSec:AddSlider("AimBotFOV", { Text = "FOV", Default = CFG.AimBotFOV, Min = 15, Max = 600, Rounding = 0, Callback = function(v) CFG.AimBotFOV = v; cfgSave() end })
+AimSec:AddSlider("AimBotSmooth", { Text = "Smoothing", Default = CFG.AimBotSmooth, Min = 1, Max = 100, Rounding = 0, Callback = function(v) CFG.AimBotSmooth = v; cfgSave() end })
+AimSec:AddSlider("AimBotPredict", { Text = "Prediction", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.AimBotPredict = v; cfgSave() end })
+AimSec:AddSlider("AimBotStrength", { Text = "Max Step", Default = CFG.AimBotStrength, Min = 40, Max = 900, Rounding = 0, Callback = function(v) CFG.AimBotStrength = v; cfgSave() end })
+AimSec:AddSlider("AimBotMaxDist", { Text = "Max Distance (0=inf)", Default = CFG.AimBotMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.AimBotMaxDist = v; cfgSave() end })
+AimSec:AddLabel("Keybind"):AddKeyPicker("AimBotKey", {
+    Default = (keyName(CFG.AimBotKey) ~= "" and keyName(CFG.AimBotKey)) or "Q",
+    Mode = CFG.AimBotKeyHold and "Hold" or "Toggle",
+    Text = "Aimbot Key",
+    ChangedCallback = function(v) local n = keyName(v); if n ~= "" then CFG.AimBotKey = n; cfgSave() end end,
+})
+AimSec:AddToggle("AimBotKeyHold", {
+    Text = "Hold Mode",
+    Default = CFG.AimBotKeyHold,
+    Callback = function(v)
+        CFG.AimBotKeyHold = v
+        pcall(function()
+            local kp = Options and Options.AimBotKey
+            if kp and kp.SetValue and kp.Value then
+                kp:SetValue({ kp.Value, v and "Hold" or "Toggle", kp.Modifiers })
+            end
+        end)
+        cfgSave()
+    end,
+})
 AimSec:AddDropdown("TargetRoles", {
     Text = "Target Roles",
     Values = { "Civilians", "Criminals", "Police" },
@@ -5498,25 +5745,26 @@ AimSec:AddToggle("IgnoreDowned", {
 
 -- keep every key picker showing the key that is actually stored in config
 do
-local function syncKeyPicker(id, stored)
+local function syncKeyPicker(id, stored, mode)
     pcall(function()
         local kp = Options and Options[id]
-        if kp and kp.SetValue and type(stored) == "string" and stored ~= "" then
-            kp:SetValue({ stored })
+        local kStr = keyName(stored)
+        if kp and kp.SetValue and kStr ~= "" then
+            kp:SetValue({ kStr, mode or kp.Mode or "Hold" })
         end
     end)
 end
-syncKeyPicker("AimBotKey", CFG.AimBotKey)
-syncKeyPicker("AutoShootKey", CFG.AutoShootKey)
+syncKeyPicker("AimBotKey", CFG.AimBotKey, CFG.AimBotKeyHold and "Hold" or "Toggle")
+syncKeyPicker("AutoShootKey", CFG.AutoShootKey, "Toggle")
 end
 
 -- Triggerbot Section
 local TrigSec = Tabs.Aim:AddLeftGroupbox("Triggerbot")
-TrigSec:AddToggle("TrigEnabled", { Text = "Enabled", Default = CFG.TrigEnabled, Callback = function(v) CFG.TrigEnabled = v end })
-TrigSec:AddToggle("TrigUseFov", { Text = "Use Aimbot FOV", Default = CFG.TrigUseFov, Callback = function(v) CFG.TrigUseFov = v end })
-TrigSec:AddToggle("TrigWall", { Text = "Wall Check", Default = CFG.TrigWall, Callback = function(v) CFG.TrigWall = v end })
-TrigSec:AddToggle("TrigTeam", { Text = "Team Check", Default = CFG.TrigTeam, Callback = function(v) CFG.TrigTeam = v end })
-TrigSec:AddDropdown("TrigPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = aimPartDefault(CFG.TrigPart), Callback = function(v) CFG.TrigPart = v end })
+TrigSec:AddToggle("TrigEnabled", { Text = "Enabled", Default = CFG.TrigEnabled, Callback = function(v) CFG.TrigEnabled = v; cfgSave() end })
+TrigSec:AddToggle("TrigUseFov", { Text = "Use Aimbot FOV", Default = CFG.TrigUseFov, Callback = function(v) CFG.TrigUseFov = v; cfgSave() end })
+TrigSec:AddToggle("TrigWall", { Text = "Wall Check", Default = CFG.TrigWall, Callback = function(v) CFG.TrigWall = v; cfgSave() end })
+TrigSec:AddToggle("TrigTeam", { Text = "Team Check", Default = CFG.TrigTeam, Callback = function(v) CFG.TrigTeam = v; cfgSave() end })
+TrigSec:AddDropdown("TrigPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = tostring(CFG.TrigPart or "Chest"), Callback = function(v) if type(v) == "string" and v ~= "" then CFG.TrigPart = v; cfgSave() end end })
 TrigSec:AddSlider("TrigReaction", { Text = "Reaction Time", Default = CFG.TrigReaction, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.TrigReaction = v end })
 TrigSec:AddSlider("TrigDelay", { Text = "Click Delay", Default = CFG.TrigDelay, Min = 0.03, Max = 1, Rounding = 3, Callback = function(v) CFG.TrigDelay = v end })
 
