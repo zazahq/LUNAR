@@ -75,7 +75,7 @@ local Window = Library:CreateWindow({
 -- CONFIG
 -- ============================================================
 local CFG = {
-    CfgVersion      = 14,
+    CfgVersion      = 16,
     MenuKey         = Enum.KeyCode.RightShift,
     AccentColor     = Color3.fromRGB(255, 79, 216),
 
@@ -126,6 +126,12 @@ local CFG = {
     RageDryRun        = false,
     RageBreakGlass    = true,
     RageLead          = 1.10,
+    -- Origin-shift wall manipulation is shelved for now: no UI, default off.
+    -- The code stays behind this flag for when it comes back. The live
+    -- server drops any reported origin >= 13 studs from the real one, so the
+    -- usable cap is 12.5.
+    RageWallManip     = false,
+    RageWallRange     = 12.5,
 
     -- Target roles for the mouse aimbot and triggerbot
     TargetRoles      = { "Civilians", "Criminals", "Police" },
@@ -575,6 +581,22 @@ local function cfgLoad()
             saved.RagePreferUp = true
             migrated = true
         end
+        if ver < 15 then
+            -- v15: wall manipulation is on by default. Existing v14 configs
+            -- have neither key.
+            saved.CfgVersion = CFG.CfgVersion
+            saved.RageWallManip = false
+            saved.RageWallRange = 12.5
+            migrated = true
+        end
+        if ver < 16 then
+            -- v16: wall manipulation is shelved (off, no UI); old configs
+            -- holding true/50 are reset to the server-cap default.
+            saved.CfgVersion = CFG.CfgVersion
+            saved.RageWallManip = false
+            saved.RageWallRange = 12.5
+            migrated = true
+        end
         if not migrated then
             pcall(function() delfile(CONFIG_FILE) end)
             cfgSave()
@@ -584,6 +606,9 @@ local function cfgLoad()
     -- Slider ranges are authoritative: old configs can hold values past them.
     saved.AimBotFOV = math.clamp(tonumber(saved.AimBotFOV) or CFG.AimBotFOV, 15, 600)
     saved.AimBotSmooth = math.clamp(tonumber(saved.AimBotSmooth) or CFG.AimBotSmooth, 1, 100)
+    saved.RageWallRange = math.clamp(tonumber(saved.RageWallRange) or CFG.RageWallRange, 0, 12.5)
+    -- Wall manipulation is shelved: no UI, forced off regardless of saved state.
+    saved.RageWallManip = false
     if typeof(saved.AimBotKey) == "EnumItem" then saved.AimBotKey = saved.AimBotKey.Name end
     if type(saved.AimBotPart) ~= "string" or saved.AimBotPart == "" then saved.AimBotPart = CFG.AimBotPart end
     if saved.AimBotMethod ~= "Auto" and saved.AimBotMethod ~= "Mouse" and saved.AimBotMethod ~= "Camera" then saved.AimBotMethod = "Auto" end
@@ -2572,7 +2597,7 @@ local SA = {
     npcList = {}, npcAt = -1,
     graceModel = nil, gracePick = nil, graceUntil = 0,
     autoGracePick = nil, autoGraceUntil = 0,
-    pingSec = 0.075, pingAt = -1,
+    pingSec = 0.075, pingAt = -1, pingLive = false,
     forcedAimAt = -1, forcedWeapon = nil,
     budget = 0,
     target = nil,
@@ -2610,21 +2635,41 @@ function SA.pingSeconds()
     local now = os.clock()
     if now - SA.pingAt < 0.20 then return SA.pingSec end
     SA.pingAt = now
+
+    -- Player:GetNetworkPing() returns seconds and is the direct figure the
+    -- engine uses. Stats.Network only reports what the last RTT sample was and
+    -- reads 0 on some executors, which silently fell back to the 75ms default
+    -- and under-led by ~100ms on a 175ms connection - the exact miss that shows
+    -- up on moving cars and not on stationary targets.
+    local raw = nil
     pcall(function()
-        local net = game:GetService("Stats").Network
-        local item = net and net.ServerStatsItem and net.ServerStatsItem["Data Ping"]
-        local p = item and item:GetValue()
-        if type(p) == "number" and p > 0 then
-            local s = math.clamp(p / 1000, 0.012, 0.48)
-            if SA.pingSec > 0 then
-                -- Fast attack on ping spikes, smooth decay
-                local alpha = (s > SA.pingSec) and 0.44 or 0.26
-                SA.pingSec = SA.pingSec + (s - SA.pingSec) * alpha
-            else
-                SA.pingSec = s
-            end
+        if LocalPlayer and LocalPlayer.GetNetworkPing then
+            local p = LocalPlayer:GetNetworkPing()
+            if type(p) == "number" and p > 0 then raw = p end
         end
     end)
+
+    if not raw then
+        pcall(function()
+            local net = game:GetService("Stats").Network
+            local item = net and net.ServerStatsItem and net.ServerStatsItem["Data Ping"]
+            local p = item and item:GetValue()
+            if type(p) == "number" and p > 0 then raw = p / 1000 end
+        end)
+    end
+
+    if raw then
+        local s = math.clamp(raw, 0.012, 0.48)
+        if SA.pingSec > 0 then
+            -- Fast attack on ping spikes, smooth decay
+            local alpha = (s > SA.pingSec) and 0.44 or 0.26
+            SA.pingSec = SA.pingSec + (s - SA.pingSec) * alpha
+        else
+            SA.pingSec = s
+        end
+        SA.pingLive = true
+    end
+
     return SA.pingSec
 end
 
@@ -4096,10 +4141,15 @@ local function aimbotPick()
     return best, bestPart, bestChar, bestScreen, ref
 end
 
-local function aimbotClick(down)
+local function aimbotClick(down, at)
     local vp = viewport()
+    local x, y = vp.X * 0.5, vp.Y * 0.5
+    if at then
+        x = math.clamp(at.X, 0, vp.X)
+        y = math.clamp(at.Y, 0, vp.Y)
+    end
     local ok = pcall(function()
-        game:GetService("VirtualInputManager"):SendMouseButtonEvent(vp.X * 0.5, vp.Y * 0.5, 0, down, game, 0)
+        game:GetService("VirtualInputManager"):SendMouseButtonEvent(x, y, 0, down, game, 0)
     end)
     if ok then return true end
     if down then
@@ -4140,10 +4190,10 @@ local function aimbotAutoFire(screen, ref)
     local want = ((screen - centre).Magnitude <= math.max(10, fovPx * 0.07)) and AIMBOT.visible ~= false
     if want and not AIMBOT.firing then
         AIMBOT.firing = true
-        if not aimbotClick(true) then AIMBOT.firing = false end
+        if not aimbotClick(true, screen) then AIMBOT.firing = false end
     elseif not want and AIMBOT.firing then
         AIMBOT.firing = false
-        aimbotClick(false)
+        aimbotClick(false, screen)
     end
 end
 
@@ -5029,7 +5079,7 @@ local RAGE = {
     nextShot = 0, nextReload = 0,
     glassTries = setmetatable({}, { __mode = "k" }),
     blindAt = setmetatable({}, { __mode = "k" }),
-    stats = { sent = 0, glass = 0, miss = 0, veh = 0, noTarget = 0, err = 0, blind = 0, blocked = 0, last = "", target = "" },
+    stats = { sent = 0, glass = 0, miss = 0, veh = 0, wall = 0, noTarget = 0, err = 0, blind = 0, blocked = 0, carShift = 0, last = "", target = "" },
 }
 TARGET.RAGE = RAGE
 RAGE.folder = ReplicatedStorage:FindFirstChild("RobRushWeapons")
@@ -5080,8 +5130,21 @@ function RAGE.partFor(model)
     if not model then return nil end
     local rig = SA.getRig(model)
     local part = rig and rig.head
-    if part and part:IsA("BasePart") then return part end
-    return hitboxOf(model, "Head")
+    if part and part:IsA("BasePart") and part.Name == "RRHitHead" then return part end
+    -- The rig cache can be built before the hitbox replicates. Look for the
+    -- exact part before falling back to the visual Head, which the server does
+    -- not treat as a head hitbox.
+    local rr = model:FindFirstChild("RRHitHead")
+    if rr and rr:IsA("BasePart") then return rr end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local n = d.Name
+            if n == "RRHitHead" or (string.find(n, "Hitbox", 1, true) and string.find(n, "Head", 1, true)) then
+                return d
+            end
+        end
+    end
+    return nil
 end
 
 -- Target scan for the head hitbox, same shape as the AIM-tab silent aim:
@@ -5089,6 +5152,12 @@ end
 -- circle. That is what makes an occupant a target - the car moves the head
 -- across the screen, so a single head projection is not enough. The shoot point
 -- is always RRHitHead.
+--
+-- Lock and switching: the candidate list is rebuilt every pick and ranked by
+-- distance to the crosshair (cursor while RMB is held). The held target stays
+-- locked only while it is inside 1.25x the circle and no other target beats it
+-- by the switch margin; moving the crosshair onto another person switches on
+-- the next pick instead of waiting for the lock to expire.
 function RAGE.pick(forceFresh)
     if UserInputService:GetFocusedTextBox() then return nil end
     local cam = currentCamera()
@@ -5112,46 +5181,20 @@ function RAGE.pick(forceFresh)
     local fovPx = math.clamp(tonumber(CFG.RageFOV) or 230, 30, 600) * (vp.Y / 1080)
     local maxDist = math.clamp(tonumber(CFG.RageMaxDist) or 400, 10, 1000)
 
-    -- Sticky lock. Without it every shot of a held burst ran a fresh scan and
-    -- could land on a different model each cooldown, so the damage was spread
-    -- across two or three occupants and nobody dropped. The lock is re-validated
-    -- every pick: alive, same head hitbox, inside 1.25x the circle.
-    local held = RAGE.lock
-    if held and held.model and held.model.Parent then
-        local head = RAGE.partFor(held.model)
-        local hum = held.model:FindFirstChildOfClass("Humanoid")
-        if head and hum and hum.Health > 0 then
-            local rawPt = head.Position
-            local d = SA.screenDist(cam, cx, cy, SA.getRig(held.model), head,
-                (rawPt - hrp.Position).Magnitude, fovPx)
-            if d and d <= fovPx * 1.25 then
-                local car = TARGET.seatCar(held.model)
-                local locked = {
-                    plr = held.plr, model = held.model, hum = hum,
-                    rig = SA.getRig(held.model), part = head, rawPt = rawPt,
-                    d = d, dist = (rawPt - hrp.Position).Magnitude,
-                    seated = (hum.SeatPart ~= nil) or (car ~= nil), seatCar = car,
-                    key = (CFG.RagePreferUp and TARGET.downed(held.model)) and 1 or 0,
-                    locked = true,
-                }
-                local clear = (not CFG.RageVisible)
-                    or RAGE.cameraClear(locked.model, rawPt)
-                    or not RAGE.wallBlocked(cam.CFrame.Position, rawPt, locked)
-                if clear then
-                    RAGE.cache, RAGE.cacheAt = locked, now
-                    return locked
-                end
-            end
-        end
+    -- Prefer Up is a bias, not a filter: a downed target carries a fraction of
+    -- the FOV as penalty instead of outranking a standing target that sits
+    -- dead on the crosshair.
+    local downPenalty = CFG.RagePreferUp and (fovPx * 0.35) or 0
+    local function scoreFor(d, key)
+        return d + ((key == 1) and downPenalty or 0)
     end
-    RAGE.lock = nil
-    local rows = {}
 
+    local rows = {}
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and not whitelisted(plr) then
             local model, hum = getChar(plr)
             local rig = model and SA.getRig(model)
-            local head = rig and rig.head
+            local head = RAGE.partFor(model)
             if head and hum and hum.Health > 0 then
                 local anchor = rig.hrp or head
                 local dist = (anchor.Position - hrp.Position).Magnitude
@@ -5160,11 +5203,12 @@ function RAGE.pick(forceFresh)
                     if d and d <= fovPx then
                         local car = TARGET.seatCar(model)
                         local seated = (hum.SeatPart ~= nil) or (car ~= nil)
+                        local key = (CFG.RagePreferUp and TARGET.downed(model)) and 1 or 0
                         rows[#rows + 1] = {
                             plr = plr, model = model, hum = hum, rig = rig,
                             part = head, rawPt = head.Position, d = d, dist = dist,
-                            seated = seated, seatCar = car,
-                            key = (CFG.RagePreferUp and TARGET.downed(model)) and 1 or 0,
+                            seated = seated, seatCar = car, key = key,
+                            score = scoreFor(d, key),
                         }
                     end
                 end
@@ -5182,29 +5226,87 @@ function RAGE.pick(forceFresh)
         if kinPart then SA.sampleKinematics(r.seatCar or r.model, kinPart) end
     end
 
+    -- Closest to the crosshair wins; the Prefer Up penalty only demotes downed
+    -- targets. Ties go to the nearer body so two overlapping rigs still resolve.
+    table.sort(rows, function(a, b)
+        if a.score ~= b.score then return a.score < b.score end
+        return a.dist < b.dist
+    end)
+
     local best
-    if #rows > 0 then
-        table.sort(rows, function(a, b)
-            if a.key ~= b.key then return a.key < b.key end
-            return a.d < b.d
-        end)
-        for i = 1, #rows do
-            local r = rows[i]
-            local visible = (not CFG.RageVisible)
-                or RAGE.cameraClear(r.model, r.rawPt)
-                or not RAGE.wallBlocked(cam.CFrame.Position, r.rawPt, r)
-            if visible then
-                r.aimPt = r.rawPt
-                best = r
-                break
+    for i = 1, #rows do
+        local r = rows[i]
+        local visible = (not CFG.RageVisible)
+            or RAGE.cameraClear(r.model, r.rawPt)
+            or not RAGE.wallBlocked(cam.CFrame.Position, r.rawPt, r)
+        if visible then
+            r.aimPt = r.rawPt
+            best = r
+            break
+        end
+    end
+
+    -- Sticky lock: the held target is re-validated every pick (alive, same head
+    -- hitbox, inside 1.25x the circle) and stays locked until another target is
+    -- clearly closer to the crosshair. The challenger must win by a margin, so
+    -- a burst on a moving car never flip-flops between two rows, while sliding
+    -- the crosshair onto another person switches on the very next pick.
+    local heldRow
+    local held = RAGE.lock
+    if held and held.model and held.model.Parent and held.model ~= (best and best.model) then
+        local head = RAGE.partFor(held.model)
+        local hum = held.model:FindFirstChildOfClass("Humanoid")
+        if head and hum and hum.Health > 0 then
+            local rawPt = head.Position
+            local rig = SA.getRig(held.model)
+            local dist = (rawPt - hrp.Position).Magnitude
+            local d = SA.screenDist(cam, cx, cy, rig, head, dist, fovPx)
+            if d and d <= fovPx * 1.25 then
+                local car = TARGET.seatCar(held.model)
+                local key = (CFG.RagePreferUp and TARGET.downed(held.model)) and 1 or 0
+                local row = {
+                    plr = held.plr, model = held.model, hum = hum, rig = rig,
+                    part = head, rawPt = rawPt, d = d, dist = dist,
+                    seated = (hum.SeatPart ~= nil) or (car ~= nil), seatCar = car,
+                    key = key, score = scoreFor(d, key), locked = true,
+                }
+                local clear = (not CFG.RageVisible)
+                    or RAGE.cameraClear(row.model, rawPt)
+                    or not RAGE.wallBlocked(cam.CFrame.Position, rawPt, row)
+                if clear then heldRow = row end
             end
         end
     end
 
-    RAGE.cache = best
+    local chosen = best
+    if heldRow then
+        if not best then
+            chosen = heldRow
+        else
+            local margin = math.max(10, fovPx * 0.08)
+            if heldRow.d > fovPx or best.score <= heldRow.score - margin then
+                chosen = best
+            else
+                chosen = heldRow
+            end
+        end
+    end
+
+    if chosen == heldRow and heldRow then
+        -- Keep the kinematics window fresh while the lock outlives the strict
+        -- FOV scan (1.25x band): computeLeadDelta needs recent samples, not the
+        -- velocity captured once at lock time.
+        local _, chassis = TARGET.getCarShape(heldRow.seatCar)
+        local kinPart = chassis or (heldRow.rig and (heldRow.rig.hrp or heldRow.part))
+        if kinPart and kinPart:IsA("BasePart") then
+            SA.sampleKinematics(heldRow.seatCar or heldRow.model, kinPart)
+        end
+    end
+
+    RAGE.cache = chosen
     RAGE.cacheAt = now
-    RAGE.lock = best
-    return best
+    RAGE.lock = chosen
+    return chosen
 end
 
 function RAGE.cameraClear(model, point)
@@ -5236,12 +5338,9 @@ function RAGE.solidWall(inst)
 end
 
 -- External geometry only. Target car and occupant are excluded; glass is
--- shootable. A large solid hit is a building wall between camera and target.
-function RAGE.wallBlocked(origin, point, target)
-    if typeof(origin) ~= "Vector3" or typeof(point) ~= "Vector3" then return true end
-    local delta = point - origin
-    local total = delta.Magnitude
-    if total < 0.5 then return false end
+-- shootable. Returns the distance from origin to the first solid wall, or
+-- nil when the segment is clear (or degenerate).
+function RAGE.wallFilter(target)
     local filter = {}
     local char = LocalPlayer.Character
     if RAGE.folder then filter[#filter + 1] = RAGE.folder end
@@ -5253,19 +5352,225 @@ function RAGE.wallBlocked(origin, point, target)
     RAGE_RAY.FilterType = Enum.RaycastFilterType.Exclude
     RAGE_RAY.FilterDescendantsInstances = filter
     RAGE_RAY.IgnoreWater = true
-    local dir = delta.Unit
+end
+
+function RAGE.wallDistance(origin, point, target)
+    if typeof(origin) ~= "Vector3" or typeof(point) ~= "Vector3" then return nil end
+    local delta = point - origin
+    local total = delta.Magnitude
+    if total < 0.5 then return nil end
+    RAGE.wallFilter(target)
+    local dir = delta / total
     local traveled = 0
     for _ = 1, 4 do
         local hit = workspace:Raycast(origin + dir * traveled, dir * (total - traveled), RAGE_RAY)
-        if not hit then return false end
+        if not hit then return nil end
         if TARGET.phased(hit.Instance) or TARGET.glass(hit.Instance) or not RAGE.solidWall(hit.Instance) then
             traveled = traveled + hit.Distance + 0.06
-            if traveled >= total - 0.15 then return false end
+            if traveled >= total - 0.15 then return nil end
         else
+            return traveled + hit.Distance
+        end
+    end
+    return nil
+end
+
+function RAGE.wallBlocked(origin, point, target)
+    if typeof(origin) ~= "Vector3" or typeof(point) ~= "Vector3" then return true end
+    if (point - origin).Magnitude < 0.5 then return false end
+    return RAGE.wallDistance(origin, point, target) ~= nil
+end
+
+RAGE.overlap = RAGE.overlap or OverlapParams.new()
+RAGE.wallFailAt = RAGE.wallFailAt or setmetatable({}, { __mode = "k" })
+
+-- Hard ceiling on the reported-origin shift. Measured live: the server
+-- accepts origins up to 12.95 studs from the real position and drops 13.00+
+-- with no shot echo and no ammo cost.
+RAGE.WALL_LIMIT = 12.5
+local WALL_PROBE_DIRS = {
+    Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
+    Vector3.new(0, 1, 0), Vector3.new(0, -1, 0),
+    Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+}
+
+-- True when a candidate origin sits inside or within 0.35 studs of solid wall
+-- geometry. Spherecast against the real shape, not against part bounds:
+-- concave wall meshes can span a 27x12x40 bounding box with an empty room
+-- interior, which made the old GetPartBoundsInRadius check reject every
+-- candidate inside a house.
+function RAGE.originBlocked(point, target)
+    if typeof(point) ~= "Vector3" then return true end
+    RAGE.wallFilter(target)
+    local okSphere, sphereHit = pcall(function()
+        return workspace:Spherecast(point, 0.35, Vector3.new(0, 0.01, 0), RAGE_RAY)
+    end)
+    if okSphere then
+        local inst = sphereHit and sphereHit.Instance
+        if inst and not TARGET.phased(inst) and not TARGET.glass(inst) and RAGE.solidWall(inst) then
+            return true
+        end
+        return false
+    end
+    for i = 1, #WALL_PROBE_DIRS do
+        local hit = workspace:Raycast(point, WALL_PROBE_DIRS[i] * 0.35, RAGE_RAY)
+        if hit and not TARGET.phased(hit.Instance) and not TARGET.glass(hit.Instance) and RAGE.solidWall(hit.Instance) then
             return true
         end
     end
     return false
+end
+
+function RAGE.wallDirs()
+    if RAGE.wallDirsCache then return RAGE.wallDirsCache end
+    local dirs = {}
+    local n, golden = 32, math.pi * (3 - math.sqrt(5))
+    for i = 0, n - 1 do
+        local y = 1 - (i + 0.5) * 2 / n
+        local r = math.sqrt(math.max(0, 1 - y * y))
+        local a = golden * i
+        dirs[i + 1] = Vector3.new(math.cos(a) * r, y, math.sin(a) * r)
+    end
+    RAGE.wallDirsCache = dirs
+    return dirs
+end
+
+-- Finds a reported origin within `radius` studs of the real shot origin whose
+-- line to the target point clears every building wall. The server resolves the
+-- shot from the reported origin and hitPos, and it drops any origin 13+ studs
+-- from the real one, so the search sphere is centred on the shooter inside
+-- the 12.5-stud budget (not on the target).
+--
+-- Phase 1 walks forward along the shot line (corner peek). Phase 2 samples a
+-- 32-point Fibonacci sphere around the real origin at ascending radii, so the
+-- smallest shift that gives a clear ray wins.
+function RAGE.findWallOrigin(target, point, origin, range, radius)
+    if typeof(point) ~= "Vector3" or typeof(origin) ~= "Vector3" then return nil end
+    local delta = point - origin
+    local dist = delta.Magnitude
+    if dist < 1.5 then return nil end
+    local dir = delta / dist
+    local maxRange = tonumber(range) or 0
+    if maxRange > 0 then maxRange = maxRange - 0.5 end
+    local limit = math.clamp(tonumber(radius) or RAGE.WALL_LIMIT, 0, RAGE.WALL_LIMIT)
+    if limit < 1 then return nil end
+
+    local function acceptable(q, shift)
+        if shift > limit + 0.001 then return false end
+        if maxRange > 0 and (point - q).Magnitude > maxRange then return false end
+        if RAGE.originBlocked(q, target) then return false end
+        return not RAGE.wallBlocked(q, point, target)
+    end
+
+    local forward = { 2, 4, 6, 8, 10, 12.4 }
+    for i = 1, #forward do
+        local d = forward[i]
+        if d <= limit and acceptable(origin + dir * d, d) then
+            return origin + dir * d
+        end
+    end
+
+    local dirs = RAGE.wallDirs()
+    local radii = { 3, 5, 7, 9, 11, RAGE.WALL_LIMIT }
+    local minY = origin.Y - 5
+    local budget = 96
+    for rIdx = 1, #radii do
+        local d = radii[rIdx]
+        if d <= limit then
+            for i = 1, #dirs do
+                if budget <= 0 then return nil end
+                local q = origin + dirs[i] * d
+                if q.Y >= minY then
+                    budget = budget - 1
+                    if acceptable(q, d) then return q end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Where the server's CarHit replay lands for a reported origin: returns the
+-- person hit when the car-relative ray reaches the seated occupant before the
+-- bodywork, or nil when bodywork blocks it ("body"/"through"/miss).
+function RAGE.carPersonAt(car, origin, point, range)
+    if not car or typeof(origin) ~= "Vector3" or typeof(point) ~= "Vector3" then return nil end
+    local rng = tonumber(range) or 0
+    if rng <= 0 or (point - origin).Magnitude < 0.1 then return nil end
+    local shape, chassis = TARGET.getCarShape(car)
+    if not shape or not chassis then return nil end
+    local carHit = carHitModule()
+    if not (carHit and type(carHit.cast) == "function") then return nil end
+    local cf = chassis.CFrame
+    local ok, kind, _, person = pcall(carHit.cast, car, shape, cf,
+        cf:PointToObjectSpace(origin),
+        cf:VectorToObjectSpace((point - origin).Unit),
+        rng, LocalPlayer.Character)
+    if ok and kind == "person" and person and typeof(person.Instance) == "Instance" then
+        return person
+    end
+    return nil
+end
+
+-- Tall/large-car aim: the CarHit hulls of a Van or Titan swallow the ray from
+-- the real muzzle before it reaches the occupant. Search small origin shifts
+-- (same 12.5-stud server budget) for the nearest one whose car-relative ray
+-- resolves as "person".
+function RAGE.findCarOrigin(target, car, point, origin, range, radius)
+    if not car or typeof(point) ~= "Vector3" or typeof(origin) ~= "Vector3" then return nil end
+    local limit = math.clamp(tonumber(radius) or RAGE.WALL_LIMIT, 0, RAGE.WALL_LIMIT)
+    if limit < 1 then return nil end
+    local probeTarget = target or { seatCar = car }
+    local dirs = RAGE.wallDirs()
+    local radii = { 3, 5, 7, 9, 11, RAGE.WALL_LIMIT }
+    local minY = origin.Y - 5
+    local budget = 96
+    for rIdx = 1, #radii do
+        local d = radii[rIdx]
+        if d <= limit then
+            for i = 1, #dirs do
+                if budget <= 0 then return nil end
+                local q = origin + dirs[i] * d
+                if q.Y >= minY then
+                    budget = budget - 1
+                    if not RAGE.originBlocked(q, probeTarget)
+                        and not RAGE.wallBlocked(q, point, probeTarget) then
+                        local person = RAGE.carPersonAt(car, q, point, range)
+                        if person and (not (target and target.model)
+                            or person.Instance:IsDescendantOf(target.model)) then
+                            return q, person
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Builds the fourth argument of the shoot packet the way the native
+-- CombatClient does. From the decompiled source:
+--
+--   Combat:FireServer("shoot", origin, hitPos, hitInst, carData)
+--   carData = { carModel, chassisCF:PointToObjectSpace(origin),
+--                          chassisCF:VectorToObjectSpace(dir) }
+--
+-- The server replays CarHit.cast with those three values, which is the only
+-- path that resolves a seated occupant. Passing a boolean made the server read
+-- `true` where it expects the table and skip the car resolution entirely.
+function RAGE.carDataFor(car, origin, dir)
+    if not car or typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" then
+        return nil
+    end
+    if dir.Magnitude < 1e-4 then return nil end
+    local shape, chassis = TARGET.getCarShape(car)
+    if not chassis or not chassis:IsA("BasePart") or not shape then return nil end
+    local cf = chassis.CFrame
+    return {
+        car,
+        cf:PointToObjectSpace(origin),
+        cf:VectorToObjectSpace(dir.Unit),
+    }, shape, cf
 end
 
 -- Legacy client-reported hit packet: the same call SilentAimStandalone uses.
@@ -5276,7 +5581,7 @@ function RAGE.sendShot(origin, hitPos, hitPart, carData)
     if typeof(hitPart) ~= "Instance" then return false end
     if not RAGE.combat then return false end
     local ok = pcall(function()
-        RAGE.combat:FireServer("shoot", origin, hitPos, hitPart, carData == true)
+        RAGE.combat:FireServer("shoot", origin, hitPos, hitPart, (type(carData) == "table" and carData or false))
     end)
     return ok
 end
@@ -5303,6 +5608,91 @@ function RAGE.predict(target, part, shooterOrigin)
     return part.Position + RAGE.leadFor(target, part, shooterOrigin)
 end
 
+-- Walks the head hitbox from the top down and returns the first point whose
+-- barrel ray lands on RRHitHead before any body hitbox. A ray from a barrel
+-- ~4 studs below the eyes can enter Hitbox_Chest first depending on the vehicle
+-- window line and the avatar's head size; this is what turns a torso hit into a
+-- headshot. Returns nil when no point qualifies.
+function RAGE.chooseHeadPoint(target, car, part, gunPos, lead, shot, seated)
+    if not (target and target.model and part and typeof(gunPos) == "Vector3") then return nil end
+    if not shot then return nil end
+    local l = (typeof(lead) == "Vector3") and lead or Vector3.zero
+    local virtualOrigin = gunPos - l
+    local sz = part.Size
+    local pcf = part.CFrame
+    local targetRef = { model = target.model, seatCar = car }
+    -- Top-down walk. The crown is the last point a chest or a car door can
+    -- occlude, so it is tried first; the lateral points cover avatars whose head
+    -- is offset from the seat centre. Fractions of the hitbox size.
+    local candidates = {
+        Vector3.new(0, 0.49, 0),
+        Vector3.new(0, 0.44, 0),
+        Vector3.new(0.20, 0.40, 0),
+        Vector3.new(-0.20, 0.40, 0),
+        Vector3.new(0, 0.32, 0),
+        Vector3.new(0, 0.20, 0),
+        Vector3.new(0, 0, 0),
+    }
+    for i = 1, #SA.offSeated do candidates[#candidates + 1] = SA.offSeated[i] end
+
+    -- Some vehicles have no CarHit shape. carPerson returns nil for them, which
+    -- is "cannot verify", not "blocked". Treating it as blocked is what stopped
+    -- the shots on those cars.
+    local noShape = false
+    if seated and car then
+        local _, _, ns = TARGET.getCarShape(car)
+        noShape = (ns == true)
+    end
+
+    local function pathPass(cand, strict)
+        local d = cand - virtualOrigin
+        if d.Magnitude < 0.5 then return false end
+        if seated and car and not noShape then
+            local person, _, kind = TARGET.carPerson(nil, virtualOrigin, d, target.model, car)
+            if kind == "person" then
+                if person == nil then return false end
+                if strict and person.Instance ~= part then return false end
+            elseif kind == "through" or kind == nil or kind == "miss" or kind == "none" then
+                -- ray misses the car volume, or the resolver could not build a
+                -- shape for this vehicle: the model cast below decides.
+            else
+                -- roof, pillar, door or bodywork between barrel and point.
+                return false
+            end
+        end
+        return not RAGE.wallBlocked(virtualOrigin, cand, targetRef)
+    end
+
+    -- Pass 1: the barrel ray enters RRHitHead first. This is the only point that
+    -- is a guaranteed head hit.
+    for i = 1, #candidates do
+        local u = candidates[i]
+        local cand = pcf:PointToWorldSpace(Vector3.new(u.X * sz.X, u.Y * sz.Y, u.Z * sz.Z))
+        if pathPass(cand, true) then
+            shot.origin = virtualOrigin
+            shot.start = 0
+            local okc, hit = pcall(RAGE.cast, shot, (cand - virtualOrigin).Unit)
+            if okc and hit and hit.Instance == part then
+                return cand
+            end
+        end
+    end
+
+    -- Pass 2: a head point clear of building walls. CarHit returns "body" for a
+    -- crown point on most vehicles (the roof, pillar or window frame belongs to
+    -- the same volume), so it is not used to veto this fallback. The packet still
+    -- reports RRHitHead, and skipping the shot was worse than a torso resolution.
+    for i = 1, #candidates do
+        local u = candidates[i]
+        local cand = pcf:PointToWorldSpace(Vector3.new(u.X * sz.X, u.Y * sz.Y, u.Z * sz.Z))
+        local d = cand - virtualOrigin
+        if d.Magnitude >= 0.5 and not RAGE.wallBlocked(virtualOrigin, cand, targetRef) then
+            return cand
+        end
+    end
+    return nil
+end
+
 function RAGE.vehicleLead(target, part)
     local delta = RAGE.leadFor(target, part, nil)
     return delta
@@ -5316,22 +5706,27 @@ end
 -- Y-only toward the reported point, send the packet, restore the exact CFrame
 -- inside the same call. Nothing is held between shots: rotating the root while
 -- the player is seated turned the vehicle with it.
-function RAGE.faceTarget(point)
+function RAGE.faceTarget(point, skip)
+    if skip then return false end
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp or typeof(point) ~= "Vector3" then return false end
     local flat = Vector3.new(point.X - hrp.Position.X, 0, point.Z - hrp.Position.Z)
     if flat.Magnitude < 0.01 then return false end
-    local oldLook = hrp.CFrame.LookVector
+    local oldCF = hrp.CFrame
     local ok = pcall(function()
         hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat.Unit, Vector3.yAxis)
     end)
-    if ok then
+    if not ok then return false end
+    -- The rotation has to still be in place when the shoot packet leaves, so the
+    -- restore is handed back instead of run here. Putting it back before
+    -- sendShot() sent every shot from the old facing, which is invisible on a
+    -- stationary target and fatal on a moving one.
+    return function()
         pcall(function()
-            hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + oldLook, Vector3.yAxis)
+            hrp.CFrame = oldCF
         end)
     end
-    return ok
 end
 
 function RAGE.faceRelease() end
@@ -5369,7 +5764,10 @@ function RAGE.fire()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not char or not hum or hum.Health <= 0 or not hrp then return end
-    if hum.SeatPart then return end
+    -- Shooting from a seat is allowed: the game computes the same ground base
+    -- from the seated root. The only thing that must not happen is faceTarget,
+    -- because a seated root is welded to the vehicle.
+    local shooterSeated = hum.SeatPart ~= nil
     if LocalPlayer:GetAttribute("RRGearBusy") then return end
 
     local wid = char:GetAttribute("Weapon")
@@ -5408,22 +5806,26 @@ function RAGE.fire()
     local cam = currentCamera()
     if not cam then return end
     local ground = tonumber(char:GetAttribute("RRGround")) or 3
-    local origin = hrp.Position - Vector3.new(0, ground, 0)
+    local charBase = hrp.Position - Vector3.new(0, ground, 0)
+    local aimFrac = (char:GetAttribute("RRCrouch") == true) and 1 or 0
+    local origin = charBase
     if seated then
         origin = hrp.Position + Vector3.new(0, 1.5, 0)
     end
-    local headPos = RAGE.predict(target, part, origin) or part.Position
+    local car = target.seatCar
+    if not car and target.hum and target.hum.SeatPart then
+        car = target.hum.SeatPart:FindFirstAncestorOfClass("Model") or target.hum.SeatPart.Parent
+    end
+    local lead = RAGE.leadFor(target, part, origin)
+    local headPos = part.Position + lead
     local aimCF = CFrame.lookAt(cam.CFrame.Position, headPos)
 
     local ignoreList = { char, RAGE.folder }
-    if seated and target.hum.SeatPart then
-        local vehModel = target.hum.SeatPart:FindFirstAncestorOfClass("Model") or target.hum.SeatPart.Parent
-        if vehModel then
-            table.insert(ignoreList, vehModel)
-        end
+    if seated and car then
+        table.insert(ignoreList, car)
     end
 
-    local ok, shot = pcall(RAGE.compute, cfg, origin, 0, aimCF, true, ignoreList)
+    local ok, shot = pcall(RAGE.compute, cfg, origin, aimFrac, aimCF, true, ignoreList)
     if not ok or type(shot) ~= "table" then
         RAGE.stats.err = RAGE.stats.err + 1
         RAGE.stats.last = "compute:" .. tostring(shot)
@@ -5438,28 +5840,145 @@ function RAGE.fire()
         return
     end
 
-    local okc, hit, pelletOrigin = pcall(RAGE.cast, shot, dir)
-    if not pelletOrigin then pelletOrigin = origin end
+    -- computeShot returns the camera direction, which is parallel-displaced from
+    -- the muzzle. Casting that vector from the barrel lands on chest, shoulder
+    -- or legs depending on range. Solve the direction from the real barrel to
+    -- the head instead, exactly like the AIM-tab silent aim does.
+    local gunPos, aimDir = SA.solveTripodShot(cfg, charBase, aimFrac,
+        shot.inputOrigin or shot.origin, shot.inputDir or dir, headPos)
+    if typeof(gunPos) ~= "Vector3" then
+        gunPos = (typeof(shot.inputOrigin) == "Vector3" and shot.inputOrigin)
+            or (typeof(shot.origin) == "Vector3" and shot.origin) or origin
+    end
+    if typeof(aimDir) ~= "Vector3" then aimDir = dir end
 
-    local sendPos, sendPart, bypass = nil, nil, false
-    if okc and hit and hit.Instance then
-        if hit.Instance:IsDescendantOf(target.model) then
-            sendPos, sendPart = hit.Position, hit.Instance
-        elseif seated then
-            sendPos, sendPart, bypass = headPos, part, true
-        else
+    -- Pick the point on RRHitHead whose ray the barrel actually reaches.
+    local chosen = RAGE.chooseHeadPoint(target, car, part, gunPos, lead, shot, seated)
+    if chosen then
+        headPos = chosen + lead
+        local gp2, ad2 = SA.solveTripodShot(cfg, charBase, aimFrac, gunPos, aimDir, headPos)
+        if typeof(gp2) == "Vector3" and typeof(ad2) == "Vector3" then
+            gunPos, aimDir = gp2, ad2
+        end
+    end
+
+    shot.origin = gunPos
+    shot.start = 0
+    local okc, hit = pcall(RAGE.cast, shot, aimDir)
+    local pelletOrigin = gunPos
+    local hitInst = (okc and hit and hit.Instance) or nil
+
+    -- Standing targets: drop only when the local ray entered a body hitbox of the
+    -- target (that packet resolves as torso and deals nothing). A wall, a prop or
+    -- an empty cast still ships the head packet, exactly like the standalone: the
+    -- legacy packet trusts the reported hitbox. Seated targets always ship.
+    if hitInst ~= part and not seated then
+        local bodyHit = (typeof(hitInst) == "Instance") and hitInst:IsDescendantOf(target.model)
+        if bodyHit then
             RAGE.stats.miss = RAGE.stats.miss + 1
-            RAGE.stats.last = "offtarget"
+            RAGE.stats.last = "nothead:" .. tostring(hitInst.Name)
             RAGE.nextShot = now + 0.05
             return
         end
-    elseif seated then
-        sendPos, sendPart, bypass = headPos, part, true
-    else
-        RAGE.stats.miss = RAGE.stats.miss + 1
-        RAGE.stats.last = "cast"
-        RAGE.nextShot = now + 0.05
-        return
+    end
+
+    local sendPos, sendPart = headPos, part
+    local bypass = (seated == true)
+    local carData = false
+    local vehiclePacket = bypass and car and (CFG.RageVehicleBypass ~= false)
+
+    if vehiclePacket then
+        local data, shape, cf = RAGE.carDataFor(car, pelletOrigin, aimDir)
+        if data then
+            carData = data
+            -- Ask the game's own module where this car-relative ray lands first.
+            -- "person" carries the occupant hitbox, which is the hitPos/hitInst
+            -- the server wants for a seated target; anything else keeps the
+            -- head point and lets the car bodywork resolve it.
+            local carHit = carHitModule()
+            local weaponRange = tonumber(shot.range) or 0
+            if carHit and type(carHit.cast) == "function" and weaponRange > 0 then
+                local okc2, kind, _, person = pcall(carHit.cast, car, shape, cf,
+                    data[2], data[3], weaponRange, LocalPlayer.Character)
+                if okc2 and kind == "person" and person then
+                    local pInst = person.Instance
+                    if typeof(pInst) == "Instance" and pInst:IsDescendantOf(target.model) then
+                        sendPos = person.Position
+                        sendPart = pInst
+                    end
+                end
+            end
+
+            -- Fallback head point, optionally lifted when the car body keeps
+            -- eating the occupant's hitbox.
+            if sendPart == part then
+                local lift = tonumber(CFG.RageVehicleLift) or 0
+                if lift > 0 then
+                    sendPos = sendPos + Vector3.new(0, lift, 0)
+                end
+            end
+        end
+    end
+
+    -- Wall manipulation: the server resolves the shot from the reported
+    -- origin, so when a building wall covers the line from the real barrel,
+    -- shift that origin (up to RageWallRange studs) to a nearby vantage whose
+    -- straight ray to the same point is clear, and report the shot there.
+    -- No route found keeps the original origin and ships the packet anyway:
+    -- the legacy path trusts the reported hitbox when the server accepts it.
+    -- The per-target cooldown only throttles the search, never the shot.
+    local wallShifted = false
+    if CFG.RageWallManip == true and typeof(sendPos) == "Vector3" then
+        local failedAt = RAGE.wallFailAt[target.model]
+        local searchCooldown = failedAt and (now - failedAt.t) < 0.6
+        if not searchCooldown and RAGE.wallBlocked(pelletOrigin, sendPos, target) then
+            local radius = math.clamp(tonumber(CFG.RageWallRange) or RAGE.WALL_LIMIT, 0, RAGE.WALL_LIMIT)
+            local found = radius > 0
+                and RAGE.findWallOrigin(target, sendPos, pelletOrigin,
+                    tonumber(shot.range) or 0, radius) or nil
+            if found then
+                pelletOrigin = found
+                wallShifted = true
+                RAGE.wallFailAt[target.model] = nil
+            else
+                RAGE.wallFailAt[target.model] = { t = now }
+                RAGE.stats.blocked = RAGE.stats.blocked + 1
+            end
+        end
+    end
+
+    -- The car-relative ray the server replays must start at the origin that
+    -- actually goes on the wire, so rebuild it after an origin shift and move
+    -- the reported point onto the occupant hitbox when the replay finds one.
+    if wallShifted and vehiclePacket then
+        local data = RAGE.carDataFor(car, pelletOrigin, (sendPos - pelletOrigin).Unit)
+        carData = data or false
+        if data then
+            local person = RAGE.carPersonAt(car, pelletOrigin, sendPos, tonumber(shot.range) or 0)
+            if person and person.Instance:IsDescendantOf(target.model) then
+                sendPos = person.Position
+                sendPart = person.Instance
+            end
+        end
+    end
+
+    -- Tall and large cars: the bodywork hulls on a Van or Titan swallow the
+    -- ray before the occupant, so the replay above resolves as "body" and the
+    -- shot deals nothing. Search the same 12.5-stud origin budget for a
+    -- vantage whose car-relative ray resolves as "person" and report from it.
+    if vehiclePacket then
+        local rng = tonumber(shot.range) or 0
+        local needCarShift = (sendPart == part) or (RAGE.carPersonAt(car, pelletOrigin, headPos, rng) == nil)
+        if needCarShift then
+            local found, person = RAGE.findCarOrigin(target, car, headPos, pelletOrigin, rng)
+            if found and person then
+                pelletOrigin = found
+                sendPos = person.Position
+                sendPart = person.Instance
+                carData = RAGE.carDataFor(car, pelletOrigin, (sendPos - pelletOrigin).Unit) or false
+                RAGE.stats.carShift = (RAGE.stats.carShift or 0) + 1
+            end
+        end
     end
 
     local range = tonumber(shot.range) or 0
@@ -5473,12 +5992,23 @@ function RAGE.fire()
     RAGE.stats.target = target.plr.Name
     RAGE.stats.hitPart = sendPart
 
-    RAGE.faceTarget(sendPos)
-    if RAGE.sendShot(pelletOrigin, sendPos, sendPart, false) then
+    local restore = RAGE.faceTarget(sendPos, shooterSeated)
+    -- Same aim remote the AIM tab fires from its compute hook: the server reads
+    -- this direction as "the shot was aimed at the head" instead of its last
+    -- centre-screen sample, which is what stopped torso resolutions.
+    local aimModel = (target.model:GetAttribute("RRKind")) and target.model or nil
+    RAGE.spoofAim(aimModel, pelletOrigin, sendPos)
+    local sent = RAGE.sendShot(pelletOrigin, sendPos, sendPart, carData)
+    -- Facing is restored only after the packet is on the wire.
+    if typeof(restore) == "function" then restore() end
+    if sent then
         RAGE.stats.sent = RAGE.stats.sent + 1
-        if bypass then
+        if wallShifted then
+            RAGE.stats.wall = RAGE.stats.wall + 1
+            RAGE.stats.last = "wall:" .. tostring(sendPart.Name)
+        elseif bypass then
             RAGE.stats.veh = RAGE.stats.veh + 1
-            RAGE.stats.last = "veh:" .. tostring(sendPart.Name)
+            RAGE.stats.last = (carData and "car:" or "veh:") .. tostring(sendPart.Name)
         else
             RAGE.stats.last = "ok"
         end
@@ -7121,6 +7651,7 @@ Library:OnUnload(function()
     if GunFeel and RECOIL_ORIG.bodyKick then pcall(function() GunFeel.bodyKick = RECOIL_ORIG.bodyKick end) end
     FLY.stop()
     spinRelease()
+    pcall(aimbotStopFire)
     if AIMBOT and AIMBOT.autoRelease then AIMBOT.autoRelease() end
     if AIMBOT and AIMBOT.auto then AIMBOT.auto.armed = false end
     pcall(function() RunService:UnbindFromRenderStep("ZEX_SPRINT_FIX") end)
@@ -7249,8 +7780,8 @@ AutoAimSec:AddLabel("Keybind"):AddKeyPicker("AutoShootKey", {
 })
 AutoAimSec:AddLabel("Enemies by role, standing only, within max distance (360Â° unless Use FOV is on).")
 
--- Aimbot Section
-local AimSec = Tabs.Aim:AddRightGroupbox("Aimbot (Mouse)")
+-- Kill Aim Section
+local AimSec = Tabs.Aim:AddRightGroupbox("Kill Aim")
 AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v; if v then CFG.SilentEnabled = false; Toggles.SilentEnabled:SetValue(false) end; cfgSave() end })
 AimSec:AddDropdown("AimBotMethod", {
     Text = "Method",
@@ -7263,10 +7794,14 @@ AimSec:AddToggle("AimBotCircle", { Text = "FOV Circle", Default = CFG.AimBotCirc
 AimSec:AddToggle("AimBotVisible", { Text = "Visible Only", Default = CFG.AimBotVisible, Callback = function(v) CFG.AimBotVisible = v; cfgSave() end })
 AimSec:AddToggle("AimBotTeam", { Text = "Team Check", Default = CFG.AimBotTeam, Callback = function(v) CFG.AimBotTeam = v; cfgSave() end })
 AimSec:AddToggle("AimBotMenuPause", { Text = "Pause in Menu", Default = CFG.AimBotMenuPause, Callback = function(v) CFG.AimBotMenuPause = v; cfgSave() end })
+AimSec:AddToggle("AimBotSticky", { Text = "Sticky Target", Default = CFG.AimBotSticky, Tooltip = "Keeps the locked target until it dies, leaves the FOV or you release the key.", Callback = function(v) CFG.AimBotSticky = v; cfgSave() end })
+AimSec:AddToggle("AimBotCars", { Text = "Car Occupants", Default = CFG.AimBotCars, Tooltip = "Solves the exposed head through windows and over the roof of moving cars.", Callback = function(v) CFG.AimBotCars = v; cfgSave() end })
+AimSec:AddToggle("AimBotNpcs", { Text = "NPCs", Default = CFG.AimBotNpcs, Tooltip = "Also targets Rob Rush guards, police and civilians.", Callback = function(v) CFG.AimBotNpcs = v; cfgSave() end })
+AimSec:AddToggle("AimBotAutoFire", { Text = "Auto Fire (aim only)", Default = CFG.AimBotAutoFire, Tooltip = "Presses LMB automatically when the crosshair reaches the locked hitbox. You only aim.", Callback = function(v) CFG.AimBotAutoFire = v; cfgSave() end })
 AimSec:AddDropdown("AimBotPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = tostring(CFG.AimBotPart or "Head"), Callback = function(v) if type(v) == "string" and v ~= "" then CFG.AimBotPart = v; cfgSave() end end })
 AimSec:AddSlider("AimBotFOV", { Text = "FOV", Default = CFG.AimBotFOV, Min = 15, Max = 600, Rounding = 0, Callback = function(v) CFG.AimBotFOV = v; cfgSave() end })
 AimSec:AddSlider("AimBotSmooth", { Text = "Smoothing", Default = CFG.AimBotSmooth, Min = 1, Max = 100, Rounding = 0, Callback = function(v) CFG.AimBotSmooth = v; cfgSave() end })
-AimSec:AddSlider("AimBotPredict", { Text = "Prediction", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.AimBotPredict = v; cfgSave() end })
+AimSec:AddSlider("AimBotPredict", { Text = "Prediction", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Tooltip = "0 = Auto (RTT + distance + car yaw). Manual values are seconds of lead.", Callback = function(v) CFG.AimBotPredict = v; cfgSave() end })
 AimSec:AddSlider("AimBotStrength", { Text = "Max Step", Default = CFG.AimBotStrength, Min = 40, Max = 900, Rounding = 0, Callback = function(v) CFG.AimBotStrength = v; cfgSave() end })
 AimSec:AddSlider("AimBotMaxDist", { Text = "Max Distance (0=inf)", Default = CFG.AimBotMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.AimBotMaxDist = v; cfgSave() end })
 AimSec:AddLabel("Keybind"):AddKeyPicker("AimBotKey", {
@@ -7338,6 +7873,7 @@ GunSec:AddToggle("RapidFireEnabled", { Text = "Rapid Fire", Default = CFG.RapidF
 GunSec:AddSlider("RapidMult", { Text = "Rapid Fire x", Default = CFG.RapidMult, Min = 1, Max = 4, Rounding = 0, Callback = function(v) CFG.RapidMult = math.clamp(v, 1, 4); AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddToggle("FullAutoGuns", { Text = "Full Auto All Guns", Default = CFG.FullAutoGuns, Callback = function(v) CFG.FullAutoGuns = v; AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddToggle("InstantReload", { Text = "Instant Reload", Default = CFG.InstantReload, Callback = function(v) CFG.InstantReload = v; AIMBOT.rateApply(); cfgSave() end })
+GunSec:AddToggle("InstantHit", { Text = "Instant Hit", Default = CFG.InstantHit, Tooltip = "Resolves Kill Aim pellets on the locked hitbox through car shells and props.", Callback = function(v) CFG.InstantHit = v; AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddLabel("Applies to every gun in Config. The server can still drop shots above stock cadence.")
 
 -- ============================================================
@@ -9513,7 +10049,19 @@ RageMain:AddSlider("RageLead", { Text = "Lead Multiplier", Default = CFG.RageLea
 RageMain:AddToggle("RagePreferUp", { Text = "Standing Targets First", Default = CFG.RagePreferUp, Tooltip = "Knocked, arrested and surrendered targets sort after players still on their feet, same as the AIM-tab silent aim.", Callback = function(v) CFG.RagePreferUp = v; cfgSave() end })
 RageMain:AddToggle("RageMarker", { Text = "Target Marker", Default = CFG.RageMarker, Tooltip = "Corner brackets and head reticle on the RAGE target.", Callback = function(v) CFG.RageMarker = v; cfgSave() end })
 RageMain:AddToggle("RageVisible", { Text = "Visible Only", Default = CFG.RageVisible, Tooltip = "Camera ray must reach the head hitbox. Off = the packet is reported without a line-of-sight check.", Callback = function(v) CFG.RageVisible = v; cfgSave() end })
-RageMain:AddLabel("RRHitHead only. Occupants are resolved through the vehicle, straight ahead of the car.")
+RageMain:AddToggle("RageVehicleBypass", {
+    Text = "Vehicle Hit Flag",
+    Default = CFG.RageVehicleBypass,
+    Tooltip = "Sends the seated-occupant flag on the shoot packet so the server resolves the reported head hitbox instead of the car bodywork. Turn off to compare hit rates.",
+    Callback = function(v) CFG.RageVehicleBypass = v; cfgSave() end,
+})
+RageMain:AddSlider("RageVehicleLift", {
+    Text = "Vehicle Lift",
+    Default = CFG.RageVehicleLift,
+    Min = 0, Max = 3, Rounding = 2,
+    Tooltip = "Studs added to the reported point on seated targets only. Raise it if hits consistently resolve into the car body just under the occupant.",
+    Callback = function(v) CFG.RageVehicleLift = v; cfgSave() end,
+})
 
 -- ============================================================
 -- SETTINGS TAB
