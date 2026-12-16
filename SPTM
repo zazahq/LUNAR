@@ -87,6 +87,9 @@ local State = {
     BTChainSent = nil,
     FSWeightAt = 0,
     BTChainAt = 0,
+    BTChainWant = nil,
+    BTChainTries = 0,
+    BTChainBlocked = nil,
     PPFlyOwned = false,
     TeleportAt = {},
     WeightIndex = nil,
@@ -201,6 +204,9 @@ end
 local function resetEquipState()
     State.FSWeightSent = nil
     State.BTChainSent = nil
+    State.BTChainWant = nil
+    State.BTChainTries = 0
+    State.BTChainBlocked = nil
 end
 
 local function onCharacterDied()
@@ -588,6 +594,63 @@ local function bestBTChain(pool)
     return best
 end
 
+-- Chain equip is server-side: BTWeight_Request is what puts the tool on the
+-- character, and the tool can arrive a tick later or not at all. A single
+-- send is not enough - a request dropped during a respawn race or a server
+-- cooldown used to strand the loop with no chain for the rest of the session.
+local CHAIN_RETRY_AFTER = 2
+local CHAIN_MAX_TRIES = 3
+-- A refused tier is re-tried after this long. A burst of dropped requests and
+-- an account that does not own the tier look identical from the client, so the
+-- demotion is a cooldown, not a permanent blacklist.
+local CHAIN_BLOCK_TTL = 90
+
+-- True only when the tool is parented to the character, which is what
+-- "equipped" means. A tool sitting in the Backpack is not equipped.
+local function chainEquipped(char)
+    local tool = char and char:FindFirstChild("BTWeight")
+    if tool and tool:IsA("Tool") then
+        return tool
+    end
+    return nil
+end
+
+local function chainBelow(chainIndex)
+    for i, index in ipairs(BT_CHAIN_ORDER) do
+        if index == chainIndex then
+            return BT_CHAIN_ORDER[i - 1]
+        end
+    end
+    return nil
+end
+
+local function chainBlocked(chainIndex)
+    local at = State.BTChainBlocked and State.BTChainBlocked[chainIndex]
+    if not at then
+        return false
+    end
+    if (os.clock() - at) >= CHAIN_BLOCK_TTL then
+        State.BTChainBlocked[chainIndex] = nil
+        return false
+    end
+    return true
+end
+
+-- Highest tier the pool allows that is not on cooldown.
+-- bestBTChain reads the BT thresholds, not ownership, so a tier the account
+-- does not own gets requested and silently dropped; the cooldown steps the
+-- ladder down to one that lands.
+local function chainPick(chain)
+    local index = chain
+    while index do
+        if not chainBlocked(index) then
+            return index
+        end
+        index = chainBelow(index)
+    end
+    return BT_CHAIN_ORDER[1] or chain
+end
+
 local function bestChainPool()
     local bt = liveBT()
     if not bt or not toolUnlocked("BTWeight") then
@@ -726,6 +789,9 @@ getgenv().__ZEX_PWT_BT = {
     poolIndex = btPoolIndex,
     weight = bestFSWeight,
     unlocked = toolUnlocked,
+    pick = chainPick,
+    equipped = chainEquipped,
+    order = BT_CHAIN_ORDER,
 }
 
 local function resolvePPArea(choice)
@@ -1514,6 +1580,8 @@ local function actionBT()
                     unequipTool("BTWeight")
                     State.AutoChain = false
                     State.BTChainSent = 0
+                    State.BTChainWant = nil
+                    State.BTChainTries = 0
                 end
                 local water = resolveBTPool("Water")
                 local waterPart = water and water.part and trainingPart("BodyToughness", water.part)
@@ -1545,38 +1613,61 @@ local function actionBT()
         unequipTool("BTWeight")
         State.AutoChain = false
         State.BTChainSent = 0
+        State.BTChainWant = nil
+        State.BTChainTries = 0
+        State.BTChainBlocked = nil
     end
 
     if chain then
-        -- Reset chain state if character respawned so the server re-applies the weight
+        -- A respawn drops the tool server-side. Clear the memo so the request
+        -- goes out again for the new character instead of matching the old one.
         if State.BTChainChar ~= char then
-            State.BTChainSent = nil
             State.BTChainChar = char
+            State.BTChainSent = nil
+            State.BTChainAt = 0
+            State.BTChainTries = 0
+            State.BTChainBlocked = nil
         end
-        -- The request is what equips the chain on the server. The tool can
-        -- arrive one tick later, so never gate the request on it being here.
-        if State.BTChainSent ~= chain then
-            fire({ "BTWeight_Request", chain })
-            State.BTChainSent = chain
-            State.BTChainAt = os.clock()
+
+        local want = chainPick(chain)
+        local tool = chainEquipped(char)
+        local now = os.clock()
+
+        if tool and State.BTChainWant == want then
+            State.BTChainTries = 0
+            pcall(function()
+                tool:Activate()
+            end)
+            return
+        end
+
+        -- Not equipped at the tier we want. Send the request and re-send it on
+        -- a timer; the old path trusted one send and then fell through with
+        -- BTChainSent still matching, so nothing ever retried.
+        if State.BTChainSent ~= want or (now - (State.BTChainAt or 0)) >= CHAIN_RETRY_AFTER then
+            fire({ "BTWeight_Request", want })
+            State.BTChainSent = want
+            State.BTChainWant = want
+            State.BTChainAt = now
             State.AutoChain = true
-        end
-        local btTool = char and char:FindFirstChild("BTWeight")
-        if not btTool then
-            equipTool("BTWeight")
-            btTool = char and char:FindFirstChild("BTWeight")
-        end
-        if btTool then
-            if btTool:IsA("Tool") then
-                pcall(function()
-                    btTool:Activate()
-                end)
+            State.BTChainTries = (State.BTChainTries or 0) + 1
+
+            -- Three sends and no tool means the account does not own this
+            -- tier, or the server ate them. Put it on cooldown and drop one
+            -- step; the cooldown expires so a transient burst self-heals.
+            if State.BTChainTries >= CHAIN_MAX_TRIES then
+                State.BTChainBlocked = State.BTChainBlocked or {}
+                State.BTChainBlocked[want] = os.clock()
+                State.BTChainTries = 0
+                State.BTChainWant = chainPick(chain)
+                State.BTChainSent = nil
             end
-            return
         end
-        if (os.clock() - (State.BTChainAt or 0)) < 3 then
-            return
-        end
+
+        -- Client-side fallback: pull the tool out of the Backpack while the
+        -- server request is still in flight.
+        equipTool("BTWeight")
+        return
     elseif autoChain then
         if State.BTChainSent and State.BTChainSent ~= 0 then
             fire({ "BTWeight_Request", 0 })
@@ -1802,6 +1893,10 @@ task.spawn(function()
                     local duration = tonumber(Options[State.MultiCurrent.slider].Value) or 30
                     State.MultiUntil = now + duration
                     unequipAll()
+                    -- The chain and the dumbbell are re-requested when their
+                    -- stat comes back around; without this the memo still
+                    -- matched and the request never went out again.
+                    resetEquipState()
                     task.wait(0.2)
                 end
 
@@ -2957,12 +3052,19 @@ task.spawn(function()
             local humNow = getHum()
             if Toggles.AutoTrainBT and Toggles.AutoTrainBT.Value and humNow then
                 local pool = resolveBTPool(Options.BTPool.Value)
-                local chain = Toggles.AutoEquipChain and Toggles.AutoEquipChain.Value and bestBTChain(pool) or nil
+                local chain = Toggles.AutoEquipChain and Toggles.AutoEquipChain.Value
+                    and (State.BTChainWant or bestBTChain(pool)) or nil
                 local hpPct = math.floor((humNow.Health / math.max(1, humNow.MaxHealth)) * 100)
                 if State.BTRecover then
                     BTStatusLabel:SetText(string.format("BT: recovering at Water · HP %d%%", hpPct))
                 else
-                    local chainText = chain and string.format(" · Chain %d", chain) or ""
+                    -- "(pending)" means the request is out and the tool has not
+                    -- landed yet; a stuck pending is the refused-tier path.
+                    local chainText = ""
+                    if chain then
+                        chainText = string.format(" · Chain %d%s", chain,
+                            chainEquipped(getChar()) and "" or " (pending)")
+                    end
                     BTStatusLabel:SetText(string.format("BT: %s%s · HP %d%%", pool.label, chainText, hpPct))
                 end
             else
