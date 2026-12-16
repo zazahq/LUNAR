@@ -1,6 +1,6 @@
 --[[
     Zex Hub - Rob Rush Integrated
-    Merged: PrismHub features (silent aim, ESP, aimbot, triggerbot, fly, tracers, hit feedback, etc.)
+    Merged: PrismHub features (ESP, aimbot, triggerbot, fly, tracers, hit feedback, etc.)
     into Zex Hub UI (LinoriaLib). Optimized render loops, cached targets, batched UI updates.
 ]]
 
@@ -71,34 +71,15 @@ local Window = Library:CreateWindow({
 -- CONFIG
 -- ============================================================
 local CFG = {
-    CfgVersion      = 8,
+    CfgVersion      = 9,
     MenuKey         = Enum.KeyCode.RightShift,
     AccentColor     = Color3.fromRGB(255, 79, 216),
 
-    -- Whitelist (names ignored by ESP, silent aim, aimbot and triggerbot)
+    -- Whitelist (names ignored by ESP, aimbot and triggerbot)
     WhitelistOn     = true,
     Whitelist       = {},
 
-    -- Silent Aim
-    SilentEnabled   = false,
-    SilentKey       = Enum.KeyCode.LeftAlt,
-    SilentPart      = "Head",
-    SilentFOV       = 120,
-    SilentVisible   = true,
-    SilentTeamCheck = false,
-    SilentPredict   = 0.12,
-    SilentCircle    = true,
-    SilentHitChance = 100,
-    SilentMaxDist   = 0,
-    SilentUseFOV    = false,
-    SilentTargetMode = false,
-    SilentTargetKey = "G",
-    SilentTargetToggle = true,
-    SilentTargetRadius = 260,
-    SilentTargetLine = true,
-    SilentDotSize = 10,
-
-    -- Target roles for silent aim, aimbot, triggerbot and auto shoot
+    -- Target roles for aimbot, triggerbot and auto shoot
     TargetRoles      = { "Civilians", "Criminals", "Police" },
     IgnoreDowned     = true,
 
@@ -109,18 +90,24 @@ local CFG = {
 
     -- Aimbot (Mouse)
     AimBotEnabled   = false,
+    AimBotMethod    = "Auto",
     AimBotKeyHold   = true,
     AimBotKey       = Enum.KeyCode.Q,
     AimBotPart      = "Head",
     AimBotFOV       = 350,
     AimBotSmooth    = 50,
-    AimBotPredict   = 0.10,
+    AimBotPredict   = 0, -- 0 = auto lead (RTT + car yaw + jitter)
     AimBotVisible   = false,
     AimBotTeam      = false,
     AimBotCircle    = true,
     AimBotMaxDist   = 0,
     AimBotStrength  = 320,
     AimBotMenuPause = true,
+    AimBotSticky    = true,
+    AimBotCars      = true,
+    AimBotNpcs      = true,
+    AimBotCivilians = false,
+    AimBotAutoFire  = false,
 
     -- Triggerbot
     TrigEnabled     = false,
@@ -137,6 +124,7 @@ local CFG = {
     AutoShootKey     = Enum.KeyCode.H,
     AutoShootMaxDist = 0,
     AutoShootDelay   = 0,
+    AutoShootTeam    = false,
 
     -- Instant Steal (fires the nearest ready RRLootPrompt)
     StealEnabled     = false,
@@ -412,10 +400,8 @@ local function cfgLoad()
             migrated = true
         end
         if ver < 4 then
-            -- v4: silent aim respects line of sight (the server rejects wall shots),
-            -- ESP is rebuilt lean and rapid fire is gone.
+            -- v4: old aim settings are retired; the block only bumps the version.
             saved.CfgVersion = CFG.CfgVersion
-            saved.SilentVisible = true
             migrated = true
         end
         if ver < 5 then
@@ -434,7 +420,19 @@ local function cfgLoad()
             saved.AimBotSmooth = CFG.AimBotSmooth
             migrated = true
         end
+        if ver < 9 then
+            -- v9: lead is computed from RTT, jitter and car yaw; 0.10 was the
+            -- old fixed lead and would override the solver with a constant.
+            saved.CfgVersion = CFG.CfgVersion
+            if tonumber(saved.AimBotPredict) == 0.10 then saved.AimBotPredict = 0 end
+            saved.AimBotSticky = saved.AimBotSticky ~= false
+            saved.AimBotCars = saved.AimBotCars ~= false
+            migrated = true
+        end
         if not migrated then
+            -- A newer build wrote this file. Leave it alone instead of
+            -- deleting the whole config; defaults run for this session.
+            if savedVer > CFG.CfgVersion then return end
             pcall(function() delfile(CONFIG_FILE) end)
             cfgSave()
             return
@@ -455,7 +453,6 @@ end
 
 cfgLoad()
 
-if CFG.SilentEnabled then CFG.AimBotEnabled = false end
 if isfile and not isfile(CONFIG_FILE) then cfgSave() end
 
 -- ============================================================
@@ -564,7 +561,7 @@ local function rigPart(char, info, name)
 end
 
 local function hitboxOf(char, choice)
-    local wanted = AIM_PARTS[choice or CFG.SilentPart]
+    local wanted = AIM_PARTS[choice or "Head"]
     if wanted then
         local part = char:FindFirstChild(wanted)
         if part then return part end
@@ -654,6 +651,8 @@ local TARGET = {}
 TARGET.params = RaycastParams.new()
 TARGET.params.FilterType = Enum.RaycastFilterType.Exclude
 TARGET.params.IgnoreWater = true
+TARGET.carShapeCache = setmetatable({}, { __mode = "k" })
+TARGET.partCarCache = setmetatable({}, { __mode = "k" })
 
 function TARGET.sameTeam(plr)
     local mine, theirs = LocalPlayer.Team, plr.Team
@@ -661,10 +660,19 @@ function TARGET.sameTeam(plr)
 end
 
 local CarHitModule
+local CarHitRetryAt = 0
 local function carHitModule()
-    if CarHitModule ~= nil then return CarHitModule or nil end
+    if CarHitModule ~= nil then
+        if CarHitModule ~= false then return CarHitModule end
+        -- ReplicatedStorage can be cold on the first frame; retry once a
+        -- second instead of treating the resolver as permanently missing.
+        if os.clock() - CarHitRetryAt < 1.0 then return nil end
+        CarHitModule = nil
+    end
+    CarHitRetryAt = os.clock()
     local ok, mod = pcall(function()
-        local folder = ReplicatedStorage:FindFirstChild("RobRunCharacter")
+        local folder = ReplicatedStorage:FindFirstChild("RobRushCharacter")
+            or ReplicatedStorage:FindFirstChild("RobRunCharacter")
         local carScript = folder and folder:FindFirstChild("CarHit")
         return carScript and require(carScript)
     end)
@@ -690,6 +698,105 @@ function TARGET.carPerson(inst, origin, delta, targetChar)
     if typeof(pInst) ~= "Instance" then return nil end
     if targetChar and not pInst:IsDescendantOf(targetChar) then return nil end
     return person, car
+end
+
+-- Raw CarHit cast that reports the verdict instead of filtering it. The aim
+-- solver needs "through" (glass) and the miss/body split to tell a window
+-- apart from a pillar.
+function TARGET.carScan(inst, origin, delta, targetChar, targetCar)
+    if typeof(origin) ~= "Vector3" or typeof(delta) ~= "Vector3" or delta.Magnitude < 0.5 then return nil end
+    local carHit = carHitModule()
+    if not carHit or type(carHit.cast) ~= "function" then return nil end
+    local car, shape, chassis
+    if typeof(inst) == "Instance" and not (targetCar and inst:IsDescendantOf(targetCar)) then
+        local pCached = TARGET.partCarCache[inst]
+        if pCached then
+            car, shape, chassis = pCached.car, pCached.shape, pCached.chassis
+        elseif type(carHit.carOf) == "function" then
+            local ok, c, s = pcall(carHit.carOf, inst)
+            if ok and c and s then
+                car, shape = c, s
+                chassis = c:FindFirstChild("Chassis")
+                if chassis and chassis:IsA("BasePart") then
+                    TARGET.partCarCache[inst] = { car = c, shape = s, chassis = chassis }
+                    TARGET.carShapeCache[c] = { shape = s, chassis = chassis, noShape = false }
+                end
+            end
+        end
+    end
+    if (not car or not shape) and targetCar then
+        local s, ch = TARGET.getCarShape(targetCar)
+        if s and ch then car, shape, chassis = targetCar, s, ch end
+    end
+    if not car or not shape or not chassis or not chassis:IsA("BasePart") then return nil end
+    local cf = chassis.CFrame
+    local ok2, kind, _, person = pcall(carHit.cast, car, shape, cf,
+        cf:PointToObjectSpace(origin), cf:VectorToObjectSpace(delta.Unit),
+        math.max(delta.Magnitude - 0.04, 0.35), LocalPlayer.Character)
+    if not ok2 then return nil end
+    if kind == "person" and (type(person) == "table" or typeof(person) == "RaycastResult") then
+        local pInst = person.Instance
+        if typeof(pInst) == "Instance" and (not targetChar or pInst:IsDescendantOf(targetChar)) then
+            return person, car, "person"
+        end
+    elseif kind == "through" then
+        return true, car, "through"
+    end
+    return nil, car, kind
+end
+
+function TARGET.getCarShape(car)
+    if not car then return nil, nil, true end
+    local cached = TARGET.carShapeCache[car]
+    if cached then
+        if cached.chassis and cached.chassis.Parent then
+            return cached.shape, cached.chassis, cached.noShape
+        end
+        TARGET.carShapeCache[car] = nil
+    end
+    local chassis = car:FindFirstChild("Chassis")
+    if not (chassis and chassis:IsA("BasePart")) then
+        chassis = car.PrimaryPart
+    end
+    local carHit = carHitModule()
+    if not carHit then return nil, chassis, true end
+    local shape = nil
+    if type(carHit.carOf) == "function" then
+        if chassis then
+            local okC, c, s = pcall(carHit.carOf, chassis)
+            if okC and c and s then
+                shape = s
+                chassis = c:FindFirstChild("Chassis") or chassis
+            end
+        end
+        if not shape then
+            for _, desc in ipairs(car:GetDescendants()) do
+                if desc:IsA("BasePart") then
+                    local okC, c, s = pcall(carHit.carOf, desc)
+                    if okC and c and s then
+                        shape = s
+                        chassis = c:FindFirstChild("Chassis") or chassis or desc
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if not shape and type(carHit.shapes) == "function" then
+        local okS, s, ch = pcall(carHit.shapes, car)
+        if okS and s and ch and typeof(ch) == "Instance" and ch:IsA("BasePart") then
+            shape = s
+            chassis = ch
+        end
+    end
+    local valid = (shape ~= nil) and (chassis ~= nil) and chassis:IsA("BasePart")
+    local entry = {
+        shape = valid and shape or nil,
+        chassis = (chassis and chassis:IsA("BasePart")) and chassis or nil,
+        noShape = not valid,
+    }
+    TARGET.carShapeCache[car] = entry
+    return entry.shape, entry.chassis, entry.noShape
 end
 
 function TARGET.seatCar(char)
@@ -733,8 +840,8 @@ function TARGET.penalty(char)
 end
 
 -- Windows are shootable: the game shatters them when a bullet lands. They must
--- not count as cover for the visibility check or the silent rewrite, or a
--- player standing behind a pane is ignored by auto shoot and silent aim.
+-- not count as cover for the visibility check, or a player standing behind a
+-- pane is ignored by auto shoot.
 function TARGET.glass(inst)
     if typeof(inst) ~= "Instance" or not inst:IsA("BasePart") then return false end
     if inst.Material == Enum.Material.Glass then return true end
@@ -885,6 +992,516 @@ function TARGET.cachedSee(plr, char)
     return visible == true
 end
 
+-- Barrel origin used by the lead solver. Third person puts the camera behind
+-- cover, so the shot is solved from the body, not the eye.
+function TARGET.muzzlePos(targetPoint)
+    local myChar = LocalPlayer.Character
+    if not myChar then
+        local cam = currentCamera()
+        return cam and cam.CFrame.Position or nil
+    end
+    if type(TARGET.tripodOrigin) == "function" and typeof(targetPoint) == "Vector3" then
+        local gp = TARGET.tripodOrigin(myChar, targetPoint)
+        if typeof(gp) == "Vector3" then return gp end
+    end
+    local root = myChar:FindFirstChild("HumanoidRootPart")
+    if root and root:IsA("BasePart") then
+        local base = root.Position + Vector3.new(0, 1.45, 0)
+        if typeof(targetPoint) == "Vector3" then
+            local d = targetPoint - base
+            if d.Magnitude > 1.8 then return base + d.Unit * 1.35 end
+        end
+        return base
+    end
+    local head = myChar:FindFirstChild("RRHitHead") or myChar:FindFirstChild("Head") or myChar:FindFirstChild("UpperTorso")
+    return head and head.Position or nil
+end
+
+function TARGET.menuOpen()
+    if not Library then return false end
+    if Library.Toggled == true or Library.Open == true then return true end
+    local win = Library.Window
+    local ok, vis = pcall(function()
+        return win and win.MainFrame and win.MainFrame.Visible == true
+    end)
+    if ok and vis and Library.Toggled ~= false then return true end
+    return false
+end
+
+-- ============================================================
+-- SHOT SOLVER (lead, window sweep, kinematics)
+-- ============================================================
+-- A player in a car is drawn behind glass and the hitbox the server checks is
+-- the seat-time position, not the frame the client renders. The solver below
+-- sweeps window points through CarHit.cast and extrapolates the chassis along
+-- its yaw arc, so the mouse aims where the shot lands instead of the model.
+local SA = {
+    rigParts = setmetatable({}, { __mode = "k" }),
+    velTrack = setmetatable({}, { __mode = "k" }),
+    npcList = {}, npcAt = -1,
+    pingSec = 0.075, pingAt = -1,
+    budget = 0,
+}
+GENV.__ZEX_SA = SA
+
+SA.offSeated = {
+    Vector3.new(0, 0.26, 0),
+    Vector3.new(0, 0.42, 0),
+    Vector3.new(0, 0.06, 0),
+    Vector3.new(0, 0.26, 0.42),
+    Vector3.new(0, 0.26, -0.42),
+    Vector3.new(0.38, 0.26, 0),
+    Vector3.new(-0.38, 0.26, 0),
+    Vector3.new(0.32, 0.38, 0.34),
+    Vector3.new(-0.32, 0.38, -0.34),
+    Vector3.new(0, -0.10, 0.34),
+}
+
+function SA.getRig(model)
+    local r = SA.rigParts[model]
+    if r then
+        local hrp = r.hrp
+        if hrp and hrp.Parent == model then
+            if r.hitReady or (os.clock() - r.at < 0.4) then return r end
+        end
+    end
+    local rrHead = model:FindFirstChild("RRHitHead")
+    local rrChest = model:FindFirstChild("Hitbox_Chest")
+    r = {
+        hum = model:FindFirstChildOfClass("Humanoid"),
+        hrp = model:FindFirstChild("HumanoidRootPart"),
+        head = rrHead or model:FindFirstChild("Head"),
+        chest = rrChest or model:FindFirstChild("UpperTorso"),
+        belly = model:FindFirstChild("Hitbox_Belly"),
+        legs = model:FindFirstChild("Hitbox_Legs"),
+        hitReady = (rrHead ~= nil and rrChest ~= nil),
+        at = os.clock(),
+    }
+    SA.rigParts[model] = r
+    return r
+end
+
+function SA.pingSeconds()
+    local now = os.clock()
+    if now - SA.pingAt < 0.20 then return SA.pingSec end
+    SA.pingAt = now
+    pcall(function()
+        local net = game:GetService("Stats").Network
+        local item = net and net.ServerStatsItem and net.ServerStatsItem["Data Ping"]
+        local p = item and item:GetValue()
+        if type(p) == "number" and p > 0 then
+            local s = math.clamp(p / 1000, 0.012, 0.48)
+            if SA.pingSec > 0 then
+                local alpha = (s > SA.pingSec) and 0.44 or 0.26
+                SA.pingSec = SA.pingSec + (s - SA.pingSec) * alpha
+            else
+                SA.pingSec = s
+            end
+        end
+    end)
+    return SA.pingSec
+end
+
+function SA.sampleKinematics(key, refPart, physVel)
+    if not key or not refPart or not refPart:IsA("BasePart") then
+        return physVel or Vector3.zero, physVel or Vector3.zero, 1, Vector3.zero, 0
+    end
+    local now = os.clock()
+    local pos = refPart.Position
+    local raw = physVel or refPart.AssemblyLinearVelocity or Vector3.zero
+    local rec = SA.velTrack[key]
+    if not rec then
+        rec = {
+            pos = pos, at = now,
+            medPos = pos, medAt = now, medVel = raw,
+            vel = raw, smooth = raw, accel = Vector3.zero,
+            stab = 1, jitter = 0, stopAt = 0,
+        }
+        SA.velTrack[key] = rec
+        return raw, raw, 1, Vector3.zero, 0
+    end
+
+    local medDt = now - (rec.medAt or now)
+    if medDt >= 0.095 and medDt <= 0.55 then
+        rec.medVel = (pos - rec.medPos) / medDt
+        rec.medPos = pos
+        rec.medAt = now
+    elseif medDt > 0.55 then
+        rec.medPos = pos
+        rec.medAt = now
+        rec.medVel = raw
+    end
+
+    local dt = now - rec.at
+    if dt < 0.024 then
+        if raw.Magnitude > 0.2 then
+            return raw * 0.58 + rec.vel * 0.42, rec.smooth, rec.stab, rec.accel, rec.jitter or 0
+        end
+        return rec.vel, rec.smooth, rec.stab, rec.accel, rec.jitter or 0
+    end
+    if dt <= 0.45 then
+        local fdVel = (pos - rec.pos) / dt
+        local rawMag = raw.Magnitude
+        local maxReasonable = math.max(rawMag * 1.65 + 14, 38)
+        if fdVel.Magnitude > maxReasonable then
+            fdVel = fdVel.Unit * maxReasonable
+        end
+
+        local rawHoriz = Vector3.new(raw.X, 0, raw.Z)
+        local fdHoriz = Vector3.new(fdVel.X, 0, fdVel.Z)
+        local instJitter = 0
+        if rawHoriz.Magnitude > 4.5 or fdHoriz.Magnitude > 6.5 then
+            local denom = math.max(rawHoriz.Magnitude, fdHoriz.Magnitude, 6.0)
+            local diffRatio = (fdHoriz - rawHoriz).Magnitude / denom
+            instJitter = math.clamp((diffRatio - 0.22) * 1.45, 0, 1)
+        end
+        local jAlpha = (instJitter > (rec.jitter or 0)) and 0.42 or 0.18
+        rec.jitter = (rec.jitter or 0) + (instJitter - (rec.jitter or 0)) * jAlpha
+
+        local medV = rec.medVel or fdVel
+        local blended
+        if rawMag > 0.5 then
+            if rec.jitter > 0.28 then
+                blended = raw * 0.62 + medV * 0.26 + fdVel * 0.12
+            else
+                blended = raw * 0.56 + fdVel * 0.30 + medV * 0.14
+            end
+        else
+            blended = fdVel * 0.65 + medV * 0.35
+        end
+
+        local prevSmooth = rec.smooth
+        local prevHoriz = Vector3.new(prevSmooth.X, 0, prevSmooth.Z)
+        local curHoriz = Vector3.new(blended.X, 0, blended.Z)
+        local stab = 1
+        if prevHoriz.Magnitude > 3.0 and curHoriz.Magnitude > 1.8 then
+            local cosSim = math.clamp(prevHoriz.Unit:Dot(curHoriz.Unit), -1, 1)
+            stab = math.clamp(0.28 + 0.72 * math.max(0, cosSim), 0.28, 1.0)
+            rec.stopAt = 0
+        elseif curHoriz.Magnitude < 1.8 and prevHoriz.Magnitude > 4.5 then
+            if rawHoriz.Magnitude < 2.2 then
+                if (rec.stopAt or 0) == 0 then rec.stopAt = now end
+                if (now - rec.stopAt) >= 0.048 then
+                    stab = 0.28
+                else
+                    stab = math.max(rec.stab * 0.82, 0.58)
+                end
+            else
+                stab = math.max(rec.stab, 0.72)
+            end
+        else
+            rec.stopAt = 0
+        end
+
+        local rawAccel = (blended - prevSmooth) / dt
+        local horizAccel = Vector3.new(rawAccel.X, 0, rawAccel.Z)
+        if horizAccel.Magnitude > 140 then
+            horizAccel = horizAccel.Unit * 140
+        end
+        local alpha = math.clamp(dt / 0.050, 0.30, 0.82)
+        rec.smooth = prevSmooth:Lerp(blended, alpha)
+        rec.accel = rec.accel:Lerp(horizAccel, math.clamp(dt / 0.068, 0.22, 0.65))
+        rec.vel = blended
+        local stabRate = (stab < rec.stab) and 0.78 or math.clamp(dt / 0.052, 0.32, 0.78)
+        rec.stab = rec.stab + (stab - rec.stab) * stabRate
+        rec.pos = pos
+        rec.at = now
+    else
+        rec.pos, rec.at = pos, now
+        rec.medPos, rec.medAt, rec.medVel = pos, now, raw
+        rec.vel, rec.smooth = raw, raw
+        rec.accel = Vector3.zero
+        rec.stab, rec.jitter, rec.stopAt = 1, 0, 0
+    end
+    return rec.vel, rec.smooth, rec.stab, rec.accel, rec.jitter or 0
+end
+
+-- Window sweep. Two wall rays first: if the whole car is behind a building the
+-- sweep is skipped. CarHit.cast then runs in memory over the 10 offsets.
+function SA.visibleSeated(model, rig, ownCar, onlyPart)
+    local anchor = rig.head or rig.chest or rig.hrp
+    if not anchor then return nil end
+    local cam = currentCamera()
+    if not cam then return nil end
+
+    local myChar = LocalPlayer.Character
+    local myCar = myChar and TARGET.seatCar(myChar)
+    local filter = { model, ownCar }
+    if myChar and myChar ~= model then filter[#filter + 1] = myChar end
+    if myCar and myCar ~= ownCar then filter[#filter + 1] = myCar end
+    local params = TARGET.params
+    params.FilterDescendantsInstances = filter
+
+    local function worldClear(from, toPt)
+        if typeof(from) ~= "Vector3" then return false end
+        local d = toPt - from
+        if d.Magnitude < 0.45 then return true end
+        if SA.budget <= 0 then return false end
+        SA.budget = SA.budget - 1
+        local hit = TARGET.rayThrough(from, d, params)
+        if not hit then return true end
+        local hInst = hit.Instance
+        if hInst:IsDescendantOf(ownCar) or hInst:IsDescendantOf(model) then return true end
+        local hitChar = hInst:FindFirstAncestorOfClass("Model")
+        if hitChar and hitChar ~= ownCar and TARGET.seatCar(hitChar) == ownCar then
+            local fPass = { hitChar }
+            for i = 1, #filter do fPass[#fPass + 1] = filter[i] end
+            params.FilterDescendantsInstances = fPass
+            local hitAfter = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            if not hitAfter then return true end
+            hInst = hitAfter.Instance
+        end
+        local _, hitCar, kind = TARGET.carScan(hInst, from, d, model, nil)
+        if hitCar == ownCar then
+            local fOwn = { hitCar, hInst }
+            for i = 1, #filter do fOwn[#fOwn + 1] = filter[i] end
+            params.FilterDescendantsInstances = fOwn
+            local hitBehind = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            return hitBehind == nil
+        end
+        if (kind == "through" or kind == "person") and hitCar then
+            local f2 = { hitCar }
+            for i = 1, #filter do f2[#f2 + 1] = filter[i] end
+            params.FilterDescendantsInstances = f2
+            local hit2 = TARGET.rayThrough(from, d, params)
+            params.FilterDescendantsInstances = filter
+            return hit2 == nil
+        end
+        return false
+    end
+
+    local anchorPos = anchor.Position
+    local muzzle = TARGET.muzzlePos(anchorPos)
+    local camPos = cam.CFrame.Position
+    local muzzleWallClear = muzzle and worldClear(muzzle, anchorPos) or false
+    local camWallClear = worldClear(camPos, anchorPos)
+    if not muzzleWallClear and not camWallClear then return nil end
+
+    local shape, chassis, noShape = TARGET.getCarShape(ownCar)
+    if noShape or not shape or not chassis then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.18, 0)
+    end
+    local carHit = carHitModule()
+    if not carHit or type(carHit.cast) ~= "function" then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.18, 0)
+    end
+
+    local cf = chassis.CFrame
+    local origins = {}
+    if muzzleWallClear and muzzle then origins[#origins + 1] = muzzle end
+    if camWallClear and camPos then origins[#origins + 1] = camPos end
+
+    local parts = onlyPart and { onlyPart } or { rig.head, rig.chest }
+    local offsets = SA.offSeated
+    local castWorked = false
+
+    for oIdx = 1, #origins do
+        local rayOrigin = origins[oIdx]
+        local maxK = (oIdx == 1) and #offsets or math.min(6, #offsets)
+        for pIdx = 1, 2 do
+            local part = parts[pIdx]
+            if part and part:IsA("BasePart") then
+                local sz = part.Size
+                local pcf = part.CFrame
+                for k = 1, maxK do
+                    local u = offsets[k]
+                    local off = Vector3.new(u.X * sz.X, u.Y * sz.Y, u.Z * sz.Z)
+                    local worldPt = pcf:PointToWorldSpace(off)
+                    local delta = worldPt - rayOrigin
+                    local dist = delta.Magnitude
+                    if dist >= 0.5 then
+                        local ok2, kind, _, person = pcall(carHit.cast, ownCar, shape, cf,
+                            cf:PointToObjectSpace(rayOrigin), cf:VectorToObjectSpace(delta.Unit),
+                            math.max(dist - 0.04, 0.35), myChar)
+                        if ok2 then
+                            castWorked = true
+                            -- nil/"miss"/"none": the ray never touched the
+                            -- bodywork, so the head or shoulder is clear of the
+                            -- roof. That is a clean window, not a blocked one.
+                            local pass = (kind == nil) or (kind == "miss") or (kind == "none")
+                                or (kind == "through")
+                                or (kind == "person" and (type(person) == "table" or typeof(person) == "RaycastResult")
+                                    and typeof(person.Instance) == "Instance" and person.Instance:IsDescendantOf(model))
+                            if pass and worldClear(rayOrigin, worldPt) then
+                                return part, off
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not castWorked then
+        return anchor, Vector3.new(0, anchor.Size.Y * 0.20, 0)
+    end
+    return nil
+end
+
+-- Lead in world units. Seated targets integrate the chassis yaw arc; on-foot
+-- targets split transverse and radial velocity and clamp the vertical arc.
+function SA.computeLeadDelta(tModel, tCar, rawPt, shooterOrigin, manualOverride)
+    local rig = tModel and SA.getRig(tModel)
+    local hum = rig and rig.hum
+    local seat = hum and hum.SeatPart
+    local isSeated = (seat ~= nil) or (tCar ~= nil)
+    local rayVec = (typeof(shooterOrigin) == "Vector3") and (rawPt - shooterOrigin) or Vector3.new(0, 0, -35)
+    local dist = math.max(rayVec.Magnitude, 0.5)
+    local flatRay = Vector3.new(rayVec.X, 0, rayVec.Z)
+    local rayDirH = (flatRay.Magnitude > 0.2) and flatRay.Unit or Vector3.new(0, 0, -1)
+    local pingSec = SA.pingSeconds()
+    local manualLead = tonumber(manualOverride) or tonumber(CFG.AimBotPredict) or 0
+
+    if isSeated then
+        local _, chassis = TARGET.getCarShape(tCar)
+        chassis = chassis or (seat and seat:IsA("BasePart") and seat)
+        if not chassis or not chassis:IsA("BasePart") then return Vector3.zero, true end
+        local linVel, smoothVel, _, accel, jitter = SA.sampleKinematics(tCar or tModel, chassis, chassis.AssemblyLinearVelocity)
+        local useLin = linVel:Lerp(smoothVel, 0.25 + (jitter or 0) * 0.25)
+        local angVel = chassis.AssemblyAngularVelocity or Vector3.zero
+        local relArm = rawPt - chassis.Position
+        local pointVel = useLin + angVel:Cross(relArm)
+        local vx, vz = pointVel.X, pointVel.Z
+        local flatSpeed = math.sqrt(vx * vx + vz * vz)
+        if flatSpeed < 1.5 and math.abs(pointVel.Y) < 2.0 then return Vector3.zero, true end
+
+        local lead = manualLead
+        if lead <= 0 then
+            local base = pingSec * 1.08 + 0.064 + (jitter or 0) * 0.028
+            local speedBoost = math.clamp((flatSpeed - 12) / 75, 0, 0.34)
+            lead = math.clamp(base * (1 + speedBoost * 0.36), 0.075, 0.45)
+            if dist < 14 then
+                local closeMin = math.clamp(0.68 + pingSec * 0.75, 0.68, 0.90)
+                lead = lead * math.clamp(closeMin + (1 - closeMin) * (dist / 14), closeMin, 1.0)
+            end
+        end
+
+        local wy = angVel.Y
+        local dx, dz
+        if math.abs(wy) > 0.08 and flatSpeed > 8 then
+            local theta = math.clamp(wy * lead, -1.05, 1.05)
+            local sinT, oneMinusCos = math.sin(theta), 1 - math.cos(theta)
+            dx = (vx * sinT + vz * oneMinusCos) / wy
+            dz = (vz * sinT - vx * oneMinusCos) / wy
+        else
+            dx = vx * lead
+            dz = vz * lead
+        end
+
+        if accel.Magnitude > 2.5 and flatSpeed > 5 then
+            local moveDir = Vector3.new(vx / flatSpeed, 0, vz / flatSpeed)
+            local longAcc = math.clamp(accel:Dot(moveDir), -85, 65)
+            local accDisp = 0.28 * longAcc * lead * lead
+            dx = dx + moveDir.X * accDisp
+            dz = dz + moveDir.Z * accDisp
+        end
+
+        local horizDelta = Vector3.new(dx, 0, dz)
+        local radialProj = horizDelta:Dot(rayDirH)
+        local minFront = math.max(2.4, dist * 0.38)
+        if dist + radialProj < minFront then
+            horizDelta = horizDelta + rayDirH * (minFront - (dist + radialProj))
+        end
+
+        local dy = math.clamp(pointVel.Y * lead * 0.55, -2.5, 2.5)
+        return Vector3.new(horizDelta.X, dy, horizDelta.Z), true
+    end
+
+    local refPart = rig and rig.hrp
+    if not refPart or not refPart:IsA("BasePart") then return Vector3.zero, false end
+    local instVel, smoothVel, stab, accel, jitter = SA.sampleKinematics(tModel, refPart, refPart.AssemblyLinearVelocity)
+    jitter = jitter or 0
+    local smoothMix = math.clamp((1 - stab * 0.58) + jitter * 0.24, 0.18, 0.85)
+    local vel = instVel:Lerp(smoothVel, smoothMix)
+    local horiz = Vector3.new(vel.X, 0, vel.Z)
+    local horizSpeed = horiz.Magnitude
+    local vertSpeed = vel.Y
+    if horizSpeed < 1.0 and math.abs(vertSpeed) < 2.6 then return Vector3.zero, false end
+
+    local lead = manualLead
+    if lead <= 0 then
+        local base = pingSec * 1.04 + 0.056 + jitter * 0.036
+        local speedBoost = math.clamp((horizSpeed - 10) / 30, 0, 0.30)
+        lead = math.clamp(base * (1 + speedBoost * 0.28), 0.065, 0.42)
+    end
+
+    local decelFactor = 1.0
+    if horizSpeed > 2.5 and accel.Magnitude > 4.0 and jitter < 0.55 then
+        local alongAcc = accel:Dot(horiz.Unit)
+        if alongAcc < -12 then
+            decelFactor = math.clamp(1.0 + alongAcc / 115, 0.50, 1.0)
+        elseif alongAcc > 10 and stab > 0.78 then
+            decelFactor = math.clamp(1.0 + alongAcc / 210, 1.0, 1.14)
+        end
+    end
+
+    local radialSpeed = horiz:Dot(rayDirH)
+    local radialVel = rayDirH * radialSpeed
+    local transVel = horiz - radialVel
+
+    local pingFlex = math.clamp(pingSec * 2.4 + jitter * 0.45, 0, 0.48)
+    local cqcScale = 1.0
+    if dist < 24 then
+        local u = math.clamp((dist - 2.8) / 21.2, 0, 1)
+        local minCqc = math.clamp(0.46 + pingFlex, 0.46, 0.88)
+        cqcScale = minCqc + (1 - minCqc) * (u * u * (3 - 2 * u))
+    end
+
+    local stabFloor = math.clamp(0.48 + pingSec * 0.45 + jitter * 0.15, 0.48, 0.72)
+    local transLead = lead * cqcScale * math.max(stab, stabFloor) * decelFactor
+    local radialLead = lead * math.clamp(cqcScale * 0.88, 0.30, 0.96) * math.max(stab, 0.52)
+    local horizDelta = transVel * transLead + radialVel * radialLead
+
+    if dist < 24 then
+        local pingMult = 1 + math.clamp(pingSec * 3.0 + jitter * 0.65, 0, 1.35)
+        local maxTrans = math.clamp(dist * 0.125 * pingMult, 0.65, 5.80)
+        local transDelta = transVel * transLead
+        if transDelta.Magnitude > maxTrans then transDelta = transDelta.Unit * maxTrans end
+        local radDisp = radialSpeed * radialLead
+        local minFront = math.max(2.0, dist * 0.40)
+        if dist + radDisp < minFront then radDisp = minFront - dist end
+        horizDelta = transDelta + rayDirH * radDisp
+    end
+
+    local vertDelta = 0
+    if math.abs(vertSpeed) > 2.6 then
+        local g = Workspace.Gravity or 196.2
+        local vLead = math.min(lead * math.clamp(cqcScale, 0.58, 1.0), 0.28)
+        vertDelta = vertSpeed * (vLead * 0.60) - 0.5 * g * (vLead * 0.48) * (vLead * 0.48)
+        if vertSpeed < 0 and hum and hum.FloorMaterial ~= Enum.Material.Air then
+            vertDelta = 0
+        else
+            vertDelta = math.clamp(vertDelta, -1.35, 1.20)
+        end
+    end
+
+    return Vector3.new(horizDelta.X, vertDelta, horizDelta.Z), false
+end
+
+-- RRNpcs cache, 4Hz. Civilians are excluded unless the toggle is on.
+function SA.refreshNpcs()
+    local now = os.clock()
+    if now - SA.npcAt < 0.25 then return end
+    SA.npcAt = now
+    local list = {}
+    local folder = Workspace:FindFirstChild("RRNpcs")
+    if folder then
+        for _, model in ipairs(folder:GetChildren()) do
+            if model:IsA("Model") then
+                local rig = SA.getRig(model)
+                local hum = rig.hum
+                if hum and hum.Health > 0 and model:GetAttribute("RRState") ~= "Dead" then
+                    local kind = model:GetAttribute("RRKind") or model.Name
+                    list[#list + 1] = { model = model, kind = "npc", civ = kind == "Civilian", role = kind, hum = hum }
+                end
+            end
+        end
+    end
+    SA.npcList = list
+end
+
 -- ============================================================
 -- INPUT STATE (EVENT-DRIVEN)
 -- ============================================================
@@ -1007,7 +1624,7 @@ do
     if type(mouse1release) == "function" then pcall(mouse1release) end
     local parent = (gethui and gethui()) or CoreGui
     for _, sg in ipairs(parent:GetChildren()) do
-        if sg:IsA("ScreenGui") and (sg.Name == "ZEX_ESP" or sg.Name == "ZEX_LOOT_ESP" or sg.Name == "ZEX_OVERLAY" or sg.Name == "ZEX_SILENT" or sg.Name == "ZEX_TRACER") then
+        if sg:IsA("ScreenGui") and (sg.Name == "ZEX_ESP" or sg.Name == "ZEX_OVERLAY") and sg ~= ESP_GUI and sg ~= OVERLAY_GUI and sg.Enabled then
             pcall(function() sg:Destroy() end)
         end
     end
@@ -1108,7 +1725,7 @@ local function roleAllowed(player)
     return roleOf(player) == want
 end
 
--- Aim target filter: checked by silent aim, aimbot, triggerbot and auto shoot.
+-- Aim target filter: checked by aimbot, triggerbot and auto shoot.
 -- An empty selection means every role is targetable.
 TARGET.ROLE_MAP = { Civilians = "Civilian", Criminals = "Criminal", Police = "Police" }
 function TARGET.roleAllowed(player)
@@ -1880,23 +2497,13 @@ GENV.__ZEX_ESP_RENDER = updateEsp
 GENV.__ZEX_ESP_HIDE = hideEsp
 GENV.__ZEX_ESP_CACHE = ESP_CACHE
 
--- ============================================================
--- SILENT AIM (HOOKS GunFeel.castPellet)
--- ============================================================
-local AIM_ACTIVE_STATES = {
-    [Enum.HumanoidStateType.Running] = true, [Enum.HumanoidStateType.RunningNoPhysics] = true,
-    [Enum.HumanoidStateType.Jumping] = true, [Enum.HumanoidStateType.Landed] = true,
-    [Enum.HumanoidStateType.Freefall] = true,
-}
-
 local WeaponConfig = nil
 pcall(function()
     WeaponConfig = require(ReplicatedStorage:WaitForChild("RobRushWeapons", 10):WaitForChild("Config", 10))
 end)
 
--- The server drops shots whose hit point is past the weapon's range. The old
--- target picker had no range gate, so "infinite" silent aim kept locking players
--- 800-3000 studs away and every one of those shots was discarded.
+-- The server drops shots whose hit point is past the weapon's range, so the
+-- auto shoot solver caps its pick distance with the equipped weapon range.
 local function weaponRange()
     local char = LocalPlayer.Character
     local id = char and char:GetAttribute("Weapon")
@@ -1906,298 +2513,10 @@ local function weaponRange()
 end
 
 -- ============================================================
--- SILENT TARGET LOCK - keybind select, marker on target
+-- SHOT CAST (no spread + bullet tracers)
 -- ============================================================
-local SILENT_TARGET = nil
-local SILENT_HL = nil
-
-local function silentTargetValid(plr, origin, partOverride, pointOverride)
-    if not plr or not plr.Parent or not plr.Parent:IsA("Players") then return false end
-    local char, hum = getChar(plr)
-    if not char then return false end
-    local part, point = partOverride, pointOverride
-    if not part or not point then part, point = aimSolve(char, CFG.SilentPart, cursorRef()) end
-    if not part or not point then return false end
-    local seeFn = nil
-    if CFG.SilentVisible then seeFn = TARGET.canSee end
-    if seeFn then
-        if partOverride and pointOverride then
-            if not TARGET.canSeePoint(char, pointOverride) then return false end
-        else
-            local vp, vpp = TARGET.seeAny(char)
-            if not vp then return false end
-            part, point = vp, vpp
-        end
-        seeFn = nil
-    end
-    if not TARGET.valid(plr, part, CFG.SilentTeamCheck, seeFn, char, hum) then return false end
-    return true
-end
-
--- Locks the player nearest to the mouse cursor; a second press clears it.
-local function selectSilentTarget()
-    local cam = currentCamera(); if not cam then return end
-    local vp = cam.ViewportSize
-    local cursor = UserInputService:GetMouseLocation()
-    local radius = math.clamp(tonumber(CFG.SilentTargetRadius) or 260, 20, 1600) * (vp.Y / 1080)
-    local seeFn = nil
-    if CFG.SilentVisible then seeFn = TARGET.canSee end
-    local best, bestScore
-    local fallback, fallbackScore
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and not whitelisted(plr) then
-            local char, hum = getChar(plr)
-            local part, point
-            if char then part, point = aimSolve(char, CFG.SilentPart, cursor) end
-            if part and point and seeFn then
-                local vp2, vpp2 = TARGET.seeAny(char)
-                if vp2 then part, point = vp2, vpp2 else part, point = nil, nil end
-            end
-            if part and point
-                and TARGET.valid(plr, part, CFG.SilentTeamCheck, nil, char, hum) then
-                local sp = w2s(point)
-                if sp then
-                    local d = (sp - cursor).Magnitude
-                    if d <= radius and (not bestScore or d < bestScore) then best, bestScore = plr, d end
-                    if not fallbackScore or d < fallbackScore then fallback, fallbackScore = plr, d end
-                end
-            end
-        end
-    end
-    if not best then best = fallback end
-    if best and best ~= SILENT_TARGET then
-        SILENT_TARGET = best
-    else
-        SILENT_TARGET = nil
-    end
-end
-
-local SILENT_CHECK_AT = 0
-
--- Rainbow dot above the locked player's head. One BillboardGui: a thin ring
--- that cycles hue and a core with a rotating rainbow gradient, both pulsing.
-local RAINBOW = ColorSequence.new({
-    ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 64, 64)),
-    ColorSequenceKeypoint.new(0.17, Color3.fromRGB(255, 156, 42)),
-    ColorSequenceKeypoint.new(0.34, Color3.fromRGB(255, 230, 66)),
-    ColorSequenceKeypoint.new(0.50, Color3.fromRGB(72, 232, 110)),
-    ColorSequenceKeypoint.new(0.67, Color3.fromRGB(58, 214, 255)),
-    ColorSequenceKeypoint.new(0.84, Color3.fromRGB(130, 96, 255)),
-    ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 64, 64)),
-})
-
-local function silentHighlight()
-    if SILENT_HL and SILENT_HL.Parent then return SILENT_HL end
-    local parent = (gethui and gethui()) or CoreGui
-    for _, sg in ipairs(parent:GetChildren()) do
-        if sg:IsA("ScreenGui") and sg.Name == "ZEX_MARK" then pcall(function() sg:Destroy() end) end
-    end
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "ZEX_MARK"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 1002
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Parent = parent
-
-    local root = Instance.new("Frame")
-    root.Name = "ZEX_RETICLE"
-    root.AnchorPoint = Vector2.new(0.5, 0.5)
-    root.Size = UDim2.fromOffset(36, 36)
-    root.BackgroundTransparency = 1
-    root.BorderSizePixel = 0
-    root.Visible = false
-    root.Parent = gui
-
-    local diamond = Instance.new("Frame")
-    diamond.Name = "Diamond"
-    diamond.AnchorPoint = Vector2.new(0.5, 0.5)
-    diamond.Position = UDim2.fromScale(0.5, 0.5)
-    diamond.Size = UDim2.fromScale(0.68, 0.68)
-    diamond.BackgroundTransparency = 1
-    diamond.BorderSizePixel = 0
-    diamond.Rotation = 45
-    diamond.Parent = root
-    local dStroke = Instance.new("UIStroke")
-    dStroke.Thickness = 1.8
-    dStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    dStroke.Color = Color3.new(1, 1, 1)
-    dStroke.Parent = diamond
-    local dGrad = Instance.new("UIGradient")
-    dGrad.Color = RAINBOW
-    dGrad.Parent = dStroke
-
-    local ring = Instance.new("Frame")
-    ring.Name = "Ring"
-    ring.AnchorPoint = Vector2.new(0.5, 0.5)
-    ring.Position = UDim2.fromScale(0.5, 0.5)
-    ring.Size = UDim2.fromScale(1, 1)
-    ring.BackgroundTransparency = 1
-    ring.BorderSizePixel = 0
-    ring.Parent = root
-    local rCorner = Instance.new("UICorner")
-    rCorner.CornerRadius = UDim.new(1, 0)
-    rCorner.Parent = ring
-    local rStroke = Instance.new("UIStroke")
-    rStroke.Thickness = 1.2
-    rStroke.Transparency = 0.25
-    rStroke.Color = Color3.new(1, 1, 1)
-    rStroke.Parent = ring
-    local rGrad = Instance.new("UIGradient")
-    rGrad.Color = RAINBOW
-    rGrad.Parent = rStroke
-
-    local tag = Instance.new("TextLabel")
-    tag.Name = "Tag"
-    tag.AnchorPoint = Vector2.new(0.5, 0)
-    tag.Position = UDim2.new(0.5, 0, 1, 4)
-    tag.Size = UDim2.fromOffset(0, 12)
-    tag.AutomaticSize = Enum.AutomaticSize.X
-    tag.BackgroundTransparency = 1
-    tag.Font = Enum.Font.GothamBold
-    tag.TextSize = 10
-    tag.Text = "LOCKED"
-    tag.TextColor3 = Color3.new(1, 1, 1)
-    tag.TextStrokeTransparency = 0.15
-    tag.TextStrokeColor3 = Color3.new(0, 0, 0)
-    tag.Parent = root
-
-    SILENT_HL = root
-    return root
-end
-
-local function hideSilentLine()
-    local root = SILENT_HL
-    if not root then return end
-    if root.Visible then root.Visible = false end
-end
-
-local function updateSilentTargetVisual()
-    if CFG.SilentUseFOV or not CFG.SilentTargetLine then hideSilentLine(); return end
-    if not SILENT_TARGET then hideSilentLine(); return end
-    local char = SILENT_TARGET.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not char or not hum or hum.Health <= 0 then SILENT_TARGET = nil; hideSilentLine(); return end
-    local aimPart = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
-    if not aimPart then hideSilentLine(); return end
-    local sp, onScreen = w2s(aimPart.Position)
-    if not sp or not onScreen then hideSilentLine(); return end
-
-    local root = silentHighlight()
-    local px = math.clamp(tonumber(CFG.SilentDotSize) or 10, 6, 22) * 3.2
-    root.Position = UDim2.fromOffset(sp.X, sp.Y)
-    root.Size = UDim2.fromOffset(px, px)
-    if not root.Visible then root.Visible = true end
-
-    local now = os.clock()
-    local diamond = root:FindFirstChild("Diamond")
-    local ring = root:FindFirstChild("Ring")
-    if diamond then
-        diamond.Rotation = (now * 75) % 360
-        local ds = diamond:FindFirstChildOfClass("UIStroke")
-        local dg = ds and ds:FindFirstChildOfClass("UIGradient")
-        if dg then dg.Rotation = (now * 140) % 360 end
-    end
-    if ring then
-        local pulse = 0.92 + math.sin(now * 5) * 0.08
-        ring.Size = UDim2.fromScale(pulse, pulse)
-        local rs = ring:FindFirstChildOfClass("UIStroke")
-        local rg = rs and rs:FindFirstChildOfClass("UIGradient")
-        if rg then rg.Rotation = (-now * 110) % 360 end
-    end
-
-    if now - SILENT_CHECK_AT >= 0.25 then
-        SILENT_CHECK_AT = now
-        if not silentTargetValid(SILENT_TARGET) then SILENT_TARGET = nil; hideSilentLine(); return end
-    end
-end
-GENV.__ZEX_SILENT_TARGET = function() return SILENT_TARGET end
-GENV.__ZEX_SILENT_SELECT = selectSilentTarget
-GENV.__ZEX_SILENT_VISUAL = updateSilentTargetVisual
-GENV.__ZEX_WEAPON_RANGE = weaponRange
-GENV.__ZEX_AIM_SOLVE = aimSolve
-
-do
-    pcall(silentHighlight)
-end
-
-local AIM_CACHE = { at = -1, mode = nil }
-
-local function silentAimPoint(origin)
-    if not CFG.SilentEnabled then return nil end
-    if UserInputService:GetFocusedTextBox() then return nil end
-    -- exclusive modes: FOV sweep, or the locked target only. No blend.
-    local mode = CFG.SilentUseFOV and "fov" or "target"
-    local now = os.clock()
-    -- all pellets of one shot resolve against the same solution
-    if AIM_CACHE.mode == mode and now - AIM_CACHE.at < 0.03 then
-        return AIM_CACHE.point, AIM_CACHE.part, AIM_CACHE.char
-    end
-    AIM_CACHE.mode, AIM_CACHE.at, AIM_CACHE.point, AIM_CACHE.part, AIM_CACHE.char = mode, now, nil, nil, nil
-    if not CFG.SilentUseFOV then
-        if not SILENT_TARGET then return nil end
-        local char, hum = getChar(SILENT_TARGET)
-        local part, point
-        local auto = GENV.__ZEX_AIMBOT and GENV.__ZEX_AIMBOT.auto
-        local autoOn = auto and auto.armed and auto.target == SILENT_TARGET
-            and auto.part and auto.part.Parent == char
-        if autoOn then
-            part = auto.part
-            point = part.CFrame * (auto.offsetLocal or Vector3.zero)
-        elseif char then
-            part, point = aimSolve(char, CFG.SilentPart, cursorRef())
-        end
-        if not part or not point then SILENT_TARGET = nil; return nil end
-        if not autoOn and CFG.SilentVisible
-            and not TARGET.canSee(SILENT_TARGET, char, part) then
-            local vp, vpp = TARGET.seeAny(char)
-            if vp then part, point = vp, vpp end
-        end
-        if not silentTargetValid(SILENT_TARGET, origin, part, point) then
-            SILENT_TARGET = nil
-            return nil
-        end
-        local root = char:FindFirstChild("HumanoidRootPart")
-        if hum.SeatPart then point = point + Vector3.new(0, part.Size.Y * 0.35, 0) end
-        if root and CFG.SilentPredict > 0 and AIM_ACTIVE_STATES[hum:GetState()] then
-            point = point + root.AssemblyLinearVelocity * CFG.SilentPredict
-        end
-        AIM_CACHE.point, AIM_CACHE.part, AIM_CACHE.char = point, part, char
-        return point, part, char
-    end
-    local cam = currentCamera(); if not cam then return nil end
-    local vp = cam.ViewportSize
-    local centre = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-    local fovPx = (tonumber(CFG.SilentFOV) or 360) * (vp.Y / 1080)
-    local maxDist = tonumber(CFG.SilentMaxDist) or 0
-    if maxDist <= 0 then maxDist = math.huge end
-    local best, bestPart, bestChar, bestScore
-    local seeOn = CFG.SilentVisible
-    for _, player in ipairs(Players:GetPlayers()) do
-        if not whitelisted(player) then
-            local char, hum = getChar(player)
-            if char then
-                local part, base
-                if seeOn then part, base = TARGET.seeAny(char) else part, base = aimSolve(char, CFG.SilentPart, centre) end
-                if part and base and (maxDist <= 0 or (base - origin).Magnitude <= maxDist)
-                    and TARGET.valid(player, part, CFG.SilentTeamCheck, nil, char, hum) then
-                    local point = base
-                    local root = char:FindFirstChild("HumanoidRootPart")
-                    if hum.SeatPart then point = point + Vector3.new(0, part.Size.Y * 0.35, 0) end
-                    if root and CFG.SilentPredict > 0 and AIM_ACTIVE_STATES[hum:GetState()] then point = point + root.AssemblyLinearVelocity * CFG.SilentPredict end
-                    local sp = w2s(point)
-                    local score = sp and (sp - centre).Magnitude or nil
-                    if score and score <= fovPx and (not bestScore or score < bestScore) then best, bestPart, bestChar, bestScore = point, part, char, score end
-                end
-            end
-        end
-    end
-    if not best then return nil end
-    AIM_CACHE.point, AIM_CACHE.part, AIM_CACHE.char = best, bestPart, bestChar
-    return best, bestPart, bestChar
-end
-GENV.__ZEX_SILENT_AIM = silentAimPoint
-
+-- The real cast always runs; the wrapper only swaps in spec.dir when No Spread
+-- is on and feeds the tracer buffer with the final hit.
 local GunFeel
 pcall(function()
     GunFeel = require(ReplicatedStorage:WaitForChild("RobRushWeapons", 10):WaitForChild("GunFeel", 10))
@@ -2212,77 +2531,22 @@ if GunFeel then
 end
 local bulletEmit
 
-
-local function baseCast(spec, pelletDir)
-    local dir = pelletDir
-    if CFG.NoSpread and type(spec) == "table" and typeof(spec.dir) == "Vector3" then dir = spec.dir end
-    local hit, origin = ORIGINAL_CAST(spec, dir)
-    if bulletEmit then bulletEmit(spec, dir, hit) end
-    return hit, origin
-end
-
-local function rawCastPellet(spec, pelletDir)
+local function patchedCastPellet(spec, pelletDir)
     local stats = GENV.__ZEX_STATS
     if stats then stats.castCalls = stats.castCalls + 1 end
-    if not CFG.SilentEnabled then return baseCast(spec, pelletDir) end
-    if type(spec) ~= "table" or typeof(pelletDir) ~= "Vector3" then return baseCast(spec, pelletDir) end
-    local range = spec.range
-    if typeof(range) ~= "number" or range <= 0 then return baseCast(spec, pelletDir) end
-    local origin = spec.origin + pelletDir * spec.start
-    local aim, hitbox, targetChar = silentAimPoint(origin)
-    if not aim then return baseCast(spec, pelletDir) end
-    local chance = math.clamp(tonumber(CFG.SilentHitChance) or 100, 0, 100)
-    if chance < 100 and math.random() * 100 > chance then return baseCast(spec, pelletDir) end
-    local delta = aim - origin
-    local dist = delta.Magnitude
-    -- the server casts from the muzzle, so the camera origin must stay short of the cap
-    if dist < 0.5 or dist > (range - 5) then return baseCast(spec, pelletDir) end
-    local dir = delta.Unit * range
-    local params = RaycastParams.new(); params.FilterType = Enum.RaycastFilterType.Exclude
-    local ignore = {}
-    local myChar = LocalPlayer.Character
-    if myChar then
-        table.insert(ignore, myChar)
-        local myCar = TARGET.seatCar(myChar)
-        if myCar then table.insert(ignore, myCar) end
-    end
-    params.FilterDescendantsInstances = ignore
-    local hit = TARGET.rayThrough(origin, dir, params)
-    if hit then local person = TARGET.carPerson(hit.Instance, origin, dir, targetChar); if person then hit = person end end
-    if hit and hit.Instance and targetChar and hit.Instance:IsDescendantOf(targetChar) then
-        if stats then stats.rewrites = stats.rewrites + 1 end
+    local dir = pelletDir
+    if CFG.NoSpread and type(spec) == "table" and typeof(spec.dir) == "Vector3" then dir = spec.dir end
+    local ok, hit, origin = pcall(ORIGINAL_CAST, spec, dir)
+    if ok then
         if bulletEmit then pcall(bulletEmit, spec, dir, hit) end
         return hit, origin
     end
-    -- the hitbox is not queryable, so the rewrite ray can sail past the target
-    -- into geometry behind it. only hits in front of the aim point are cover.
-    local blocked = hit and ((hit.Position - origin).Magnitude < dist - 0.5)
-    -- seated targets: the client ray hits the car body, but the server only counts
-    -- hits on the player, so keep aiming at the character instead of the vehicle
-    local seated = false
-    do
-        local th = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
-        seated = th ~= nil and th.SeatPart ~= nil
+    DIAG.castErr = tostring(hit)
+    local o
+    if type(spec) == "table" and typeof(spec.origin) == "Vector3" and typeof(pelletDir) == "Vector3" then
+        o = spec.origin + pelletDir * (tonumber(spec.start) or 0)
     end
-    if CFG.SilentVisible and not seated and blocked then
-        if hit then if bulletEmit then pcall(bulletEmit, spec, dir, hit) end return hit, origin end
-        return baseCast(spec, pelletDir)
-    end
-    if stats then stats.rewrites = stats.rewrites + 1; stats.lastAim = math.floor(dist) end
-    local aimed = { Position = aim, Instance = hitbox, Normal = -delta.Unit, Material = Enum.Material.Plastic, Distance = dist }
-    if bulletEmit then pcall(bulletEmit, spec, dir, aimed) end
-    return aimed, origin
-end
-
-local function patchedCastPellet(spec, pelletDir)
-    local ok, a, b = pcall(rawCastPellet, spec, pelletDir)
-    if ok then return a, b end
-    DIAG.castErr = tostring(a)
-    local ok2, c, d = pcall(ORIGINAL_CAST, spec, pelletDir)
-    if ok2 then if bulletEmit then pcall(bulletEmit, spec, pelletDir, c) end return c, d end
-    DIAG.castErr2 = tostring(c)
-    local origin; if type(spec) == "table" and typeof(spec.origin) == "Vector3" and typeof(pelletDir) == "Vector3" then origin = spec.origin + pelletDir * (tonumber(spec.start) or 0) end
-    return nil, origin
+    return nil, o
 end
 
 local HOOK_INSTALLED = false
@@ -2291,8 +2555,11 @@ if GunFeel and ORIGINAL_CAST then
         GunFeel.castPellet = patchedCastPellet
     end)
     HOOK_INSTALLED = ok
-    if not ok then warn("[Zex Hub] silent aim hook failed: " .. tostring(err)) end
+    if not ok then warn("[Zex Hub] cast hook failed: " .. tostring(err)) end
 end
+
+GENV.__ZEX_WEAPON_RANGE = weaponRange
+GENV.__ZEX_AIM_SOLVE = aimSolve
 
 -- ============================================================
 -- NO RECOIL / NO KICK / NO SPREAD
@@ -2364,72 +2631,290 @@ AIMBOT.rapidStep = function()
     if math.abs(w.rr.cd - target) > 0.0001 then w.rr.cd = target end
 end
 
+-- Picker: lead-solved point nearest the reference (cursor or screen centre).
+-- Seated occupants go through the window sweep so the mouse lands on glass the
+-- server accepts instead of the roof, and the lead comes from the chassis arc.
 local function aimbotPick()
     local cam = currentCamera(); if not cam then return nil end
-    local vp = cam.ViewportSize; local centre = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-    local fov = math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 350) * (vp.Y / 1080)
-    local predict = tonumber(CFG.AimBotPredict) or 0
+    local vp = cam.ViewportSize
+    local freeMouse = (UserInputService.MouseBehavior == Enum.MouseBehavior.Default) and (CFG.AimBotMethod == "Mouse")
+    local ref = freeMouse and cursorRef() or Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local fov = math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 600) * (vp.Y / 1080)
     local maxDist = tonumber(CFG.AimBotMaxDist) or 0
     local camPos = cam.CFrame.Position
+    local partChoice = (type(CFG.AimBotPart) == "string" and CFG.AimBotPart ~= "") and CFG.AimBotPart or "Head"
+    local myParty = LocalPlayer:GetAttribute("RRParty")
     local inCone = 0
-    local best, bestPart, bestChar, bestScore, bestScreen
+    local best, bestPart, bestChar, bestScore, bestScreen, bestRaw, bestVisible
+
+    local locked = AIMBOT.lockedChar
+    if locked and not locked:IsDescendantOf(Workspace) then
+        AIMBOT.lockedChar = nil
+        locked = nil
+    end
+
+    local function evaluateModel(char, hum, player)
+        local seatedCar = TARGET.seatCar(char)
+        local seated = seatedCar ~= nil
+        local part, rawPt = aimSolve(char, partChoice, ref)
+        if not part or not rawPt then return end
+
+        -- Raw hitbox gate first: the window sweep and world rays only run for
+        -- targets already inside the cone.
+        local sp0, on0 = cam:WorldToViewportPoint(rawPt)
+        if not on0 or sp0.Z <= 0 then return end
+        local isSticky = CFG.AimBotSticky and (locked ~= nil and char == locked)
+        local limitFov = isSticky and (fov * 1.55) or fov
+        if (Vector2.new(sp0.X, sp0.Y) - ref).Magnitude > limitFov then return end
+
+        local carVisible = true
+        if seated and CFG.AimBotCars then
+            local vpart, voff = SA.visibleSeated(char, SA.getRig(char), seatedCar, part)
+            if vpart then
+                part = vpart
+                rawPt = vpart.CFrame:PointToWorldSpace(voff or Vector3.zero)
+            else
+                if not TARGET.canSeePoint(char, rawPt) then return end
+                carVisible = false
+            end
+        end
+
+        if player then
+            if myParty ~= nil and myParty ~= "" and player:GetAttribute("RRParty") == myParty then return end
+            if not TARGET.valid(player, part, CFG.AimBotTeam, nil, char, hum) then return end
+        else
+            if not hum or hum.Health <= 0 or char:GetAttribute("RRState") == "Dead" then return end
+            if CFG.IgnoreDowned and TARGET.downed(char) then return end
+        end
+
+        local visible = true
+        if CFG.AimBotVisible then
+            if seated and carVisible then
+                visible = true
+            elseif player then
+                visible = TARGET.cachedSee(player, char)
+            else
+                visible = TARGET.canSeePoint(char, rawPt)
+            end
+            if not visible then return end
+        end
+
+        local muzzle = TARGET.muzzlePos(rawPt) or camPos
+        local lead = SA.computeLeadDelta(char, seatedCar, rawPt, muzzle, CFG.AimBotPredict)
+        local point = rawPt + (lead or Vector3.zero)
+        if (point - camPos).Magnitude < 0.5 then return end
+        if maxDist > 0 and (point - camPos).Magnitude > maxDist then return end
+
+        local sp, onScreen = cam:WorldToViewportPoint(point)
+        if not onScreen or sp.Z <= 0 then return end
+        local screen = Vector2.new(sp.X, sp.Y)
+        local distPx = (screen - ref).Magnitude
+        if distPx > limitFov then return end
+
+        inCone = inCone + 1
+        local score = distPx + math.clamp((point - camPos).Magnitude / 500, 0, 2)
+        if isSticky and CFG.AimBotSticky then score = score * 0.45 end
+        if not bestScore or score < bestScore then
+            best, bestPart, bestChar, bestScore, bestScreen, bestRaw, bestVisible =
+                point, part, char, score, screen, rawPt, visible
+        end
+    end
+
     for _, player in ipairs(Players:GetPlayers()) do
-        local char, hum = getChar(player)
-        if char then
-            local part, base = aimSolve(char, CFG.AimBotPart, centre)
-            if part and base and (maxDist <= 0 or (base - camPos).Magnitude <= maxDist) and TARGET.valid(player, part, CFG.AimBotTeam, nil, char, hum) then
-                local point = base
-                if predict > 0 then point = point + part.AssemblyLinearVelocity * predict end
-                local sp, onScreen = cam:WorldToViewportPoint(point)
-                if onScreen and sp.Z > 0 then
-                    local screen = Vector2.new(sp.X, sp.Y)
-                    local score = (screen - centre).Magnitude
-                    if score <= fov then
-                        inCone = inCone + 1
-                        if not bestScore or score < bestScore then
-                            if not CFG.AimBotVisible or TARGET.cachedSee(player, char) then
-                                best, bestPart, bestChar, bestScore, bestScreen = point, part, char, score, screen
-                            end
-                        end
-                    end
-                end
+        if player ~= LocalPlayer then
+            local char, hum = getChar(player)
+            if char then evaluateModel(char, hum, player) end
+        end
+    end
+
+    if CFG.AimBotNpcs then
+        SA.refreshNpcs()
+        local wantCiv = CFG.AimBotCivilians
+        for i = 1, #SA.npcList do
+            local n = SA.npcList[i]
+            if (not n.civ or wantCiv) and n.model and n.model.Parent and n.hum and n.hum.Health > 0 then
+                evaluateModel(n.model, n.hum, nil)
             end
         end
     end
+
     AIMBOT.inCone = inCone
-    if not best then return nil end
-    return best, bestPart, bestChar, bestScreen
+    if not best then
+        AIMBOT.lockedChar = nil
+        return nil
+    end
+    AIMBOT.lockedChar = bestChar
+    AIMBOT.visible = bestVisible
+    AIMBOT.rawPart = bestPart
+    AIMBOT.rawPoint = bestRaw
+    return best, bestPart, bestChar, bestScreen, ref
+end
+
+local function aimbotClick(down, at)
+    local vp = viewport()
+    local x, y = vp.X * 0.5, vp.Y * 0.5
+    if at then
+        x = math.clamp(at.X, 0, vp.X)
+        y = math.clamp(at.Y, 0, vp.Y)
+    end
+    local ok = pcall(function()
+        game:GetService("VirtualInputManager"):SendMouseButtonEvent(x, y, 0, down, game, 0)
+    end)
+    if ok then return true end
+    if down then
+        if type(mouse1press) == "function" then pcall(mouse1press) return true end
+    else
+        if type(mouse1release) == "function" then pcall(mouse1release) return true end
+    end
+    return false
+end
+
+local function aimbotStopFire()
+    if AIMBOT.firing then
+        AIMBOT.firing = false
+        aimbotClick(false)
+    end
+end
+
+local function aimbotRelease()
+    aimbotStopFire()
+    AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil
+    AIMBOT.point, AIMBOT.rawPart, AIMBOT.rawPoint, AIMBOT.visible = nil, nil, nil, nil
+    AIMBOT.lockedChar = nil
+    AIMBOT.remX, AIMBOT.remY = 0, 0
+    AIMBOT.probeFrames = 0
+    AIMBOT.prevLook = nil
+end
+
+local function aimbotAutoFire(screen, ref)
+    if not CFG.AimBotAutoFire or not screen or not AIMBOT.char then
+        aimbotStopFire()
+        return
+    end
+    local cam = currentCamera()
+    if not cam then aimbotStopFire(); return end
+    local vp = cam.ViewportSize
+    local fovPx = math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 600) * (vp.Y / 1080)
+    local centre = ref or Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local want = ((screen - centre).Magnitude <= math.max(10, fovPx * 0.07)) and AIMBOT.visible ~= false
+    if want and not AIMBOT.firing then
+        AIMBOT.firing = true
+        if not aimbotClick(true, screen) then AIMBOT.firing = false end
+    elseif not want and AIMBOT.firing then
+        AIMBOT.firing = false
+        aimbotClick(false, screen)
+    end
 end
 
 local function aimbotStep(dt)
     AIMBOT.ticks = (AIMBOT.ticks or 0) + 1
+    SA.budget = 150
     if not CFG.AimBotEnabled then
-        AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil
+        aimbotRelease()
         local st = GENV.__ZEX_AIM_KEY; if st then st.toggled = false end
         DIAG.aim = 1; return
     end
-    if not aimbotKeyDown() then AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil; DIAG.aim = 2; return end
+    if not aimbotKeyDown() then
+        aimbotRelease()
+        DIAG.aim = 2; return
+    end
     DIAG.aimAt = os.clock(); DIAG.aimHits = (DIAG.aimHits or 0) + 1
-    if UserInputService:GetFocusedTextBox() then DIAG.aim = 3; return end
-    if CFG.AimBotMenuPause and Library and Library.Open then DIAG.aim = 4; return end
-    local point, part, char, screen = aimbotPick()
+    if UserInputService:GetFocusedTextBox() then aimbotRelease(); DIAG.aim = 3; return end
+    if CFG.AimBotMenuPause and TARGET.menuOpen() then aimbotRelease(); DIAG.aim = 4; return end
+
+    local point, part, char, screen, ref = aimbotPick()
     AIMBOT.target, AIMBOT.part, AIMBOT.char = point, part, char
-    if not point then DIAG.aim = (AIMBOT.inCone or 0) > 0 and 8 or 6; return end
-    local cam = currentCamera(); if not cam then DIAG.aim = 5; return end
-    if (point - cam.CFrame.Position).Magnitude < 0.5 then DIAG.aim = 7; return end
-    local vp = cam.ViewportSize; local dx, dy = screen.X - vp.X * 0.5, screen.Y - vp.Y * 0.5
-    if math.abs(dx) < 0.5 and math.abs(dy) < 0.5 then DIAG.aim = 0; return end
+    AIMBOT.point = point
+    if not point then aimbotStopFire(); DIAG.aim = (AIMBOT.inCone or 0) > 0 and 8 or 6; return end
+
+    local cam = currentCamera(); if not cam then aimbotStopFire(); DIAG.aim = 5; return end
+    local camPos = cam.CFrame.Position
+    if (point - camPos).Magnitude < 0.5 then aimbotStopFire(); DIAG.aim = 7; return end
+
     local smooth = math.clamp(tonumber(CFG.AimBotSmooth) or 50, 1, 100)
-    local stepX, stepY
-    if smooth >= 100 then stepX, stepY = dx, dy
-    else local rate = 2 + (smooth / 100) ^ 2 * 70; local k = 1 - math.exp(-rate * math.clamp(dt, 0, 0.1)); stepX, stepY = dx * k, dy * k end
+    local clampedDt = math.clamp(dt or 0.016, 0.001, 0.1)
+    local rate = 6 + (smooth / 100) ^ 1.65 * 120
+    local k = (smooth >= 100) and 1 or (1 - math.exp(-rate * clampedDt))
+
+    local method = CFG.AimBotMethod or "Auto"
+    local moveFn = mousemoverel or (Input and type(Input.MoveMouse) == "function" and Input.MoveMouse) or nil
+    local mouseLocked = UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+
+    -- Auto probes relative mouse delta while the cursor is locked; if the
+    -- executor's mousemoverel is missing, unlocked, or never rotates the
+    -- camera across 4 active frames, the camera lock takes over.
+    local useCamera = (method == "Camera")
+        or (type(moveFn) ~= "function")
+        or (method == "Auto" and (not mouseLocked or AIMBOT.mouseDead == true))
+
+    if not useCamera and method == "Auto" and AIMBOT.prevLook then
+        local moved = (cam.CFrame.LookVector - AIMBOT.prevLook).Magnitude
+        if moved > 0.0002 then
+            AIMBOT.mouseVerified = true
+            AIMBOT.probeFrames = 0
+        elseif not AIMBOT.mouseVerified then
+            AIMBOT.probeFrames = (AIMBOT.probeFrames or 0) + 1
+            if AIMBOT.probeFrames >= 4 then
+                AIMBOT.mouseDead = true
+                useCamera = true
+            end
+        end
+    end
+
+    if useCamera then
+        local goalCF = CFrame.lookAt(camPos, point)
+        cam.CFrame = (k >= 0.999) and goalCF or cam.CFrame:Lerp(goalCF, math.clamp(k * 0.85, 0.02, 1))
+        aimbotAutoFire(screen, ref)
+        DIAG.aim = 0
+        DIAG.aimMode = "Camera"
+        return
+    end
+
+    local vp = cam.ViewportSize
+    local origin2D = ref or Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local dx, dy = screen.X - origin2D.X, screen.Y - origin2D.Y
+    if math.abs(dx) < 0.35 and math.abs(dy) < 0.35 then
+        AIMBOT.prevLook = nil
+        aimbotAutoFire(screen, ref)
+        DIAG.aim = 0
+        return
+    end
+
+    local stepX, stepY = dx * k, dy * k
     local maxStep = math.clamp(tonumber(CFG.AimBotStrength) or AIMBOT.maxStep, 40, 900)
     local mag = math.sqrt(stepX * stepX + stepY * stepY)
-    if mag > maxStep then local scale = maxStep / mag; stepX, stepY = stepX * scale, stepY * scale end
-    local move = mousemoverel
-    if type(move) ~= "function" then DIAG.aim = 9; return end
-    DIAG.aim = 0; AIMBOT.sentX, AIMBOT.sentY = stepX, stepY; pcall(move, stepX, stepY)
+    if mag > maxStep then
+        local scale = maxStep / mag
+        stepX, stepY = stepX * scale, stepY * scale
+    end
+
+    -- mousemoverel truncates to int in C++; keep the sub-pixel remainder or the
+    -- aim stalls in a deadzone just outside the hitbox.
+    local totX = stepX + (AIMBOT.remX or 0)
+    local totY = stepY + (AIMBOT.remY or 0)
+    local sendX = (totX >= 0) and math.floor(totX) or math.ceil(totX)
+    local sendY = (totY >= 0) and math.floor(totY) or math.ceil(totY)
+    AIMBOT.remX = totX - sendX
+    AIMBOT.remY = totY - sendY
+
+    if sendX ~= 0 or sendY ~= 0 then
+        if math.abs(sendX) + math.abs(sendY) >= 2 then
+            AIMBOT.prevLook = cam.CFrame.LookVector
+        end
+        AIMBOT.sentX, AIMBOT.sentY = sendX, sendY
+        pcall(moveFn, sendX, sendY)
+    end
+    aimbotAutoFire(screen, ref)
+    DIAG.aim = 0
+    DIAG.aimMode = "Mouse"
 end
+
+-- Camera priority: the lock must land after the default camera computes its
+-- CFrame, or the game overwrites it later in the same frame.
+pcall(function()
+    RunService:UnbindFromRenderStep("ZEX_AIMBOT_STEP")
+    RunService:BindToRenderStep("ZEX_AIMBOT_STEP", Enum.RenderPriority.Camera.Value + 5, aimbotStep)
+end)
 
 -- ============================================================
 -- TRIGGERBOT
@@ -2507,7 +2992,7 @@ AIMBOT.autoPick = function(origin, maxDist)
                     if part and point then
                         local d = (point - origin).Magnitude
                         local score = d + TARGET.penalty(char)
-                        if d <= maxDist and TARGET.valid(plr, part, CFG.SilentTeamCheck, nil, char, hum)
+                        if d <= maxDist and TARGET.valid(plr, part, CFG.AutoShootTeam, nil, char, hum)
                             and (not bestScore or score < bestScore) then
                             best, bestPart, bestPoint, bestScore = plr, part, point, score
                         end
@@ -2566,7 +3051,6 @@ AIMBOT.autoStep = function(dt)
     if not armedInput then AIMBOT.autoRelease(); S.target = nil; DIAG.auto = 2; return end
     if Library and Library.Open then AIMBOT.autoRelease(); DIAG.auto = 15; return end
     if blocked then AIMBOT.autoRelease(); DIAG.auto = 16; return end
-    if not CFG.SilentEnabled or CFG.SilentUseFOV then AIMBOT.autoRelease(); S.target = nil; DIAG.auto = 3; return end
     local cam = currentCamera(); if not cam then AIMBOT.autoRelease(); DIAG.auto = 7; return end
     local origin = cam.CFrame.Position
     local maxDist = tonumber(CFG.AutoShootMaxDist) or 0
@@ -2606,7 +3090,7 @@ AIMBOT.autoStep = function(dt)
                 part, point = TARGET.seeAny(char)
             end
             if not part or not point or (point - origin).Magnitude > maxDist
-                or not TARGET.valid(target, part, CFG.SilentTeamCheck, nil, char, hum) then
+                or not TARGET.valid(target, part, CFG.AutoShootTeam, nil, char, hum) then
                 char, hum = nil, nil
             end
         else
@@ -2653,7 +3137,6 @@ AIMBOT.autoStep = function(dt)
     end
     S.part, S.offsetLocal = part, part.CFrame:PointToObjectSpace(point)
 
-    SILENT_TARGET = target
     S.armed = true
     DIAG.autoTarget = target.Name
     if myChar:GetAttribute("RRSprint") == true then S.sprintUntil = now + 0.25; myChar:SetAttribute("RRSprint", false) end
@@ -2780,7 +3263,7 @@ end
 -- FOV RINGS (GUI-BASED)
 -- ============================================================
 local FOV_STYLE = setmetatable({}, { __mode = "k" })
-local FOV_CIRCLE, AIM_CIRCLE
+local AIM_CIRCLE
 local RING_LAST = setmetatable({}, { __mode = "k" })
 local OVERLAY_GUI = nil
 
@@ -2849,11 +3332,6 @@ end
 
 local function updateFovCircle()
     local vp = viewport(); local spin = 0; if CFG.FovSpin then spin = (os.clock() * (tonumber(CFG.FovSpinSpeed) or 45)) % 360 end
-    if not FOV_CIRCLE then FOV_CIRCLE = buildRing("fov") end
-    local silentRadius = math.min((tonumber(CFG.SilentFOV) or 360) * (vp.Y / 1080), vp.X * 0.5)
-    local silentOn = CFG.FovEnabled and CFG.SilentEnabled and CFG.SilentCircle and (tonumber(CFG.SilentFOV) or 360) > 0
-    placeRing(FOV_CIRCLE, silentRadius, silentOn)
-    if silentOn and FOV_STYLE.fov then fovStyle(FOV_STYLE.fov, silentRadius * 2, spin) end
     if not AIM_CIRCLE then AIM_CIRCLE = buildRing("aimfov") end
     local aimRadius = math.min(math.clamp(tonumber(CFG.AimBotFOV) or 350, 0, 350) * (vp.Y / 1080), vp.X)
     local aimOn = CFG.FovEnabled and CFG.AimBotEnabled and CFG.AimBotCircle
@@ -3843,7 +4321,6 @@ end
 -- ============================================================
 local ESP_WAS_ON = false
 local ESP_SCRUB_AT = 0
-local SILENT_KEY_WAS = false
 local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
     CAM_FRAME = Workspace.CurrentCamera
     VIS.budget = VIS.perFrame
@@ -3858,23 +4335,6 @@ local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
             end
         end
     end
-    if CFG.SilentUseFOV then
-        SILENT_KEY_WAS = false
-        if SILENT_TARGET then SILENT_TARGET = nil; hideSilentLine() end
-    else
-        local held = (not UserInputService:GetFocusedTextBox()) and keyHeldValue(liveKey(CFG.SilentTargetKey, "SilentTargetKey") or "G") or false
-        local liveName = keyName(liveKey(CFG.SilentTargetKey, "SilentTargetKey"))
-        if liveName ~= "" and liveName ~= CFG.SilentTargetKey then CFG.SilentTargetKey = liveName end
-        if held and not SILENT_KEY_WAS then
-            selectSilentTarget()
-        elseif not held and SILENT_KEY_WAS and not CFG.SilentTargetToggle then
-            -- hold mode: release drops the lock
-            SILENT_TARGET = nil
-            hideSilentLine()
-        end
-        SILENT_KEY_WAS = held
-    end
-    updateSilentTargetVisual()
     if CFG.EspEnabled then
         ESP_WAS_ON = true
         for _, player in ipairs(Players:GetPlayers()) do if player ~= LocalPlayer then updateEsp(player, dt) end end
@@ -3890,7 +4350,6 @@ local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
         end
         for player in pairs(CHAMS) do updateChams(player) end
     end
-    aimbotStep(dt)
     AIMBOT.autoStep(dt)
     AIMBOT.rapidStep()
     triggerStep()
@@ -3945,7 +4404,6 @@ Library:OnUnload(function()
         if sg:IsA("ScreenGui") and sg.Name == "ZEX_LOOT_ESP" then pcall(function() sg:Destroy() end) end
     end
     if GENV.__ZEX_LOOT and GENV.__ZEX_LOOT.state then GENV.__ZEX_LOOT.state.enabled = false end
-    if FOV_CIRCLE then pcall(function() FOV_CIRCLE:Destroy() end); FOV_CIRCLE = nil end
     if AIM_CIRCLE then pcall(function() AIM_CIRCLE:Destroy() end); AIM_CIRCLE = nil end
     if RADAR then RADAR.destroy() end
     if VEH then VEH.destroy() end
@@ -3970,37 +4428,29 @@ local Tabs = {
 -- ============================================================
 -- AIM TAB
 -- ============================================================
--- Silent Aim Section
-do
-    local SilentSec = Tabs.Aim:AddLeftGroupbox("Silent Aim")
-    SilentSec:AddToggle("SilentEnabled", { Text = "Enabled", Default = CFG.SilentEnabled, Callback = function(v) CFG.SilentEnabled = v; if v then CFG.AimBotEnabled = false; Toggles.AimBotEnabled:SetValue(false) end end })
-    SilentSec:AddToggle("SilentCircle", { Text = "FOV Circle", Default = CFG.SilentCircle, Callback = function(v) CFG.SilentCircle = v end })
-    SilentSec:AddToggle("SilentVisible", { Text = "Visible Only", Default = CFG.SilentVisible, Callback = function(v) CFG.SilentVisible = v end })
-    SilentSec:AddToggle("SilentTeamCheck", { Text = "Team Check", Default = CFG.SilentTeamCheck, Callback = function(v) CFG.SilentTeamCheck = v end })
-    SilentSec:AddDropdown("SilentPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = aimPartDefault(CFG.SilentPart), Callback = function(v) CFG.SilentPart = v end })
-    SilentSec:AddSlider("SilentFOV", { Text = "FOV", Default = CFG.SilentFOV, Min = 0, Max = 360, Rounding = 0, Callback = function(v) CFG.SilentFOV = v end })
-    SilentSec:AddSlider("SilentPredict", { Text = "Prediction", Default = CFG.SilentPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.SilentPredict = v end })
-    SilentSec:AddSlider("SilentHitChance", { Text = "Hit Chance %", Default = CFG.SilentHitChance, Min = 0, Max = 100, Rounding = 0, Callback = function(v) CFG.SilentHitChance = v end })
-    SilentSec:AddSlider("SilentMaxDist", { Text = "Max Distance (0=unlimited)", Default = CFG.SilentMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.SilentMaxDist = v end })
-    SilentSec:AddLabel("Keybind"):AddKeyPicker("SilentKey", { Default = "LeftAlt", Text = "Silent Aim Key", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.SilentKey = n end end })
-    SilentSec:AddToggle("SilentUseFOV", { Text = "Use FOV", Default = CFG.SilentUseFOV, Tooltip = "On: FOV sweep. Off: locked target only", Callback = function(v) CFG.SilentUseFOV = v; CFG.SilentTargetMode = not v; if v then SILENT_TARGET = nil; hideSilentLine() end; cfgSave() end })
-    SilentSec:AddLabel("Target keybind"):AddKeyPicker("SilentTargetKey", { Default = "G", Text = "Lock / unlock target", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.SilentTargetKey = n end end })
-    SilentSec:AddToggle("SilentTargetToggle", { Text = "Toggle mode", Default = CFG.SilentTargetToggle, Tooltip = "On: tap to lock. Off: hold to lock", Callback = function(v) CFG.SilentTargetToggle = v end })
-    SilentSec:AddSlider("SilentTargetRadius", { Text = "Select radius (px)", Default = CFG.SilentTargetRadius, Min = 20, Max = 1200, Rounding = 0, Callback = function(v) CFG.SilentTargetRadius = v end })
-    SilentSec:AddToggle("SilentTargetLine", { Text = "Target dot", Default = CFG.SilentTargetLine, Tooltip = "Rainbow dot above the locked player's head", Callback = function(v) CFG.SilentTargetLine = v; if not v then hideSilentLine() end end })
-    SilentSec:AddSlider("SilentDotSize", { Text = "Dot size", Default = CFG.SilentDotSize, Min = 6, Max = 22, Rounding = 0, Callback = function(v) CFG.SilentDotSize = v end })
-end
 -- Aimbot Section
 local AimSec = Tabs.Aim:AddRightGroupbox("Aimbot (Mouse)")
-AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v; if v then CFG.SilentEnabled = false; Toggles.SilentEnabled:SetValue(false) end end })
+AimSec:AddToggle("AimBotEnabled", { Text = "Enabled", Default = CFG.AimBotEnabled, Callback = function(v) CFG.AimBotEnabled = v end })
+AimSec:AddDropdown("AimBotMethod", {
+    Text = "Method",
+    Values = { "Auto", "Mouse", "Camera" },
+    Default = CFG.AimBotMethod or "Auto",
+    Tooltip = "Auto uses relative mouse delta when the cursor is locked and falls back to Camera lock if the executor cannot move it.",
+    Callback = function(v) if type(v) == "string" and v ~= "" then CFG.AimBotMethod = v; AIMBOT.mouseDead = nil; AIMBOT.mouseVerified = nil end end,
+})
 AimSec:AddToggle("AimBotCircle", { Text = "FOV Circle", Default = CFG.AimBotCircle, Callback = function(v) CFG.AimBotCircle = v end })
 AimSec:AddToggle("AimBotVisible", { Text = "Visible Only", Default = CFG.AimBotVisible, Callback = function(v) CFG.AimBotVisible = v end })
 AimSec:AddToggle("AimBotTeam", { Text = "Team Check", Default = CFG.AimBotTeam, Callback = function(v) CFG.AimBotTeam = v end })
 AimSec:AddToggle("AimBotMenuPause", { Text = "Pause in Menu", Default = CFG.AimBotMenuPause, Callback = function(v) CFG.AimBotMenuPause = v end })
+AimSec:AddToggle("AimBotSticky", { Text = "Sticky Target", Default = CFG.AimBotSticky, Tooltip = "Keeps the locked target until it dies, leaves the FOV or you release the key.", Callback = function(v) CFG.AimBotSticky = v end })
+AimSec:AddToggle("AimBotCars", { Text = "Car Occupants", Default = CFG.AimBotCars, Tooltip = "Solves the window point through the car body and leads the chassis yaw arc.", Callback = function(v) CFG.AimBotCars = v end })
+AimSec:AddToggle("AimBotNpcs", { Text = "NPCs", Default = CFG.AimBotNpcs, Callback = function(v) CFG.AimBotNpcs = v end })
+AimSec:AddToggle("AimBotCivilians", { Text = "Civilians", Default = CFG.AimBotCivilians, Callback = function(v) CFG.AimBotCivilians = v end })
+AimSec:AddToggle("AimBotAutoFire", { Text = "Auto Fire", Default = CFG.AimBotAutoFire, Tooltip = "Clicks once the crosshair sits on the locked hitbox.", Callback = function(v) CFG.AimBotAutoFire = v end })
 AimSec:AddDropdown("AimBotPart", { Text = "Hit Part", Values = AIM_PART_ORDER, Default = aimPartDefault(CFG.AimBotPart), Callback = function(v) CFG.AimBotPart = v end })
 AimSec:AddSlider("AimBotFOV", { Text = "FOV", Default = CFG.AimBotFOV, Min = 0, Max = 350, Rounding = 0, Callback = function(v) CFG.AimBotFOV = v end })
 AimSec:AddSlider("AimBotSmooth", { Text = "Smoothing", Default = CFG.AimBotSmooth, Min = 1, Max = 100, Rounding = 0, Callback = function(v) CFG.AimBotSmooth = v end })
-AimSec:AddSlider("AimBotPredict", { Text = "Prediction", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.AimBotPredict = v end })
+AimSec:AddSlider("AimBotPredict", { Text = "Lead override (0=auto)", Default = CFG.AimBotPredict, Min = 0, Max = 0.5, Rounding = 3, Callback = function(v) CFG.AimBotPredict = v end })
 AimSec:AddSlider("AimBotStrength", { Text = "Max Step", Default = CFG.AimBotStrength, Min = 40, Max = 900, Rounding = 0, Callback = function(v) CFG.AimBotStrength = v end })
 AimSec:AddSlider("AimBotMaxDist", { Text = "Max Distance (0=inf)", Default = CFG.AimBotMaxDist, Min = 0, Max = 5000, Rounding = 0, Callback = function(v) CFG.AimBotMaxDist = v end })
 AimSec:AddLabel("Keybind"):AddKeyPicker("AimBotKey", { Default = "Q", Text = "Aimbot Key", Callback = function(v) local n = keyName(v); if n ~= "" then CFG.AimBotKey = n end end })
@@ -4016,9 +4466,7 @@ local function syncKeyPicker(id, stored)
         end
     end)
 end
-syncKeyPicker("SilentTargetKey", CFG.SilentTargetKey)
 syncKeyPicker("AimBotKey", CFG.AimBotKey)
-syncKeyPicker("SilentKey", CFG.SilentKey)
 end
 
 -- Triggerbot Section
@@ -5208,7 +5656,7 @@ end
 WhitelistSec:AddToggle("WhitelistOn", {
     Text = "Whitelist active",
     Default = CFG.WhitelistOn,
-    Tooltip = "ESP, silent aim, aimbot and triggerbot ignore these names",
+    Tooltip = "ESP, aimbot and triggerbot ignore these names",
     Callback = function(v) CFG.WhitelistOn = v; cfgSave() end,
 })
 
@@ -5387,3 +5835,4 @@ task.defer(function()
     end
 end)
 
+print("[Zex Hub] Rob Rush loaded successfully")
