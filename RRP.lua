@@ -406,6 +406,11 @@ local CFG = {
     -- RAGE auto shoot: no RMB, no aiming; fires at visible enemy players inside RageAutoDist
     RageAuto        = false,
     RageAutoDist    = 250,
+    -- RAGE auto shoot, optional: only targets inside the RAGE FOV circle (screen centre)
+    RageAutoFov     = false,
+    -- RAGE auto shoot targets by role. Everyone by default: on a server where every player is a
+    -- Criminal, the old "enemy by my role" rule left the auto shoot with nobody to shoot.
+    RageAutoRoles   = { "Criminal", "Police", "Civilian" },
 
     -- Toggle keybinds: pickerId -> key name
     Keybinds        = {},
@@ -5624,7 +5629,21 @@ function RAGE.pickAuto()
     if not cam or not hrp then return nil end
     local maxDist = math.clamp(tonumber(CFG.RageAutoDist) or 250, 10, 1000)
     local myParty = LocalPlayer:GetAttribute("RRParty")
+    -- Optional: restrict to the RAGE FOV circle, same pixel radius and screen centre as the ring
+    local useFov = CFG.RageAutoFov == true
+    local vp = cam.ViewportSize
+    local fcx, fcy = vp.X * 0.5, vp.Y * 0.5
+    local fovPx = math.clamp(tonumber(CFG.RageFOV) or 230, 30, 600) * (vp.Y / 1080)
     local best, bestKey
+    -- why: how many alive players each filter threw out in this scan (RAGE.autoWhy, for debugging)
+    local why = { seen = 0, party = 0, role = 0, dist = 0, fov = 0, vis = 0 }
+    RAGE.autoWhy = why
+    local roles = CFG.RageAutoRoles
+    local function roleWanted(role)
+        if type(roles) ~= "table" then return true end
+        for i = 1, #roles do if roles[i] == role then return true end end
+        return false
+    end
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and not whitelisted(plr) then
             local model, hum = getChar(plr)
@@ -5632,11 +5651,19 @@ function RAGE.pickAuto()
             if head and hum and hum.Health > 0 and not TARGET.downed(model) then
                 local role = plr:GetAttribute("RRRole")
                 local ally = TARGET.partyMate(plr)
-                if not ally and saIsEnemy({ kind = "player", role = role }) then
+                why.seen = why.seen + 1
+                if ally then why.party = why.party + 1 elseif not roleWanted(role) then why.role = why.role + 1 end
+                if not ally and roleWanted(role) then
                     local rig = SA.getRig(model)
                     local anchor = (rig and rig.hrp) or head
                     local dist = (anchor.Position - hrp.Position).Magnitude
-                    if dist <= maxDist then
+                    local inFov = true
+                    if useFov and dist <= maxDist then
+                        local fd = rig and SA.screenDist(cam, fcx, fcy, rig, head, dist, fovPx)
+                        inFov = fd ~= nil and fd <= fovPx
+                    end
+                    if dist > maxDist then why.dist = why.dist + 1 elseif not inFov then why.fov = why.fov + 1 end
+                    if dist <= maxDist and inFov then
                         local car = TARGET.seatCar(model)
                         local seated = (hum.SeatPart ~= nil) or (car ~= nil)
                         local wid = model:GetAttribute("Weapon")
@@ -5648,7 +5675,7 @@ function RAGE.pickAuto()
                                 part = head, rawPt = head.Position, d = 0, dist = dist,
                                 seated = seated, seatCar = car, key = 0, score = key,
                             }
-                            if RAGE.visible(row, cam) then best, bestKey = row, key end
+                            if RAGE.visible(row, cam) then best, bestKey = row, key else why.vis = why.vis + 1 end
                         end
                     end
                 end
@@ -10751,7 +10778,9 @@ RageTargeting:AddToggle("RageResolver", { Text = "Hidden Head Resolver", Default
 RageTargeting:AddToggle("RagePreferUp", { Text = "Standing Targets First", Default = CFG.RagePreferUp, Tooltip = "Knocked, arrested and surrendered targets sort after players still on their feet, same as the AIM-tab silent aim.", Callback = function(v) CFG.RagePreferUp = v; cfgSave() end })
 
 local RageAutoSec = Tabs.Rage:AddRightGroupbox("Auto Shoot")
-RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Tooltip = "Fires by itself, no right mouse and no aiming, at enemy players you can see. Roles come from Auto Shoot Roles in the Aim tab (empty = by your role). Downed players are skipped. Priority: on foot with a weapon, in a vehicle with a weapon, then unarmed; nearest first.", Callback = function(v) CFG.RageAuto = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Tooltip = "Fires by itself, no right mouse and no aiming, at players you can see whose role is ticked in Auto Shoot Targets. Party members and whitelisted players are skipped, and so are downed players. Priority: on foot with a weapon, in a vehicle with a weapon, then unarmed; nearest first.", Callback = function(v) CFG.RageAuto = v; cfgSave() end })
+RageAutoSec:AddDropdown("RageAutoRoles", { Text = "Auto Shoot Targets", Values = { "Criminal", "Police", "Civilian" }, Multi = true, Default = CFG.RageAutoRoles, Tooltip = "Roles the Auto Shoot may fire at. Nothing ticked = it never fires. Everyone is ticked by default.", Callback = roleListCallback("RageAutoRoles") })
+RageAutoSec:AddToggle("RageAutoFov", { Text = "Use FOV", Default = CFG.RageAutoFov, Tooltip = "Off: shoots any enemy within Auto Shoot Distance. On: only enemies inside the RAGE FOV circle (centre of the screen), using the same FOV (pixels) slider.", Callback = function(v) CFG.RageAutoFov = v; cfgSave() end })
 RageAutoSec:AddSlider("RageAutoDist", { Text = "Auto Shoot Distance", Default = CFG.RageAutoDist, Min = 10, Max = 1000, Rounding = 0, Tooltip = "Studs from you to the target.", Callback = function(v) CFG.RageAutoDist = v; cfgSave() end })
 
 local RageVehSec = Tabs.Rage:AddRightGroupbox("Vehicles")
