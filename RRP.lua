@@ -75,12 +75,13 @@ local Window = Library:CreateWindow({
 -- CONFIG
 -- ============================================================
 local CFG = {
-    CfgVersion      = 16,
+    CfgVersion      = 17,
     MenuKey         = Enum.KeyCode.RightShift,
     AccentColor     = Color3.fromRGB(255, 79, 216),
 
     -- Whitelist (names ignored by ESP, silent aim, aimbot and triggerbot)
     WhitelistOn     = true,
+    SkipParty       = true,
     Whitelist       = {},
 
     -- Silent Aim (Terdsak module)
@@ -91,6 +92,7 @@ local CFG = {
     SilentVisible   = true,
     SilentCircle    = true,
     TargetHighlight = true,
+    TargetHL        = true,
     PredDotEnabled  = true,
     PredHitboxBox   = true,
     PredLeadLine    = true,
@@ -218,14 +220,14 @@ local CFG = {
     FovEnabled      = true,
     FovMethod       = "Circle",
     FovThickness    = 2,
-    FovColor1       = Color3.fromRGB(0, 229, 255),
+    FovColor1       = Color3.fromRGB(255, 255, 255),
     FovColor2       = Color3.fromRGB(255, 255, 255),
     FovBaseRotation = 0,
     FovSpin         = false,
     FovSpinSpeed    = 45,
     FovFill         = false,
-    FovFillColor1   = Color3.fromRGB(0, 229, 255),
-    FovFillColor2   = Color3.fromRGB(160, 245, 255),
+    FovFillColor1   = Color3.fromRGB(255, 255, 255),
+    FovFillColor2   = Color3.fromRGB(235, 235, 235),
     FovFillTransparency = 0.92,
     FovFillRotate   = 0,
     FovOutline      = true,
@@ -367,6 +369,16 @@ local CFG = {
     VehGrip         = 1,
     VehFastReverse  = false,
     VehSafeExit     = true,
+    VehFly          = false,
+    VehFlySpeed     = 60,
+    VehFlyClimb     = 35,
+    VehFlyMaxH      = 25,
+    CarSpy          = false,
+    CarSpyDist      = 1500,
+    CarSpyEmpty     = true,
+    CarSpyOccupied  = true,
+    CarSpyHL        = true,
+    CarSpyLabels    = true,
     VehPaint        = false,
     VehPaintColor   = Color3.fromRGB(255, 79, 216),
     VehPaintMode    = "Body",
@@ -387,6 +399,16 @@ local CFG = {
     -- Spinbot
     SpinEnabled     = false,
     SpinSpeed       = 720,
+
+    -- RAGE: shoot the nearest hitbox when the head is buried or the body is rolled
+    RageResolver    = true,
+
+    -- RAGE auto shoot: no RMB, no aiming; fires at visible enemy players inside RageAutoDist
+    RageAuto        = false,
+    RageAutoDist    = 250,
+
+    -- Toggle keybinds: pickerId -> key name
+    Keybinds        = {},
 }
 
 local CFG_DEFAULTS = {}
@@ -595,6 +617,15 @@ local function cfgLoad()
             saved.CfgVersion = CFG.CfgVersion
             saved.RageWallManip = false
             saved.RageWallRange = 12.5
+            migrated = true
+        end
+        if ver < 17 then
+            -- v17: the FOV rings default to white. Saved cyan colours reset once.
+            saved.CfgVersion = CFG.CfgVersion
+            saved.FovColor1 = CFG.FovColor1
+            saved.FovColor2 = CFG.FovColor2
+            saved.FovFillColor1 = CFG.FovFillColor1
+            saved.FovFillColor2 = CFG.FovFillColor2
             migrated = true
         end
         if not migrated then
@@ -1288,9 +1319,19 @@ local function whitelisted(plr)
 end
 GENV.__ZEX_WHITELISTED = whitelisted
 
+-- Party mates share my RRParty id (set by the game on every member). They are never targeted by aimbot,
+-- silent aim, RAGE, auto shoot or triggerbot. ESP still draws them.
+function TARGET.partyMate(plr)
+    if CFG.SkipParty == false then return false end
+    local mine = LocalPlayer:GetAttribute("RRParty")
+    if mine == nil or mine == "" then return false end
+    return plr:GetAttribute("RRParty") == mine
+end
+
 function TARGET.valid(plr, part, teamCheck, seeFn, char, hum, ignoreRoles, ignoreDowned)
     if plr == LocalPlayer then return false end
     if whitelisted(plr) then return false end
+    if not ignoreRoles and TARGET.partyMate(plr) then return false end
     if not ignoreRoles and TARGET.roleAllowed and not TARGET.roleAllowed(plr) then return false end
     if not char then char, hum = getChar(plr) elseif not hum then hum = char:FindFirstChildOfClass("Humanoid") end
     if not char or not hum or not char:IsDescendantOf(Workspace) then return false end
@@ -1522,14 +1563,14 @@ do
     local parent = (gethui and gethui()) or CoreGui
     for _, sg in ipairs(parent:GetChildren()) do
         local ok, match = pcall(function()
-            return sg:IsA("ScreenGui") and (sg.Name == "ZEX_ESP" or sg.Name == "ZEX_LOOT_ESP" or sg.Name == "ZEX_OVERLAY" or sg.Name == "ZEX_SILENT" or sg.Name == "ZEX_TRACER")
+            return sg:IsA("ScreenGui") and (sg.Name == "ZEX_ESP" or sg.Name == "ZEX_LOOT_ESP" or sg.Name == "ZEX_CARSPY" or sg.Name == "ZEX_OVERLAY" or sg.Name == "ZEX_SILENT" or sg.Name == "ZEX_TRACER")
         end)
         if ok and match then
             pcall(function() sg:Destroy() end)
         end
     end
     for _, d in ipairs(Workspace:GetDescendants()) do
-        if d:IsA("Highlight") and (d.Name == "ZEX_Chams" or d.Name == "ZEX_ChamsVisible" or d.Name == "ZEX_ChamsHidden") then
+        if d:IsA("Highlight") and (d.Name == "ZEX_Chams" or d.Name == "ZEX_ChamsVisible" or d.Name == "ZEX_ChamsHidden" or d.Name == "ZEX_TargetHL" or d.Name == "ZEX_CarHL") then
             pcall(function() d:Destroy() end)
         end
     end
@@ -1950,6 +1991,60 @@ local function makeLabel(parent, name, z, font, size)
     return t
 end
 
+-- OOF arrow images: one anti-aliased arrowhead drawn once into EditableImages and reused by every
+-- off-screen indicator. Fill is white (tinted per role through ImageColor3), outline is black.
+local OOF_IMG = { tried = false, fill = nil, outline = nil, size = 96 }
+local function oofImages()
+    if OOF_IMG.tried then return OOF_IMG.fill, OOF_IMG.outline end
+    OOF_IMG.tried = true
+    pcall(function()
+        local N = OOF_IMG.size
+        local poly = { { 48, 15 }, { 79, 81 }, { 48, 65 }, { 17, 81 } } -- tip, right wing, notch, left wing (pointing up)
+        local function segDist(px, py, ax, ay, bx, by)
+            local dx, dy = bx - ax, by - ay
+            local t = math.clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy), 0, 1)
+            local cx, cy = ax + dx * t, ay + dy * t
+            return math.sqrt((px - cx) ^ 2 + (py - cy) ^ 2)
+        end
+        local function signed(px, py)
+            local d, inside = math.huge, false
+            local j = #poly
+            for i = 1, #poly do
+                local a, b = poly[i], poly[j]
+                local sd = segDist(px, py, a[1], a[2], b[1], b[2])
+                if sd < d then d = sd end
+                if (a[2] > py) ~= (b[2] > py) and px < (b[1] - a[1]) * (py - a[2]) / (b[2] - a[2]) + a[1] then
+                    inside = not inside
+                end
+                j = i
+            end
+            return inside and -d or d
+        end
+        local AssetService = game:GetService("AssetService")
+        local fillImg = AssetService:CreateEditableImage({ Size = Vector2.new(N, N) })
+        local outImg = AssetService:CreateEditableImage({ Size = Vector2.new(N, N) })
+        local fb, ob = buffer.create(N * N * 4), buffer.create(N * N * 4)
+        local round = 3.2   -- corner radius: the polygon is inset by this much and grown back
+        local outline = 3.4 -- outline width in image pixels
+        for y = 0, N - 1 do
+            for x = 0, N - 1 do
+                local sd = signed(x + 0.5, y + 0.5)
+                local fa = math.clamp(0.5 - (sd - round), 0, 1)
+                local oa = math.clamp(0.5 - (sd - round - outline), 0, 1) * 0.92
+                local o = (y * N + x) * 4
+                buffer.writeu8(fb, o, 255); buffer.writeu8(fb, o + 1, 255); buffer.writeu8(fb, o + 2, 255)
+                buffer.writeu8(fb, o + 3, math.floor(fa * 255 + 0.5))
+                buffer.writeu8(ob, o, 0); buffer.writeu8(ob, o + 1, 0); buffer.writeu8(ob, o + 2, 0)
+                buffer.writeu8(ob, o + 3, math.floor(oa * 255 + 0.5))
+            end
+        end
+        fillImg:WritePixelsBuffer(Vector2.zero, Vector2.new(N, N), fb)
+        outImg:WritePixelsBuffer(Vector2.zero, Vector2.new(N, N), ob)
+        OOF_IMG.fill, OOF_IMG.outline = Content.fromObject(fillImg), Content.fromObject(outImg)
+    end)
+    return OOF_IMG.fill, OOF_IMG.outline
+end
+
 local function makeEsp(player)
     local e = { lines = {}, corners = {}, sm = {}, hpSmooth = 1 }
     local parent = espGui()
@@ -2062,19 +2157,42 @@ local function makeEsp(player)
     e.snap = espBox(parent, "snap", ESP_Z.box - 1)
     e.snap.AnchorPoint = Vector2.new(0, 0.5)
 
-    -- Off-screen tactical delta arrows (4 segments + distance badge, outward-pointing)
-    e.oofA = espBox(parent, "oofA", ESP_Z.box + 3)
-    e.oofA.AnchorPoint = Vector2.new(0.5, 0.5)
-    local oaS = Instance.new("UIStroke"); oaS.Thickness = 1; oaS.Color = Color3.new(0, 0, 0); oaS.Transparency = 0.2; oaS.Parent = e.oofA
-    e.oofB = espBox(parent, "oofB", ESP_Z.box + 3)
-    e.oofB.AnchorPoint = Vector2.new(0.5, 0.5)
-    local obS = Instance.new("UIStroke"); obS.Thickness = 1; obS.Color = Color3.new(0, 0, 0); obS.Transparency = 0.2; obS.Parent = e.oofB
-    e.oofC = espBox(parent, "oofC", ESP_Z.box + 3)
-    e.oofC.AnchorPoint = Vector2.new(0.5, 0.5)
-    local ocS = Instance.new("UIStroke"); ocS.Thickness = 1; ocS.Color = Color3.new(0, 0, 0); ocS.Transparency = 0.25; ocS.Parent = e.oofC
-    e.oofD = espBox(parent, "oofD", ESP_Z.box + 3)
-    e.oofD.AnchorPoint = Vector2.new(0.5, 0.5)
-    local odS = Instance.new("UIStroke"); odS.Thickness = 1; odS.Color = Color3.new(0, 0, 0); odS.Transparency = 0.25; odS.Parent = e.oofD
+    -- Off-screen arrows: two anti-aliased images (black outline under a tinted fill). If the client can't
+    -- create EditableImages, the old 4-segment vector arrow is built instead.
+    local imgFill, imgOut = oofImages()
+    if imgFill and imgOut then
+        local function arrowImage(name, content, z)
+            local im = Instance.new("ImageLabel")
+            im.Name = name
+            im.BackgroundTransparency = 1
+            im.BorderSizePixel = 0
+            im.AnchorPoint = Vector2.new(0.5, 0.5)
+            im.Size = UDim2.fromOffset(34, 34)
+            im.ImageContent = content
+            im.Visible = false
+            im.ZIndex = z
+            im.Parent = parent
+            return im
+        end
+        e.oofB = arrowImage("oofOutline", imgOut, ESP_Z.box + 3)
+        e.oofA = arrowImage("oofFill", imgFill, ESP_Z.box + 4)
+        -- oofC/oofD alias the two images so the hide/destroy helpers that touch all four handles keep working
+        e.oofC, e.oofD = e.oofA, e.oofB
+        e.oofImg = true
+    else
+        e.oofA = espBox(parent, "oofA", ESP_Z.box + 3)
+        e.oofA.AnchorPoint = Vector2.new(0.5, 0.5)
+        local oaS = Instance.new("UIStroke"); oaS.Thickness = 1; oaS.Color = Color3.new(0, 0, 0); oaS.Transparency = 0.2; oaS.Parent = e.oofA
+        e.oofB = espBox(parent, "oofB", ESP_Z.box + 3)
+        e.oofB.AnchorPoint = Vector2.new(0.5, 0.5)
+        local obS = Instance.new("UIStroke"); obS.Thickness = 1; obS.Color = Color3.new(0, 0, 0); obS.Transparency = 0.2; obS.Parent = e.oofB
+        e.oofC = espBox(parent, "oofC", ESP_Z.box + 3)
+        e.oofC.AnchorPoint = Vector2.new(0.5, 0.5)
+        local ocS = Instance.new("UIStroke"); ocS.Thickness = 1; ocS.Color = Color3.new(0, 0, 0); ocS.Transparency = 0.25; ocS.Parent = e.oofC
+        e.oofD = espBox(parent, "oofD", ESP_Z.box + 3)
+        e.oofD.AnchorPoint = Vector2.new(0.5, 0.5)
+        local odS = Instance.new("UIStroke"); odS.Thickness = 1; odS.Color = Color3.new(0, 0, 0); odS.Transparency = 0.25; odS.Parent = e.oofD
+    end
     e.oofTxt = makeLabel(parent, "oofTxt", ESP_Z.box + 4, Enum.Font.GothamBold, 10)
     e.oofTxt.AnchorPoint = Vector2.new(0.5, 0.5)
 
@@ -2520,27 +2638,41 @@ local function updateEsp(player, dt)
             local wingRX, wingRY = halfW + ux * baseR - px * spread, halfH + uy * baseR - py * spread
             local notchX, notchY = halfW + ux * (r + 4.2 * scale), halfH + uy * (r + 4.2 * scale)
 
-            placeLine(e.oofA, tipX, tipY, wingLX, wingLY, 2.6)
-            setColor(e.oofA, "BackgroundColor3", arrowCol)
-            setVisible(e.oofA, true)
+            local arrowSize = math.clamp(36 * scale, 30, 46)
+            if e.oofImg then
+                local ax, ay = halfW + ux * (r + 4 * scale), halfH + uy * (r + 4 * scale)
+                local rot = math.deg(math.atan2(ux, -uy)) -- image points up; Rotation is clockwise
+                local pos, sz = UDim2.fromOffset(ax, ay), UDim2.fromOffset(arrowSize, arrowSize)
+                e.oofB.Position = pos; e.oofB.Size = sz; e.oofB.Rotation = rot
+                e.oofA.Position = pos; e.oofA.Size = sz; e.oofA.Rotation = rot
+                setColor(e.oofA, "ImageColor3", arrowCol)
+                setVisible(e.oofB, true)
+                setVisible(e.oofA, true)
+            else
+                placeLine(e.oofA, tipX, tipY, wingLX, wingLY, 2.6)
+                setColor(e.oofA, "BackgroundColor3", arrowCol)
+                setVisible(e.oofA, true)
 
-            placeLine(e.oofB, tipX, tipY, wingRX, wingRY, 2.6)
-            setColor(e.oofB, "BackgroundColor3", arrowCol)
-            setVisible(e.oofB, true)
+                placeLine(e.oofB, tipX, tipY, wingRX, wingRY, 2.6)
+                setColor(e.oofB, "BackgroundColor3", arrowCol)
+                setVisible(e.oofB, true)
 
-            placeLine(e.oofC, wingLX, wingLY, notchX, notchY, 2.0)
-            setColor(e.oofC, "BackgroundColor3", arrowCol)
-            setVisible(e.oofC, true)
+                placeLine(e.oofC, wingLX, wingLY, notchX, notchY, 2.0)
+                setColor(e.oofC, "BackgroundColor3", arrowCol)
+                setVisible(e.oofC, true)
 
-            placeLine(e.oofD, wingRX, wingRY, notchX, notchY, 2.0)
-            setColor(e.oofD, "BackgroundColor3", arrowCol)
-            setVisible(e.oofD, true)
+                placeLine(e.oofD, wingRX, wingRY, notchX, notchY, 2.0)
+                setColor(e.oofD, "BackgroundColor3", arrowCol)
+                setVisible(e.oofD, true)
+
+            end
 
             if CFG.EspDistance then
                 local dTxt = tostring(math.floor(dist)) .. "m"
                 if e.oofTxt.Text ~= dTxt then e.oofTxt.Text = dTxt end
                 -- Keep distance tag tucked right behind the chevron but still outside the FOV circle
                 local txtR = (activeRingR > 0) and math.max(r - 13 * scale, math.min(activeRingR + 16, maxEdgeR - 12)) or (r - 14 * scale)
+                if e.oofImg then txtR = r - arrowSize * 0.5 - 9 end
                 e.oofTxt.Position = UDim2.fromOffset(halfW + ux * txtR, halfH + uy * txtR)
                 setColor(e.oofTxt, "TextColor3", arrowCol)
                 setVisible(e.oofTxt, true)
@@ -3187,7 +3319,7 @@ local function saTargets()
                 if char and hum then
                     local role = plr:GetAttribute("RRRole")
                     local ally = whitelisted(plr)
-                    if not ally and myParty ~= nil and myParty ~= "" and plr:GetAttribute("RRParty") == myParty then ally = true end
+                    if not ally and TARGET.partyMate(plr) then ally = true end
                     if not ally and myRole == "Police" and role == "Police" then ally = true end
                     if not ally then
                         out[#out + 1] = { model = char, kind = "player", plr = plr, role = role, ally = false }
@@ -4069,7 +4201,7 @@ local function aimbotPick()
         end
 
         if player then
-            if myParty ~= nil and myParty ~= "" and player:GetAttribute("RRParty") == myParty then return end
+            if TARGET.partyMate(player) then return end
             if not TARGET.valid(player, part, CFG.AimBotTeam, nil, char, hum) then return end
         else
             if not hum or hum.Health <= 0 or char:GetAttribute("RRState") == "Dead" then return end
@@ -4516,7 +4648,10 @@ end
 -- Rings live in their own ScreenGui so the ESP toggle can disable ZEX_ESP
 -- without taking the FOV circle down with it.
 local function overlayGui()
-    if liveInstance(OVERLAY_GUI) then return OVERLAY_GUI end
+    if liveInstance(OVERLAY_GUI) then
+        if not OVERLAY_GUI.Enabled then OVERLAY_GUI.Enabled = true end
+        return OVERLAY_GUI
+    end
     -- PlayerGui is reachable from RenderStepped callbacks without the Plugin
     -- capability. Parented to CoreGui/gethui, every frame after the first
     -- threw "cannot access 'Instance' (lacking capability Plugin)" when the
@@ -4535,6 +4670,14 @@ local function overlayGui()
         end
     end
     if liveInstance(existing) then
+        -- The previous execution's scrub can switch this gui off on the first frame, before this
+        -- instance adopts it, and its FOV ring frames outlive it as ghost circles.
+        pcall(function()
+            for _, c in ipairs(existing:GetChildren()) do
+                if c.Name == "fov" or c.Name == "aimfov" or c.Name == "ragefov" then c:Destroy() end
+            end
+            existing.Enabled = true
+        end)
         OVERLAY_GUI = existing
         return existing
     end
@@ -4749,14 +4892,78 @@ function TARGET_MARK.make()
     return root
 end
 
+-- Target highlight: ONE persistent Highlight for the whole session. Setting Adornee from nil
+-- costs ~50 ms in this client, switching straight from one character to another costs ~0.1 ms,
+-- so the instance is never un-adorned: hidden = fully transparent and parked on my own
+-- character. Colours are written only when the visibility state flips.
+local TARGET_HL = { hl = nil, shown = false, vis = nil, visAt = 0, visModel = nil }
+TARGET_HL.WHITE = Color3.fromRGB(255, 255, 255)
+TARGET_HL.RED = Color3.fromRGB(255, 45, 45)
+
+function TARGET_HL.ensure()
+    local hl = TARGET_HL.hl
+    if hl and liveInstance(hl) and hl.Parent then return hl end
+    hl = Instance.new("Highlight")
+    hl.Name = "ZEX_TargetHL"
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillTransparency = 1
+    hl.OutlineTransparency = 1
+    hl.FillColor = TARGET_HL.WHITE
+    hl.OutlineColor = TARGET_HL.WHITE
+    hl.Adornee = LocalPlayer.Character
+    hl.Parent = Workspace
+    TARGET_HL.hl = hl
+    TARGET_HL.shown = false
+    TARGET_HL.vis = nil
+    return hl
+end
+
+function TARGET_HL.step(model)
+    if CFG.TargetHL ~= true then model = nil end
+    if not model then
+        local hl = TARGET_HL.hl
+        if hl and TARGET_HL.shown then
+            TARGET_HL.shown = false
+            hl.FillTransparency = 1
+            hl.OutlineTransparency = 1
+            local mine = LocalPlayer.Character
+            if mine and hl.Adornee ~= mine then hl.Adornee = mine end
+        end
+        return
+    end
+    local hl = TARGET_HL.ensure()
+    if hl.Adornee ~= model then
+        hl.Adornee = model
+        TARGET_HL.visAt = 0
+    end
+    local now = os.clock()
+    if now - TARGET_HL.visAt >= 0.1 then
+        TARGET_HL.visAt = now
+        local ok, part = pcall(TARGET.seeAny, model)
+        local vis = ok and part ~= nil
+        if vis ~= TARGET_HL.vis then
+            TARGET_HL.vis = vis
+            local c = vis and TARGET_HL.WHITE or TARGET_HL.RED
+            hl.FillColor = c
+            hl.OutlineColor = c
+        end
+    end
+    if not TARGET_HL.shown then
+        TARGET_HL.shown = true
+        hl.FillTransparency = 0.55
+        hl.OutlineTransparency = 0
+    end
+end
+pcall(TARGET_HL.ensure) -- pays the one-time adorn cost at load, not on the first target
+GENV.__ZEX_TARGET_HL = TARGET_HL
+
 local function targetMarkerStep()
     local rageOn = CFG.RageEnabled == true
     local rageOnly = rageOn and not (CFG.SilentEnabled or CFG.AutoShootEnabled or CFG.AimBotEnabled)
-    local wantBrackets = (rageOnly and CFG.RageMarker == true)
-        or ((not rageOnly) and (CFG.TargetHighlight == true or (rageOn and CFG.RageMarker == true)))
+    local wantBrackets = false -- corner-bracket Target Marker removed; the Target Highlight replaces it
     local wantDot = (not rageOnly) and CFG.PredDotEnabled == true
     local wantHitbox = (not rageOnly) and CFG.PredHitboxBox == true
-    local anyVisual = wantBrackets or wantDot or wantHitbox
+    local anyVisual = wantBrackets or wantDot or wantHitbox or CFG.TargetHL == true
     local enabled = anyVisual and (CFG.SilentEnabled or CFG.AutoShootEnabled or CFG.AimBotEnabled or rageOn)
         and not UserInputService:GetFocusedTextBox()
 
@@ -4796,6 +5003,7 @@ local function targetMarkerStep()
         end
         if model and not model:IsDescendantOf(Workspace) then model = nil end
     end
+    TARGET_HL.step(model)
 
     local root = TARGET_MARK.root
     local cam = currentCamera()
@@ -5046,18 +5254,20 @@ end
 
 local function updateFovCircle()
     local vp = viewport(); local spin = 0; if CFG.FovSpin then spin = (os.clock() * (tonumber(CFG.FovSpinSpeed) or 45)) % 360 end
-    if not FOV_CIRCLE then FOV_CIRCLE = buildRing("fov") end
+    local og = OVERLAY_GUI
+    if og and liveInstance(og) and not og.Enabled then og.Enabled = true end
+    if not liveInstance(FOV_CIRCLE) then FOV_CIRCLE = buildRing("fov") end
     -- Terdsak FOV is a raw pixel radius from the viewport centre.
     local silentRadius = math.min(tonumber(CFG.SilentFOV) or 150, vp.X * 0.5)
     local silentOn = CFG.FovEnabled and CFG.SilentEnabled and CFG.SilentCircle and silentRadius >= 30
     placeRing(FOV_CIRCLE, silentRadius, silentOn)
     if silentOn and FOV_STYLE.fov then fovStyle(FOV_STYLE.fov, silentRadius * 2, spin) end
-    if not AIM_CIRCLE then AIM_CIRCLE = buildRing("aimfov") end
+    if not liveInstance(AIM_CIRCLE) then AIM_CIRCLE = buildRing("aimfov") end
     local aimRadius = math.min(math.clamp(tonumber(CFG.AimBotFOV) or 350, 15, 600) * (vp.Y / 1080), vp.X)
     local aimOn = CFG.FovEnabled and CFG.AimBotEnabled and CFG.AimBotCircle
     placeRing(AIM_CIRCLE, aimRadius, aimOn)
     if aimOn and FOV_STYLE.aimfov then fovStyle(FOV_STYLE.aimfov, aimRadius * 2, spin) end
-    if not FOV_STYLE.ragefov then buildRing("ragefov") end
+    if not (FOV_STYLE.ragefov and liveInstance(FOV_STYLE.ragefov.root)) then buildRing("ragefov") end
     local rageRadius = math.clamp(tonumber(CFG.RageFOV) or 230, 30, 600) * (vp.Y / 1080)
     local rageOn = CFG.RageEnabled and CFG.RageCircle and rageRadius >= 30
     placeRing(FOV_STYLE.ragefov.root, rageRadius, rageOn)
@@ -5191,7 +5401,7 @@ function RAGE.pick(forceFresh)
 
     local rows = {}
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and not whitelisted(plr) then
+        if plr ~= LocalPlayer and not whitelisted(plr) and not TARGET.partyMate(plr) then
             local model, hum = getChar(plr)
             local rig = model and SA.getRig(model)
             local head = RAGE.partFor(model)
@@ -5236,9 +5446,7 @@ function RAGE.pick(forceFresh)
     local best
     for i = 1, #rows do
         local r = rows[i]
-        local visible = (not CFG.RageVisible)
-            or RAGE.cameraClear(r.model, r.rawPt)
-            or not RAGE.wallBlocked(cam.CFrame.Position, r.rawPt, r)
+        local visible = (not CFG.RageVisible) or RAGE.visible(r, cam)
         if visible then
             r.aimPt = r.rawPt
             best = r
@@ -5270,9 +5478,7 @@ function RAGE.pick(forceFresh)
                     seated = (hum.SeatPart ~= nil) or (car ~= nil), seatCar = car,
                     key = key, score = scoreFor(d, key), locked = true,
                 }
-                local clear = (not CFG.RageVisible)
-                    or RAGE.cameraClear(row.model, rawPt)
-                    or not RAGE.wallBlocked(cam.CFrame.Position, rawPt, row)
+                local clear = (not CFG.RageVisible) or RAGE.visible(row, cam)
                 if clear then heldRow = row end
             end
         end
@@ -5379,6 +5585,113 @@ function RAGE.wallBlocked(origin, point, target)
     if typeof(origin) ~= "Vector3" or typeof(point) ~= "Vector3" then return true end
     if (point - origin).Magnitude < 0.5 then return false end
     return RAGE.wallDistance(origin, point, target) ~= nil
+end
+
+-- Visible Only. The head point alone is too strict: a doorway, window frame or fence grazes the
+-- single centre ray and a person standing in plain view reads as "behind a wall". The target counts
+-- as visible when the camera ray or the solid-wall check clears the head point, or when any hitbox
+-- (head edges, chest, belly, legs) has a clear line from the muzzle, the camera or the head. The
+-- multi-point sweep is cached per target so it stays cheap.
+RAGE.visCache = RAGE.visCache or setmetatable({}, { __mode = "k" })
+function RAGE.visible(row, cam)
+    if RAGE.cameraClear(row.model, row.rawPt) then return true end
+    if not RAGE.wallBlocked(cam.CFrame.Position, row.rawPt, row) then return true end
+    local now = os.clock()
+    local entry = RAGE.visCache[row.model]
+    if entry and now - entry.at < 0.12 then return entry.visible end
+    local ok, part = pcall(TARGET.seeAny, row.model)
+    local visible = ok and part ~= nil
+    RAGE.visCache[row.model] = { visible = visible, at = now }
+    return visible
+end
+
+-- Auto shoot target: enemy players by role (AutoShootRoles, empty = by my role), alive, not downed,
+-- visible, inside RageAutoDist. Tiers, best first: on foot with a weapon, in a vehicle with a weapon,
+-- on foot unarmed, in a vehicle unarmed. Nearest to me wins inside a tier.
+RAGE.autoRow, RAGE.autoAt = nil, 0
+function RAGE.pickAuto()
+    local now = os.clock()
+    if now - RAGE.autoAt < 0.05 then
+        local r = RAGE.autoRow
+        if r and r.model.Parent and r.hum.Health > 0 and not TARGET.downed(r.model) then return r end
+        if not r then return nil end
+    end
+    RAGE.autoAt = now
+    RAGE.autoRow = nil
+    local cam = currentCamera()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not cam or not hrp then return nil end
+    local maxDist = math.clamp(tonumber(CFG.RageAutoDist) or 250, 10, 1000)
+    local myParty = LocalPlayer:GetAttribute("RRParty")
+    local best, bestKey
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not whitelisted(plr) then
+            local model, hum = getChar(plr)
+            local head = model and RAGE.partFor(model)
+            if head and hum and hum.Health > 0 and not TARGET.downed(model) then
+                local role = plr:GetAttribute("RRRole")
+                local ally = TARGET.partyMate(plr)
+                if not ally and saIsEnemy({ kind = "player", role = role }) then
+                    local rig = SA.getRig(model)
+                    local anchor = (rig and rig.hrp) or head
+                    local dist = (anchor.Position - hrp.Position).Magnitude
+                    if dist <= maxDist then
+                        local car = TARGET.seatCar(model)
+                        local seated = (hum.SeatPart ~= nil) or (car ~= nil)
+                        local wid = model:GetAttribute("Weapon")
+                        local armed = type(wid) == "string" and wid ~= "" and wid ~= "Fists"
+                        local key = ((armed and 0 or 2) + (seated and 1 or 0)) * 100000 + dist
+                        if not bestKey or key < bestKey then
+                            local row = {
+                                plr = plr, model = model, hum = hum, rig = rig,
+                                part = head, rawPt = head.Position, d = 0, dist = dist,
+                                seated = seated, seatCar = car, key = 0, score = key,
+                            }
+                            if RAGE.visible(row, cam) then best, bestKey = row, key end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if best then
+        local _, chassis = TARGET.getCarShape(best.seatCar)
+        local kinPart = chassis or (best.rig and (best.rig.hrp or best.part))
+        if kinPart then SA.sampleKinematics(best.seatCar or best.model, kinPart) end
+    end
+    RAGE.autoRow = best
+    return best
+end
+
+-- Players that flip, roll or sink into the floor leave RRHitHead where a shot cannot reach it.
+-- When the head is buried or the body is far from upright, report the nearest hitbox that is
+-- still above the floor instead. RAGE only.
+RAGE.RESOLVE_PARTS = { "RRHitHead", "Hitbox_Chest", "Hitbox_Belly", "Hitbox_Legs" }
+function RAGE.resolvePart(model, head)
+    if CFG.RageResolver == false or not model or not head then return head, false end
+    local root = model:FindFirstChild("HumanoidRootPart")
+    if not root then return head, false end
+    RAGE.wallFilter({ model = model })
+    local floorHit = workspace:Raycast(root.Position, Vector3.new(0, -16, 0), RAGE_RAY)
+    local floorY = floorHit and floorHit.Position.Y or nil
+    local buried = floorY ~= nil and head.Position.Y < floorY + 0.15
+    local rolled = root.CFrame.UpVector.Y < 0.35
+    if not buried and not rolled then return head, false end
+    local cam = currentCamera()
+    if not cam then return head, false end
+    local camPos = cam.CFrame.Position
+    local best, bestD
+    for i = 1, #RAGE.RESOLVE_PARTS do
+        local p = model:FindFirstChild(RAGE.RESOLVE_PARTS[i])
+        if p and p:IsA("BasePart") and (floorY == nil or p.Position.Y > floorY + 0.15) then
+            local d = (p.Position - camPos).Magnitude
+            if not bestD or d < bestD then best, bestD = p, d end
+        end
+    end
+    if not best or best == head then return head, false end
+    RAGE.stats.resolved = (RAGE.stats.resolved or 0) + 1
+    return best, true
 end
 
 RAGE.overlap = RAGE.overlap or OverlapParams.new()
@@ -5759,7 +6072,7 @@ function RAGE.setAimState(on)
     end)
 end
 
-function RAGE.fire()
+function RAGE.fire(forced)
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -5786,7 +6099,7 @@ function RAGE.fire()
         return
     end
 
-    local target = RAGE.pick()
+    local target = forced or RAGE.pick()
     if not target then
         RAGE.stats.noTarget = RAGE.stats.noTarget + 1
         return
@@ -5801,6 +6114,9 @@ function RAGE.fire()
         RAGE.stats.last = "nopart"
         return
     end
+
+    local fallback
+    part, fallback = RAGE.resolvePart(target.model, part)
 
     local seated = target.seated == true
     local cam = currentCamera()
@@ -5874,7 +6190,10 @@ function RAGE.fire()
     -- legacy packet trusts the reported hitbox. Seated targets always ship.
     if hitInst ~= part and not seated then
         local bodyHit = (typeof(hitInst) == "Instance") and hitInst:IsDescendantOf(target.model)
-        if bodyHit then
+        if bodyHit and fallback then
+            part = hitInst
+            headPos = hit.Position
+        elseif bodyHit then
             RAGE.stats.miss = RAGE.stats.miss + 1
             RAGE.stats.last = "nothead:" .. tostring(hitInst.Name)
             RAGE.nextShot = now + 0.05
@@ -6037,19 +6356,30 @@ function RAGE.step()
         RAGE.faceRelease()
         return
     end
-    if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+    local forced
+    if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+        -- Keep the scan and the kinematics window warm while RMB is down. No
+        -- rotation here: with the player seated the root is welded to the vehicle.
+        RAGE.pick(false)
+        RAGE.setAimState(true)
+    elseif CFG.RageAuto then
+        -- Auto shoot: no RMB and no aiming, the target comes from pickAuto.
+        forced = RAGE.pickAuto()
+        RAGE.setAimState(forced ~= nil)
+        if not forced then
+            RAGE.faceRelease()
+            return
+        end
+        RAGE.cache, RAGE.cacheAt = forced, os.clock()
+    else
         RAGE.setAimState(false)
         RAGE.faceRelease()
         return
     end
-    -- Keep the scan and the kinematics window warm while RMB is down. No
-    -- rotation here: with the player seated the root is welded to the vehicle.
-    RAGE.pick(false)
-    RAGE.setAimState(true)
     local now = os.clock()
     if now < RAGE.nextShot then return end
     RAGE.nextShot = now + 0.02
-    local ok, err = pcall(RAGE.fire)
+    local ok, err = pcall(RAGE.fire, forced)
     if not ok then
         RAGE.stats.err = RAGE.stats.err + 1
         RAGE.stats.last = tostring(err)
@@ -7324,6 +7654,77 @@ do
     end
     vehInstall()
 
+    -- Car Fly: the car is simulated by this client (CarPhysics drives the chassis with a VectorForce),
+    -- so velocity set here is what the car does. Space lifts off; once airborne W/S fly toward / away from
+    -- where the camera looks (pitch included), A/D strafe, Space/LeftCtrl rise/sink, no key hovers, and the
+    -- car turns to face the camera heading. Touching down hands control back to the normal car physics.
+    VEH.fly = { on = false, params = nil }
+    -- Car Fly is switched off at the source: the game flagged it. Everything below stays wired up; set
+    -- this to true to bring back the Car Fly groupbox, its toggle key and the per-frame step.
+    VEH.flyAvailable = false
+    function VEH.flyStep(dt, seat, chassis)
+        local fl = VEH.fly
+        if not (VEH.flyAvailable and CFG.VehFly and seat and chassis and chassis.Parent) or UserInputService:GetFocusedTextBox() then
+            fl.on = false
+            return
+        end
+        local function key(k) return UserInputService:IsKeyDown(k) end
+        local up, down = key(Enum.KeyCode.Space), key(Enum.KeyCode.LeftControl)
+        local params = fl.params
+        if not params then
+            params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.RespectCanCollide = true
+            fl.params = params
+        end
+        params.FilterDescendantsInstances = { chassis.Parent, LocalPlayer.Character }
+        local pos = chassis.Position
+        local hit = Workspace:Raycast(pos, Vector3.new(0, -400, 0), params)
+        local height = hit and (pos.Y - hit.Position.Y) or 0
+        local vel = chassis.AssemblyLinearVelocity
+        local cam = currentCamera()
+        if not cam then return end
+        local fwd = (key(Enum.KeyCode.W) and 1 or 0) - (key(Enum.KeyCode.S) and 1 or 0)
+        local strafe = (key(Enum.KeyCode.D) and 1 or 0) - (key(Enum.KeyCode.A) and 1 or 0)
+        if not fl.on then
+            if not up then return end
+            fl.on = true
+        elseif height < 3 and not up and (down or (fwd == 0 and strafe == 0)) then
+            -- touched down (Ctrl held, or idle close to the ground): normal car physics again.
+            -- Moving with W/A/S/D over a low roof keeps flying.
+            fl.on = false
+            return
+        end
+
+        local maxH = math.clamp(tonumber(CFG.VehFlyMaxH) or 25, 5, 80)
+        local climb = math.clamp(tonumber(CFG.VehFlyClimb) or 35, 5, 80)
+        local speed = math.clamp(tonumber(CFG.VehFlySpeed) or 60, 10, 160)
+        local ccf = cam.CFrame
+        local move = ccf.LookVector * fwd + ccf.RightVector * strafe
+        if move.Magnitude > 1 then move = move.Unit end
+        local target = move * speed + Vector3.new(0, (up and climb or 0) - (down and climb or 0), 0)
+        if target.Y > 0 and height >= maxH then target = Vector3.new(target.X, 0, target.Z) end
+        -- horizontal eases toward the target; vertical is set outright, otherwise gravity wins every
+        -- frame and the car sinks while "hovering"
+        local newH = Vector3.new(vel.X, 0, vel.Z):Lerp(Vector3.new(target.X, 0, target.Z), math.min(1, 8 * dt))
+        chassis.AssemblyLinearVelocity = Vector3.new(newH.X, target.Y, newH.Z)
+
+        -- face the camera heading while moving, stay level
+        local cf = chassis.CFrame
+        local yawRate = 0
+        if fwd ~= 0 or strafe ~= 0 then
+            local a = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+            local b = Vector3.new(ccf.LookVector.X, 0, ccf.LookVector.Z)
+            if a.Magnitude > 0.05 and b.Magnitude > 0.05 then
+                a, b = a.Unit, b.Unit
+                local ang = math.atan2(a.Z * b.X - a.X * b.Z, a:Dot(b))
+                yawRate = math.clamp(ang * 6, -3, 3)
+            end
+        end
+        local tilt = cf.UpVector:Cross(Vector3.yAxis)
+        chassis.AssemblyAngularVelocity = Vector3.new(0, yawRate, 0) + tilt * 6
+    end
+
     function VEH.step(dt)
         local now = os.clock()
         local seat, hum = vehSeat()
@@ -7384,6 +7785,8 @@ do
                 VEH.freeze = nil
             end
         end
+
+        if VEH.flyAvailable and (CFG.VehFly or VEH.fly.on) then pcall(VEH.flyStep, dt, seat, chassis) end
 
         -- paint follows the car you entered and stays on it after you get out
         local paint = VEH.paint
@@ -7681,6 +8084,7 @@ Library:OnUnload(function()
     OVERLAY_GUI = nil
     if ESP_RENDER_CONN then pcall(function() ESP_RENDER_CONN:Disconnect() end); ESP_RENDER_CONN = nil end
     if GENV.__ZEX_LOOT and GENV.__ZEX_LOOT.destroy then pcall(GENV.__ZEX_LOOT.destroy) end
+    if GENV.__ZEX_CARSPY and GENV.__ZEX_CARSPY.destroy then pcall(GENV.__ZEX_CARSPY.destroy); GENV.__ZEX_CARSPY = nil end
     if GENV.__ZEX_LOOT_CONN then pcall(function() GENV.__ZEX_LOOT_CONN:Disconnect() end); GENV.__ZEX_LOOT_CONN = nil end
     if GENV.__ZEX_STEAL_CONN then pcall(function() GENV.__ZEX_STEAL_CONN:Disconnect() end); GENV.__ZEX_STEAL_CONN = nil end
     if GENV.__ZEX_STEAL_ADD then pcall(function() GENV.__ZEX_STEAL_ADD:Disconnect() end); GENV.__ZEX_STEAL_ADD = nil end
@@ -7691,6 +8095,7 @@ Library:OnUnload(function()
     if GENV.__ZEX_LOOT and GENV.__ZEX_LOOT.state then GENV.__ZEX_LOOT.state.enabled = false end
     if FOV_CIRCLE then pcall(function() FOV_CIRCLE:Destroy() end); FOV_CIRCLE = nil end
     if AIM_CIRCLE then pcall(function() AIM_CIRCLE:Destroy() end); AIM_CIRCLE = nil end
+    do local rf = FOV_STYLE.ragefov; if rf and rf.root then pcall(function() rf.root:Destroy() end) end; FOV_STYLE.ragefov = nil end
     if RADAR then RADAR.destroy() end
     if VEH then VEH.destroy() end
     if AIMBOT and AIMBOT.rapidRestore then AIMBOT.rapidRestore() end
@@ -7754,7 +8159,7 @@ SilentSec:AddDropdown("SilentPart", { Text = "Aim Part", Values = { "Smart", "He
 SilentSec:AddSlider("SilentFOV", { Text = "FOV", Default = CFG.SilentFOV, Min = 30, Max = 600, Rounding = 0, Callback = function(v) CFG.SilentFOV = v; cfgSave() end })
 SilentSec:AddSlider("SilentPredict", { Text = "Prediction (0 = Auto Ping)", Default = CFG.SilentPredict, Min = 0, Max = 0.45, Rounding = 3, Tooltip = "0 = Auto (adaptive RTT + remote jitter compensation up to 450ms). Set > 0 only for fixed manual lead.", Callback = function(v) CFG.SilentPredict = v; cfgSave() end })
 SilentSec:AddToggle("SilentCircle", { Text = "Show FOV Circle", Default = CFG.SilentCircle, Callback = function(v) CFG.SilentCircle = v; cfgSave() end })
-SilentSec:AddToggle("TargetHighlight", { Text = "Target Marker", Default = CFG.TargetHighlight, Tooltip = "Draws corner brackets and head lock reticle on the active target.", Callback = function(v) CFG.TargetHighlight = v; cfgSave() end })
+SilentSec:AddToggle("TargetHL", { Text = "Target Highlight", Default = CFG.TargetHL, Tooltip = "White silhouette on the target when visible, red when behind cover.", Callback = function(v) CFG.TargetHL = v; cfgSave() end })
 SilentSec:AddToggle("PredDotEnabled", { Text = "Draw Prediction Dot", Default = CFG.PredDotEnabled, Tooltip = "Draws a live dot at the exact predicted server point where your shot will land.", Callback = function(v) CFG.PredDotEnabled = v; cfgSave() end })
 SilentSec:AddToggle("PredHitboxBox", { Text = "Show Active Hitbox", Default = CFG.PredHitboxBox, Tooltip = "Highlights the exact resolved hitbox (Head or Chest) currently targeted.", Callback = function(v) CFG.PredHitboxBox = v; cfgSave() end })
 SilentSec:AddToggle("PredLeadLine", { Text = "Prediction Lead Line", Default = CFG.PredLeadLine, Tooltip = "Connects the target's hitbox to the predicted intercept dot while moving.", Callback = function(v) CFG.PredLeadLine = v; cfgSave() end })
@@ -7956,6 +8361,7 @@ EspColorsSec:AddSlider("EspChamsHideAlpha", { Text = "Hidden Alpha", Default = C
 -- FOV presets: gradient endpoints (line color 1/2, fill color 1/2)
 do
 local FOV_PRESETS = {
+    White   = { Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255), Color3.fromRGB(235, 235, 235) },
     Cyan    = { Color3.fromRGB(0, 229, 255),  Color3.fromRGB(255, 255, 255), Color3.fromRGB(0, 229, 255),  Color3.fromRGB(160, 245, 255) },
     Emerald = { Color3.fromRGB(0, 255, 170),  Color3.fromRGB(120, 255, 140), Color3.fromRGB(0, 255, 170),  Color3.fromRGB(160, 255, 200) },
     Crimson = { Color3.fromRGB(255, 60, 90),  Color3.fromRGB(255, 170, 180), Color3.fromRGB(255, 60, 90),  Color3.fromRGB(255, 190, 200) },
@@ -7986,7 +8392,7 @@ FovSec:AddSlider("FovOutlineThickness", { Text = "Outline Thickness", Default = 
 FovSec:AddSlider("FovOutlineRotation", { Text = "Outline Rotation", Default = CFG.FovOutlineRotation, Min = 0, Max = 360, Rounding = 0, Callback = function(v) CFG.FovOutlineRotation = v end })
 
 local FovColorsSec = Tabs.Visuals:AddRightGroupbox("FOV Colors")
-FovColorsSec:AddDropdown("FovPreset", { Text = "Preset", Values = { "Cyan", "Emerald", "Crimson", "Violet", "Mono", "Amber" }, Default = 1, Callback = function(v) applyFovPreset(v) end })
+FovColorsSec:AddDropdown("FovPreset", { Text = "Preset", Values = { "White", "Cyan", "Emerald", "Crimson", "Violet", "Mono", "Amber" }, Default = 1, Callback = function(v) applyFovPreset(v) end })
 FovColorsSec:AddLabel("Color 1"):AddColorPicker("FovColor1", { Default = CFG.FovColor1, Title = "Color 1", Callback = function(v) CFG.FovColor1 = v end })
 FovColorsSec:AddLabel("Color 2"):AddColorPicker("FovColor2", { Default = CFG.FovColor2, Title = "Color 2", Callback = function(v) CFG.FovColor2 = v end })
 FovColorsSec:AddLabel("Fill Color 1"):AddColorPicker("FovFillColor1", { Default = CFG.FovFillColor1, Title = "Fill Color 1", Callback = function(v) CFG.FovFillColor1 = v end })
@@ -8040,6 +8446,286 @@ local SelfSec = Tabs.Visuals:AddLeftGroupbox("Self Chams")
 SelfSec:AddToggle("SelfChams", { Text = "Enabled", Default = CFG.SelfChams, Callback = function(v) CFG.SelfChams = v end })
 SelfSec:AddLabel("Color"):AddColorPicker("SelfChamsColor", { Default = CFG.SelfChamsColor, Title = "Color", Callback = function(v) CFG.SelfChamsColor = v end })
 SelfSec:AddSlider("SelfChamsTransparency", { Text = "Transparency", Default = CFG.SelfChamsTransparency, Min = 0, Max = 1, Rounding = 2, Callback = function(v) CFG.SelfChamsTransparency = v end })
+
+-- Car Spy
+do
+    -- ---------- CAR SPY ----------
+    -- Read-only overlay for every car in workspace.Cars: owner, who is sitting in it, speed and distance.
+    -- It only reads what the car model already exposes (RROwnerId / RRBorrow attributes, seat occupants,
+    -- chassis velocity) and sends nothing to the server.
+    GENV.__ZEX_CARSPY = (function()
+        if GENV.__ZEX_CARSPY and GENV.__ZEX_CARSPY.destroy then pcall(GENV.__ZEX_CARSPY.destroy) end
+        if GENV.__ZEX_CARSPY_CONN then pcall(function() GENV.__ZEX_CARSPY_CONN:Disconnect() end); GENV.__ZEX_CARSPY_CONN = nil end
+        CFG.CarSpy = CFG.CarSpy == true
+        CFG.CarSpyDist = tonumber(CFG.CarSpyDist) or 1500
+        if CFG.CarSpyEmpty == nil then CFG.CarSpyEmpty = true end
+        if CFG.CarSpyOccupied == nil then CFG.CarSpyOccupied = true end
+        if CFG.CarSpyHL == nil then CFG.CarSpyHL = true end
+        if CFG.CarSpyLabels == nil then CFG.CarSpyLabels = true end
+
+        local guiParent = uiParent()
+        for _, old in ipairs(guiParent:GetChildren()) do
+            if old.Name == "ZEX_CARSPY" then pcall(function() old:Destroy() end) end
+        end
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "ZEX_CARSPY"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 998
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.Enabled = false
+        gui.Parent = guiParent
+
+        local COL_FREE = Color3.fromRGB(0, 245, 255)
+        local COL_BUSY = Color3.fromRGB(255, 170, 60)
+        local COL_MINE = Color3.fromRGB(90, 255, 130)
+        local names = {}                                  -- [userId] = name, false while the lookup runs
+        local seatCache = setmetatable({}, { __mode = "k" })
+        local cars, carsAt = {}, 0
+        local pool = {}
+        local hlMap, hlUsed = {}, {}                      -- [model] = Highlight; one persistent Highlight per car
+
+        local function nameOf(uid)
+            uid = tonumber(uid)
+            if not uid or uid <= 0 then return nil end
+            local pl = Players:GetPlayerByUserId(uid)
+            if pl then names[uid] = pl.Name; return pl.Name end
+            local cached = names[uid]
+            if cached then return cached end
+            if cached == nil then
+                names[uid] = false
+                task.spawn(function()
+                    local ok, n = pcall(function() return Players:GetNameFromUserIdAsync(uid) end)
+                    names[uid] = (ok and type(n) == "string" and n) or ("id " .. uid)
+                end)
+            end
+            return "..."
+        end
+
+        local function seatsOf(model, now)
+            local rec = seatCache[model]
+            if rec and now - rec.at < 3 then return rec.list end
+            local list = {}
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("Seat") or d:IsA("VehicleSeat") then list[#list + 1] = d end
+            end
+            seatCache[model] = { at = now, list = list }
+            return list
+        end
+
+        local function occupantName(seat)
+            local hum = seat.Occupant
+            if not hum then return nil end
+            local char = hum.Parent
+            local pl = char and Players:GetPlayerFromCharacter(char)
+            return (pl and pl.Name) or (char and char.Name) or "?"
+        end
+
+        local function refreshCars(now)
+            if now - carsAt < 0.25 then return end
+            carsAt = now
+            table.clear(cars)
+            local folder = Workspace:FindFirstChild("Cars")
+            if not folder then return end
+            for _, m in ipairs(folder:GetChildren()) do
+                if m:IsA("Model") then
+                    local part = m.PrimaryPart or m:FindFirstChild("Chassis")
+                    if part and part:IsA("BasePart") then cars[#cars + 1] = { model = m, part = part } end
+                end
+            end
+        end
+
+        local function collect(camPos, now)
+            refreshCars(now)
+            local out = {}
+            local maxD = tonumber(CFG.CarSpyDist) or 0
+            local myId = LocalPlayer.UserId
+            for _, c in ipairs(cars) do
+                local m, part = c.model, c.part
+                if m.Parent and part.Parent then
+                    local pos = part.Position
+                    local dist = (pos - camPos).Magnitude
+                    if maxD <= 0 or dist <= maxD then
+                        local driver, riders = nil, 0
+                        for _, seat in ipairs(seatsOf(m, now)) do
+                            local who = occupantName(seat)
+                            if who then
+                                if seat.Name == "DriverSeat" then driver = who else riders = riders + 1 end
+                            end
+                        end
+                        local busy = driver ~= nil or riders > 0
+                        if (busy and CFG.CarSpyOccupied) or ((not busy) and CFG.CarSpyEmpty) then
+                            local ownerId = tonumber(m:GetAttribute("RROwnerId"))
+                            local borrowId = tonumber(m:GetAttribute("RRBorrow"))
+                            local mine = ownerId ~= nil and ownerId == myId
+                            local speed = part.AssemblyLinearVelocity.Magnitude
+                            local l1 = string.format("%s  %dm", tostring(m:GetAttribute("CarKey") or m.Name), math.floor(dist))
+                            if speed >= 3 then l1 = l1 .. string.format("  %d st/s", math.floor(speed + 0.5)) end
+                            local l2 = "Owner: " .. (mine and "you" or (nameOf(ownerId) or "?"))
+                            if borrowId then
+                                l2 = l2 .. "  |  Borrow: " .. (borrowId == myId and "you" or (nameOf(borrowId) or "?"))
+                            end
+                            local l3
+                            if driver then
+                                l3 = "Driver: " .. driver .. (riders > 0 and ("  +" .. riders) or "")
+                            elseif riders > 0 then
+                                l3 = "No driver  +" .. riders
+                            else
+                                l3 = "Empty"
+                            end
+                            out[#out + 1] = {
+                                model = m, pos = pos, dist = dist,
+                                text = l1 .. "\n" .. l2 .. "\n" .. l3,
+                                color = mine and COL_MINE or (busy and COL_BUSY or COL_FREE),
+                            }
+                        end
+                    end
+                end
+            end
+            return out
+        end
+
+        local function getSlot(idx)
+            local slot = pool[idx]
+            if slot then return slot end
+            local holder = Instance.new("Frame")
+            holder.Name = "CarSlot_" .. idx
+            holder.AnchorPoint = Vector2.new(0.5, 0.5)
+            holder.BackgroundTransparency = 1
+            holder.Size = UDim2.fromOffset(10, 10)
+            holder.Visible = false
+            holder.Parent = gui
+            local pip = Instance.new("Frame")
+            pip.AnchorPoint = Vector2.new(0.5, 0.5)
+            pip.Position = UDim2.fromScale(0.5, 0.5)
+            pip.Size = UDim2.fromOffset(6, 6)
+            pip.BorderSizePixel = 0
+            pip.Parent = holder
+            local pc = Instance.new("UICorner")
+            pc.CornerRadius = UDim.new(1, 0)
+            pc.Parent = pip
+            local tl = Instance.new("TextLabel")
+            tl.AnchorPoint = Vector2.new(0.5, 1)
+            tl.Position = UDim2.new(0.5, 0, 0.5, -6)
+            tl.Size = UDim2.fromOffset(240, 44)
+            tl.BackgroundTransparency = 1
+            tl.Font = Enum.Font.GothamBold
+            tl.TextSize = 11
+            tl.TextStrokeTransparency = 0.25
+            tl.TextStrokeColor3 = Color3.fromRGB(8, 10, 14)
+            tl.Parent = holder
+            slot = { holder = holder, pip = pip, tl = tl }
+            pool[idx] = slot
+            return slot
+        end
+
+        local function hideFrom(first)
+            for i = first, #pool do
+                local s = pool[i]
+                if s.holder.Visible then s.holder.Visible = false end
+            end
+        end
+
+        -- One Highlight per car, created once and only toggled afterwards (creating or re-adorning one costs
+        -- a frame spike). At most one is created per frame so switching Car Spy on never stalls.
+        local function applyHighlights(list)
+            table.clear(hlUsed)
+            local created = false
+            if CFG.CarSpyHL then
+                for i = 1, #list do
+                    local c = list[i]
+                    local hl = hlMap[c.model]
+                    if not (hl and hl.Parent) then
+                        hl = nil
+                        if not created then
+                            created = true
+                            hl = Instance.new("Highlight")
+                            hl.Name = "ZEX_CarHL"
+                            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            hl.FillTransparency = 0.6
+                            hl.OutlineTransparency = 0
+                            hl.FillColor = c.color
+                            hl.OutlineColor = c.color
+                            hl.Adornee = c.model
+                            hl.Parent = Workspace
+                            hlMap[c.model] = hl
+                        end
+                    end
+                    if hl then
+                        hlUsed[hl] = true
+                        if hl.FillColor ~= c.color then hl.FillColor = c.color; hl.OutlineColor = c.color end
+                        if not hl.Enabled then hl.Enabled = true end
+                    end
+                end
+            end
+            for model, hl in pairs(hlMap) do
+                if not (hl.Parent and model.Parent) then
+                    pcall(function() hl:Destroy() end)
+                    hlMap[model] = nil
+                elseif not hlUsed[hl] and hl.Enabled then
+                    hl.Enabled = false
+                end
+            end
+        end
+
+        local function step()
+            if not CFG.CarSpy then
+                if gui.Enabled then hideFrom(1); gui.Enabled = false end
+                if next(hlMap) then applyHighlights({}) end
+                return
+            end
+            local cam = currentCamera()
+            if not cam then hideFrom(1); return end
+            local list = collect(cam.CFrame.Position, os.clock())
+            applyHighlights(list)
+            if not CFG.CarSpyLabels then
+                if gui.Enabled then hideFrom(1); gui.Enabled = false end
+                return
+            end
+            if not gui.Enabled then gui.Enabled = true end
+            local shown = 0
+            for i = 1, #list do
+                local c = list[i]
+                local sp, on = cam:WorldToViewportPoint(c.pos + Vector3.new(0, 4, 0))
+                if on and sp.Z > 0.2 then
+                    shown = shown + 1
+                    local slot = getSlot(shown)
+                    slot.holder.Position = UDim2.fromOffset(math.floor(sp.X + 0.5), math.floor(sp.Y + 0.5))
+                    if slot.tl.Text ~= c.text then slot.tl.Text = c.text end
+                    if slot.tl.TextColor3 ~= c.color then slot.tl.TextColor3 = c.color end
+                    if slot.pip.BackgroundColor3 ~= c.color then slot.pip.BackgroundColor3 = c.color end
+                    if not slot.holder.Visible then slot.holder.Visible = true end
+                end
+            end
+            hideFrom(shown + 1)
+        end
+
+        GENV.__ZEX_CARSPY_CONN = RunService.RenderStepped:Connect(step)
+
+        local function destroy()
+            if GENV.__ZEX_CARSPY_CONN then pcall(function() GENV.__ZEX_CARSPY_CONN:Disconnect() end); GENV.__ZEX_CARSPY_CONN = nil end
+            pcall(function() gui:Destroy() end)
+            for model, hl in pairs(hlMap) do pcall(function() hl:Destroy() end); hlMap[model] = nil end
+        end
+
+        return {
+            destroy = destroy,
+            step = step,
+            dump = function() return collect(currentCamera().CFrame.Position, os.clock()) end,
+            slots = function() return pool end,
+            highlights = function() return hlMap end,
+        }
+    end)()
+    -- ---------- END CAR SPY ----------
+
+    local CarSpySec = Tabs.Visuals:AddLeftGroupbox("Car Spy")
+    CarSpySec:AddToggle("CarSpy", { Text = "Car Spy", Default = CFG.CarSpy, Tooltip = "Highlights every car and labels it with its owner, borrower, driver and passengers, speed and distance. Green = yours, orange = occupied, cyan = empty. Read-only: nothing is sent to the server.", Callback = function(v) CFG.CarSpy = v; cfgSave() end })
+    CarSpySec:AddToggle("CarSpyHL", { Text = "Car Highlight", Default = CFG.CarSpyHL, Callback = function(v) CFG.CarSpyHL = v; cfgSave() end })
+    CarSpySec:AddToggle("CarSpyLabels", { Text = "Car Labels", Default = CFG.CarSpyLabels, Callback = function(v) CFG.CarSpyLabels = v; cfgSave() end })
+    CarSpySec:AddToggle("CarSpyEmpty", { Text = "Show Empty Cars", Default = CFG.CarSpyEmpty, Callback = function(v) CFG.CarSpyEmpty = v; cfgSave() end })
+    CarSpySec:AddToggle("CarSpyOccupied", { Text = "Show Occupied Cars", Default = CFG.CarSpyOccupied, Callback = function(v) CFG.CarSpyOccupied = v; cfgSave() end })
+    CarSpySec:AddSlider("CarSpyDist", { Text = "Max Distance (0 = inf)", Default = CFG.CarSpyDist, Min = 0, Max = 3000, Rounding = 0, Callback = function(v) CFG.CarSpyDist = v; cfgSave() end })
+end
 
 -- ============================================================
 -- PLAYER TAB
@@ -8106,6 +8792,13 @@ VehSec:AddSlider("VehSpeedMult", { Text = "Car Speed x ", Default = CFG.VehSpeed
 VehSec:AddSlider("VehGrip", { Text = "Car Grip x", Default = CFG.VehGrip, Min = 1, Max = 8, Rounding = 1, Callback = function(v) CFG.VehGrip = v end })
 VehSec:AddToggle("VehFastReverse", { Text = "Fast Reverse", Default = CFG.VehFastReverse, Callback = function(v) CFG.VehFastReverse = v end })
 VehSec:AddToggle("VehSafeExit", { Text = "Safe Car Exit", Default = CFG.VehSafeExit, Callback = function(v) CFG.VehSafeExit = v end })
+if VEH.flyAvailable then
+    local VehFlySec = Tabs.Vehicles:AddRightGroupbox("Car Fly")
+    VehFlySec:AddToggle("VehFly", { Text = "Car Fly", Default = CFG.VehFly, Tooltip = "Inside a car: Space lifts off. In the air W/S fly toward/away from where the camera looks, A/D strafe, Space/Left Ctrl rise/sink, no key hovers. Control returns to the normal car once you land. Sustained flight is untested against the server checks, so the height cap is low by default.", Callback = function(v) CFG.VehFly = v; cfgSave(); if v then pcall(function() Library:Notify({ Title = "Car Fly", Description = "In a car: Space lifts off. In the air W/S/A/D fly where the camera looks.", Time = 4 }) end) end end })
+    VehFlySec:AddSlider("VehFlyMaxH", { Text = "Max Height (studs)", Default = CFG.VehFlyMaxH, Min = 5, Max = 80, Rounding = 0, Tooltip = "Height above the ground under the car where climbing stops.", Callback = function(v) CFG.VehFlyMaxH = v; cfgSave() end })
+    VehFlySec:AddSlider("VehFlyClimb", { Text = "Climb Speed", Default = CFG.VehFlyClimb, Min = 5, Max = 80, Rounding = 0, Callback = function(v) CFG.VehFlyClimb = v; cfgSave() end })
+    VehFlySec:AddSlider("VehFlySpeed", { Text = "Air Speed", Default = CFG.VehFlySpeed, Min = 10, Max = 160, Rounding = 0, Callback = function(v) CFG.VehFlySpeed = v; cfgSave() end })
+end
 VEH.hudLabel = VehSec:AddLabel({ Text = "Car: none", DoesWrap = true, Size = 13 })
 
 do
@@ -9917,6 +10610,12 @@ WhitelistSec:AddToggle("WhitelistOn", {
     Tooltip = "ESP, silent aim, aimbot and triggerbot ignore these names",
     Callback = function(v) CFG.WhitelistOn = v; cfgSave() end,
 })
+WhitelistSec:AddToggle("SkipParty", {
+    Text = "Skip party members",
+    Default = CFG.SkipParty,
+    Tooltip = "Anyone in your in-game party is never targeted by aimbot, silent aim, RAGE, auto shoot or triggerbot. ESP still shows them.",
+    Callback = function(v) CFG.SkipParty = v; cfgSave() end,
+})
 
 local WhitelistDropdown = WhitelistSec:AddDropdown("WhitelistPlayers", {
     Text = "Players in whitelist",
@@ -10045,23 +10744,67 @@ RageMain:AddToggle("RageEnabled", { Text = "Enabled", Default = CFG.RageEnabled,
 RageMain:AddSlider("RageFOV", { Text = "FOV (pixels)", Default = CFG.RageFOV, Min = 30, Max = 600, Rounding = 0, Tooltip = "Pixel radius from the screen centre at 1080p.", Callback = function(v) CFG.RageFOV = v; cfgSave() end })
 RageMain:AddToggle("RageCircle", { Text = "FOV Circle", Default = CFG.RageCircle, Callback = function(v) CFG.RageCircle = v; cfgSave() end })
 RageMain:AddSlider("RageMaxDist", { Text = "Max Distance", Default = CFG.RageMaxDist, Min = 10, Max = 1000, Rounding = 0, Tooltip = "Studs from your HumanoidRootPart to the target root.", Callback = function(v) CFG.RageMaxDist = v; cfgSave() end })
-RageMain:AddSlider("RageLead", { Text = "Lead Multiplier", Default = CFG.RageLead, Min = 0.5, Max = 2.5, Rounding = 2, Tooltip = "Scale on the vehicle prediction. 1.00 is the AIM-tab solver value; lower it when hits land in front of a fast car, raise it when they land behind.", Callback = function(v) CFG.RageLead = v; cfgSave() end })
-RageMain:AddToggle("RagePreferUp", { Text = "Standing Targets First", Default = CFG.RagePreferUp, Tooltip = "Knocked, arrested and surrendered targets sort after players still on their feet, same as the AIM-tab silent aim.", Callback = function(v) CFG.RagePreferUp = v; cfgSave() end })
-RageMain:AddToggle("RageMarker", { Text = "Target Marker", Default = CFG.RageMarker, Tooltip = "Corner brackets and head reticle on the RAGE target.", Callback = function(v) CFG.RageMarker = v; cfgSave() end })
-RageMain:AddToggle("RageVisible", { Text = "Visible Only", Default = CFG.RageVisible, Tooltip = "Camera ray must reach the head hitbox. Off = the packet is reported without a line-of-sight check.", Callback = function(v) CFG.RageVisible = v; cfgSave() end })
-RageMain:AddToggle("RageVehicleBypass", {
+
+local RageTargeting = Tabs.Rage:AddLeftGroupbox("Targeting")
+RageTargeting:AddToggle("RageVisible", { Text = "Visible Only", Default = CFG.RageVisible, Tooltip = "Camera ray must reach the head hitbox. Off = the packet is reported without a line-of-sight check.", Callback = function(v) CFG.RageVisible = v; cfgSave() end })
+RageTargeting:AddToggle("RageResolver", { Text = "Hidden Head Resolver", Default = CFG.RageResolver, Tooltip = "When the target head is buried in the floor or the body is rolled over, the shot goes to the nearest hitbox that is still above the floor instead of the head.", Callback = function(v) CFG.RageResolver = v; cfgSave() end })
+RageTargeting:AddToggle("RagePreferUp", { Text = "Standing Targets First", Default = CFG.RagePreferUp, Tooltip = "Knocked, arrested and surrendered targets sort after players still on their feet, same as the AIM-tab silent aim.", Callback = function(v) CFG.RagePreferUp = v; cfgSave() end })
+
+local RageAutoSec = Tabs.Rage:AddRightGroupbox("Auto Shoot")
+RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Tooltip = "Fires by itself, no right mouse and no aiming, at enemy players you can see. Roles come from Auto Shoot Roles in the Aim tab (empty = by your role). Downed players are skipped. Priority: on foot with a weapon, in a vehicle with a weapon, then unarmed; nearest first.", Callback = function(v) CFG.RageAuto = v; cfgSave() end })
+RageAutoSec:AddSlider("RageAutoDist", { Text = "Auto Shoot Distance", Default = CFG.RageAutoDist, Min = 10, Max = 1000, Rounding = 0, Tooltip = "Studs from you to the target.", Callback = function(v) CFG.RageAutoDist = v; cfgSave() end })
+
+local RageVehSec = Tabs.Rage:AddRightGroupbox("Vehicles")
+RageVehSec:AddSlider("RageLead", { Text = "Lead Multiplier", Default = CFG.RageLead, Min = 0.5, Max = 2.5, Rounding = 2, Tooltip = "Scale on the vehicle prediction. 1.00 is the AIM-tab solver value; lower it when hits land in front of a fast car, raise it when they land behind.", Callback = function(v) CFG.RageLead = v; cfgSave() end })
+RageVehSec:AddToggle("RageVehicleBypass", {
     Text = "Vehicle Hit Flag",
     Default = CFG.RageVehicleBypass,
     Tooltip = "Sends the seated-occupant flag on the shoot packet so the server resolves the reported head hitbox instead of the car bodywork. Turn off to compare hit rates.",
     Callback = function(v) CFG.RageVehicleBypass = v; cfgSave() end,
 })
-RageMain:AddSlider("RageVehicleLift", {
+RageVehSec:AddSlider("RageVehicleLift", {
     Text = "Vehicle Lift",
     Default = CFG.RageVehicleLift,
     Min = 0, Max = 3, Rounding = 2,
     Tooltip = "Studs added to the reported point on seated targets only. Raise it if hits consistently resolve into the car body just under the occupant.",
     Callback = function(v) CFG.RageVehicleLift = v; cfgSave() end,
 })
+
+local RageVisSec = Tabs.Rage:AddRightGroupbox("Visuals")
+RageVisSec:AddToggle("RageTargetHL", { Text = "Target Highlight", Default = CFG.TargetHL, Tooltip = "White silhouette on the target when visible, red when behind cover.", Callback = function(v) CFG.TargetHL = v; cfgSave() end })
+
+-- ============================================================
+-- TOGGLE KEYBINDS
+-- ============================================================
+-- One key flips the feature on and off. The key is stored in CFG.Keybinds so it survives a reload.
+CFG.Keybinds = type(CFG.Keybinds) == "table" and CFG.Keybinds or {}
+local function bindToggleKey(toggleId, pickerId, label)
+    pcall(function()
+        local tg = Toggles[toggleId]
+        if not tg or type(tg.AddKeyPicker) ~= "function" then return end
+        local saved = CFG.Keybinds[pickerId]
+        tg:AddKeyPicker(pickerId, {
+            Default = (type(saved) == "string" and saved ~= "") and saved or "None",
+            Mode = "Toggle",
+            SyncToggleState = true,
+            Text = label,
+            ChangedCallback = function(v)
+                local n = keyName(v)
+                CFG.Keybinds[pickerId] = (n ~= "" and n) or "None"
+                cfgSave()
+            end,
+        })
+    end)
+end
+bindToggleKey("NoClipPlayer", "NoClipToggleKey", "No Clip")
+bindToggleKey("FlyEnabled", "FlyToggleKey", "Fly")
+bindToggleKey("AimBotEnabled", "AimBotToggleKey", "Kill Aim")
+bindToggleKey("RageEnabled", "RageToggleKey", "RAGE")
+bindToggleKey("RageAuto", "RageAutoToggleKey", "RAGE Auto Shoot")
+bindToggleKey("SilentEnabled", "SilentToggleKey", "Silent Aim")
+bindToggleKey("EspEnabled", "EspToggleKey", "ESP")
+if VEH.flyAvailable then bindToggleKey("VehFly", "VehFlyToggleKey", "Car Fly") end
+bindToggleKey("CarSpy", "CarSpyToggleKey", "Car Spy")
 
 -- ============================================================
 -- SETTINGS TAB
