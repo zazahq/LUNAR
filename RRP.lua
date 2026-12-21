@@ -408,6 +408,9 @@ local CFG = {
     RageAutoDist    = 250,
     -- RAGE auto shoot, optional: only targets inside the RAGE FOV circle (screen centre)
     RageAutoFov     = false,
+    RageAutoNoSprint = true,
+    RageAutoStrict   = true,
+    RageAutoReload   = true,
     -- RAGE auto shoot targets by role. Everyone by default: on a server where every player is a
     -- Criminal, the old "enemy by my role" rule left the auto shoot with nobody to shoot.
     RageAutoRoles   = { "Criminal", "Police", "Civilian" },
@@ -4571,7 +4574,8 @@ AIMBOT.autoSprintFix = function()
     if not S or not S.armed then return end
     local ch = LocalPlayer.Character
     if not ch then return end
-    if ch:GetAttribute("RRSprint") == true then
+    if CFG.AutoShootSprintSpoof == true and ch:GetAttribute("RRSprint") == true then
+        -- Off by default: this only hides the sprint from the local client, the server still sees the run.
         ch:SetAttribute("RRSprint", false)
         S.sprintUntil = os.clock() + 0.25
         DIAG.autoSprint = (DIAG.autoSprint or 0) + 1
@@ -5699,7 +5703,7 @@ function RAGE.resolvePart(model, head)
     if CFG.RageResolver == false or not model or not head then return head, false end
     local root = model:FindFirstChild("HumanoidRootPart")
     if not root then return head, false end
-    RAGE.wallFilter({ model = model })
+    RAGE.wallFilter({ model = model, seatCar = TARGET.seatCar(model) })
     local floorHit = workspace:Raycast(root.Position, Vector3.new(0, -16, 0), RAGE_RAY)
     local floorY = floorHit and floorHit.Position.Y or nil
     local buried = floorY ~= nil and head.Position.Y < floorY + 0.15
@@ -6119,7 +6123,7 @@ function RAGE.fire(forced)
     local slot = LocalPlayer:GetAttribute("RRWeaponSlot") or 0
     local mag = tonumber(LocalPlayer:GetAttribute("RRMag_" .. slot))
     if mag and mag <= 0 then
-        if now >= RAGE.nextReload then
+        if now >= RAGE.nextReload and not RAGE.sprintLocked() then
             RAGE.nextReload = now + 2
             pcall(function() RAGE.combat:FireServer("reload") end)
         end
@@ -6335,6 +6339,14 @@ function RAGE.fire(forced)
         return
     end
 
+    -- Auto Shoot only: never ship a packet whose reported line runs through a wall or prop.
+    if forced and CFG.RageAutoStrict ~= false and RAGE.wallBlocked(pelletOrigin, sendPos, target) then
+        RAGE.stats.blocked = RAGE.stats.blocked + 1
+        RAGE.stats.last = "autowall"
+        RAGE.nextShot = now + 0.08
+        return
+    end
+
     RAGE.stats.target = target.plr.Name
     RAGE.stats.hitPart = sendPart
 
@@ -6367,7 +6379,65 @@ function RAGE.fire(forced)
     end
 end
 
+-- The game's own reload (CombatClient) returns while RRSprint is true or within 0.2 s of it
+-- ending, so a reload packet sent during a sprint never happens for a normal client.
+function RAGE.sprintLocked()
+    local c = LocalPlayer.Character
+    local now = os.clock()
+    if c and c:GetAttribute("RRSprint") == true then RAGE.sprintAt = now end
+    return RAGE.sprintAt ~= nil and now - RAGE.sprintAt < 0.3
+end
+
+-- Auto Reload: empty magazine of the equipped gun -> reload, with or without a target.
+function RAGE.autoReload()
+    RAGE.reloadWait = false
+    local c = LocalPlayer.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if not c or not h or h.Health <= 0 or not RAGE.combat then return end
+    if c:GetAttribute("RRReloading") == true or LocalPlayer:GetAttribute("RRGearBusy") then return end
+    local wid = c:GetAttribute("Weapon")
+    local wc = wid and WeaponConfig and WeaponConfig[wid]
+    if not wc or wc.kind ~= "gun" then return end
+    local slot = LocalPlayer:GetAttribute("RRWeaponSlot") or 0
+    local mag = tonumber(LocalPlayer:GetAttribute("RRMag_" .. slot))
+    local now = os.clock()
+    if mag and mag <= 0 and now >= RAGE.nextReload then
+        if RAGE.sprintLocked() then
+            -- ask the game's Animate to drop the sprint, reload once it has
+            RAGE.reloadWait = true
+            if c:GetAttribute("RRShotInput") ~= true then
+                c:SetAttribute("RRShotInput", true)
+                RAGE.shotInputSet = true
+            end
+            return
+        end
+        RAGE.nextReload = now + 2
+        pcall(function() RAGE.combat:FireServer("reload") end)
+    end
+end
+
+function RAGE.releaseShotInput()
+    if not RAGE.shotInputSet then return end
+    RAGE.shotInputSet = false
+    local c = LocalPlayer.Character
+    if c and c:GetAttribute("RRShotInput") == true then pcall(function() c:SetAttribute("RRShotInput", nil) end) end
+end
+
 function RAGE.step()
+    if RAGE.shotInputSet and not (CFG.RageEnabled and CFG.RageAuto and CFG.RageAutoNoSprint ~= false) then
+        RAGE.releaseShotInput()
+    end
+    if CFG.RageAuto and os.clock() - (RAGE.dbgAt or 0) > 1.5 then
+        RAGE.dbgAt = os.clock()
+        pcall(function()
+            local c = LocalPlayer.Character
+            local st, w = RAGE.stats or {}, RAGE.autoWhy or {}
+            print(("[ZEX-AUTO] rage=%s weapon=%s sprint=%s menu=%s last=%s sent=%s noTarget=%s miss=%s err=%s | seen=%s party=%s role=%s dist=%s fov=%s vis=%s"):format(
+                tostring(CFG.RageEnabled), tostring(c and c:GetAttribute("Weapon")), tostring(c and c:GetAttribute("RRSprint")),
+                tostring(TARGET.menuOpen()), tostring(st.last), tostring(st.sent), tostring(st.noTarget), tostring(st.miss), tostring(st.err),
+                tostring(w.seen), tostring(w.party), tostring(w.role), tostring(w.dist), tostring(w.fov), tostring(w.vis)))
+        end)
+    end
     if not CFG.RageEnabled then
         RAGE.setAimState(false)
         RAGE.faceRelease()
@@ -6387,15 +6457,39 @@ function RAGE.step()
     if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
         -- Keep the scan and the kinematics window warm while RMB is down. No
         -- rotation here: with the player seated the root is welded to the vehicle.
+        RAGE.releaseShotInput()
         RAGE.pick(false)
         RAGE.setAimState(true)
     elseif CFG.RageAuto then
         -- Auto shoot: no RMB and no aiming, the target comes from pickAuto.
+        if CFG.RageAutoReload ~= false then RAGE.autoReload() end
         forced = RAGE.pickAuto()
         RAGE.setAimState(forced ~= nil)
         if not forced then
+            if not RAGE.reloadWait then RAGE.releaseShotInput() end
             RAGE.faceRelease()
             return
+        end
+        -- Not-sprinting while shooting: RRShotInput is the flag the game's own
+        -- Animate reads to cancel sprint (it restarts the sprint cooldown), so
+        -- the character really drops to walk speed. Fire only once RRSprint is
+        -- off, plus a short margin for the cooldown frame.
+        if CFG.RageAutoNoSprint ~= false then
+            local sc = LocalPlayer.Character
+            if sc then
+                if sc:GetAttribute("RRShotInput") ~= true then
+                    sc:SetAttribute("RRShotInput", true)
+                    RAGE.shotInputSet = true
+                end
+                if sc:GetAttribute("RRSprint") == true then
+                    RAGE.sprintAt = os.clock()
+                end
+                if RAGE.sprintAt and os.clock() - RAGE.sprintAt < 0.12 then
+                    RAGE.stats.last = "sprint"
+                    RAGE.faceRelease()
+                    return
+                end
+            end
         end
         RAGE.cache, RAGE.cacheAt = forced, os.clock()
     else
@@ -8120,6 +8214,7 @@ Library:OnUnload(function()
         if (sg:IsA("ScreenGui") or sg:IsA("Folder")) and sg.Name == "ZEX_LOOT_ESP" then pcall(function() sg:Destroy() end) end
     end
     if GENV.__ZEX_LOOT and GENV.__ZEX_LOOT.state then GENV.__ZEX_LOOT.state.enabled = false end
+    if RAGE and RAGE.releaseShotInput then pcall(RAGE.releaseShotInput) end
     if FOV_CIRCLE then pcall(function() FOV_CIRCLE:Destroy() end); FOV_CIRCLE = nil end
     if AIM_CIRCLE then pcall(function() AIM_CIRCLE:Destroy() end); AIM_CIRCLE = nil end
     do local rf = FOV_STYLE.ragefov; if rf and rf.root then pcall(function() rf.root:Destroy() end) end; FOV_STYLE.ragefov = nil end
@@ -8302,7 +8397,7 @@ GunSec:AddToggle("NoRecoil", { Text = "No Recoil", Default = CFG.NoRecoil, Callb
 GunSec:AddToggle("NoCameraKick", { Text = "No Camera Shake", Default = CFG.NoCameraKick, Callback = function(v) CFG.NoCameraKick = v; cfgSave() end })
 GunSec:AddToggle("NoSpread", { Text = "No Spread", Default = CFG.NoSpread, Callback = function(v) CFG.NoSpread = v; cfgSave() end })
 GunSec:AddToggle("RapidFireEnabled", { Text = "Rapid Fire", Default = CFG.RapidFireEnabled, Callback = function(v) CFG.RapidFireEnabled = v; AIMBOT.rateApply(); cfgSave() end })
-GunSec:AddSlider("RapidMult", { Text = "Rapid Fire x", Default = CFG.RapidMult, Min = 1, Max = 4, Rounding = 0, Callback = function(v) CFG.RapidMult = math.clamp(v, 1, 4); AIMBOT.rateApply(); cfgSave() end })
+GunSec:AddSlider("RapidMult", { Text = "Rapid Fire x", Default = math.clamp(tonumber(CFG.RapidMult) or 2, 1, 4), Min = 1, Max = 4, Rounding = 0, Callback = function(v) CFG.RapidMult = math.clamp(v, 1, 4); AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddToggle("FullAutoGuns", { Text = "Full Auto All Guns", Default = CFG.FullAutoGuns, Callback = function(v) CFG.FullAutoGuns = v; AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddToggle("InstantReload", { Text = "Instant Reload", Default = CFG.InstantReload, Callback = function(v) CFG.InstantReload = v; AIMBOT.rateApply(); cfgSave() end })
 GunSec:AddToggle("InstantHit", { Text = "Instant Hit", Default = CFG.InstantHit, Tooltip = "Resolves Kill Aim pellets on the locked hitbox through car shells and props.", Callback = function(v) CFG.InstantHit = v; AIMBOT.rateApply(); cfgSave() end })
@@ -10780,6 +10875,9 @@ RageTargeting:AddToggle("RagePreferUp", { Text = "Standing Targets First", Defau
 local RageAutoSec = Tabs.Rage:AddRightGroupbox("Auto Shoot")
 RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Tooltip = "Fires by itself, no right mouse and no aiming, at players you can see whose role is ticked in Auto Shoot Targets. Party members and whitelisted players are skipped, and so are downed players. Priority: on foot with a weapon, in a vehicle with a weapon, then unarmed; nearest first.", Callback = function(v) CFG.RageAuto = v; cfgSave() end })
 RageAutoSec:AddDropdown("RageAutoRoles", { Text = "Auto Shoot Targets", Values = { "Criminal", "Police", "Civilian" }, Multi = true, Default = CFG.RageAutoRoles, Tooltip = "Roles the Auto Shoot may fire at. Nothing ticked = it never fires. Everyone is ticked by default.", Callback = roleListCallback("RageAutoRoles") })
+RageAutoSec:AddToggle("RageAutoNoSprint", { Text = "Stop Sprint While Shooting", Default = CFG.RageAutoNoSprint, Tooltip = "While Auto Shoot has a target it cancels your sprint the way the game itself does (shot input), and fires once you are no longer sprinting. You walk, you do not sprint-shoot.", Callback = function(v) CFG.RageAutoNoSprint = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoStrict", { Text = "Only Shoot When Clear", Default = CFG.RageAutoStrict, Tooltip = "Auto Shoot only fires when the line from the reported shot origin to the target has no wall or prop in it, so no bullets are wasted on hidden targets.", Callback = function(v) CFG.RageAutoStrict = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoReload", { Text = "Auto Reload", Default = CFG.RageAutoReload, Tooltip = "Reloads by itself when the magazine of the equipped gun is empty while Auto Shoot is on.", Callback = function(v) CFG.RageAutoReload = v; cfgSave() end })
 RageAutoSec:AddToggle("RageAutoFov", { Text = "Use FOV", Default = CFG.RageAutoFov, Tooltip = "Off: shoots any enemy within Auto Shoot Distance. On: only enemies inside the RAGE FOV circle (centre of the screen), using the same FOV (pixels) slider.", Callback = function(v) CFG.RageAutoFov = v; cfgSave() end })
 RageAutoSec:AddSlider("RageAutoDist", { Text = "Auto Shoot Distance", Default = CFG.RageAutoDist, Min = 10, Max = 1000, Rounding = 0, Tooltip = "Studs from you to the target.", Callback = function(v) CFG.RageAutoDist = v; cfgSave() end })
 
