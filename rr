@@ -1,0 +1,904 @@
+--[[
+    LUNAR | Loot World (PlaceId 79696372128307) | Potassium / Luau
+    UI: LUNAR-UI (Library + ThemeManager + SaveManager)
+
+    Datos de juego usados (leidos del cliente, no inventados):
+      Remotes.Fire  -> FireServer({ s, t, seed, o, d })     d = Ballistics.spreadDirection(base, rad(State.Spread), seed)
+      Remotes.Aim   -> FireServer(Vector2(pitch, yaw))      pitch = asin(dir.Y), yaw = atan2(-dir.X, -dir.Z) % 2pi
+      GameConfig.Net: MaxAimDeviation 30 (grados), OriginTolerance 7, HitboxInflate 0.34
+      Knockout.Finishable = false -> un jugador con atributo Downed no recibe dano de bala
+      Roles: Character:GetAttribute("Criminal") / Player:GetAttribute("Cop") o Team "Police"
+]]
+
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+------------------------------------------------------------
+-- SERVICIOS Y LIMPIEZA DE VERSIONES ANTERIORES
+------------------------------------------------------------
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local PhysicsService = game:GetService("PhysicsService")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local lp = Players.LocalPlayer
+local genv = (getgenv and getgenv()) or _G
+
+if genv.__LootCleanup then pcall(genv.__LootCleanup); genv.__LootCleanup = nil end
+
+-- scripts de prueba anteriores (silent v2/v3, ESP, circulo)
+if genv.__SilentCfg then genv.__SilentCfg.enabled = false end
+if genv.__SilentConn then pcall(function() genv.__SilentConn:Disconnect() end); genv.__SilentConn = nil end
+if genv.__HitConns then for _, c in ipairs(genv.__HitConns) do pcall(function() c:Disconnect() end) end; genv.__HitConns = nil end
+if genv.__FovRing then pcall(function() genv.__FovRing.conn:Disconnect(); genv.__FovRing.gui:Destroy() end); genv.__FovRing = nil end
+if genv.__Esp and genv.__Esp.stop then pcall(genv.__Esp.stop); genv.__Esp = nil end
+do
+    local pg0 = lp:FindFirstChild("PlayerGui")
+    if pg0 then
+        for _, n in ipairs({ "LunarOverlay", "EspFolder", "SilentFovGui", "AimFovGui" }) do
+            local o = pg0:FindFirstChild(n)
+            if o then pcall(function() o:Destroy() end) end
+        end
+    end
+end
+
+------------------------------------------------------------
+-- MODULOS DEL JUEGO (validados antes de usar)
+------------------------------------------------------------
+local EXPECTED_PLACE = 79696372128307
+local ok_b, Ballistics = pcall(require, RS.Shared.Ballistics)
+local ok_r, ShotRay = pcall(require, RS.Shared.ShotRay)
+local ok_s, State = pcall(require, lp.PlayerScripts.Controllers.State)
+local ok_c, CameraMod = pcall(require, lp.PlayerScripts.Controllers.Camera)
+local AimRemote = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("Aim")
+local FireRemoteName = "Fire"
+
+local game_ready = ok_b and ok_r and ok_s
+    and type(Ballistics) == "table" and type(Ballistics.spreadDirection) == "function"
+    and type(ShotRay) == "table" and type(ShotRay.cast) == "function"
+    and type(State) == "table" and AimRemote ~= nil
+
+------------------------------------------------------------
+-- HELPERS PUROS
+------------------------------------------------------------
+local COS_MAX_DEV = math.cos(math.rad(28)) -- margen bajo MaxAimDeviation (30)
+
+local function finite_vec(v)
+    return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
+end
+
+local function role_of(p)
+    if (p.Team and p.Team.Name == "Police") or p:GetAttribute("Cop") == true then return "Police" end
+    local c = p.Character
+    if c and c:GetAttribute("Criminal") == true then return "Criminal" end
+    return "Civilian"
+end
+
+local ROLE_LABEL = { Criminal = "Criminals", Police = "Police", Civilian = "Civilians" }
+
+local function is_downed(c)
+    if c:GetAttribute("Downed") == true or c:GetAttribute("KnockDeathAt") ~= nil
+        or c:GetAttribute("RecoverAt") ~= nil or c:GetAttribute("BeingRevivedAt") ~= nil then
+        return true
+    end
+    local k = c:GetAttribute("RRKnockedUntil")
+    return type(k) == "number" and k > workspace:GetServerTimeNow()
+end
+
+local function dir_to_pitch_yaw(dir)
+    return math.asin(math.clamp(dir.Y, -1, 1)), math.atan2(-dir.X, -dir.Z) % (2 * math.pi)
+end
+
+local PART_ORDER = {
+    Head = { "Head", "UpperTorso", "HumanoidRootPart", "LowerTorso" },
+    UpperTorso = { "UpperTorso", "Head", "HumanoidRootPart", "LowerTorso" },
+    HumanoidRootPart = { "HumanoidRootPart", "UpperTorso", "Head", "LowerTorso" },
+}
+
+------------------------------------------------------------
+-- WINDOW + TABS
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Rod Raid",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    ShowMobileButtons = true,
+    Snow = true,
+    SnowCount = 24,
+})
+
+local Tabs = {
+    Combat   = Window:AddTab("Combat", "crosshair"),
+    Visual   = Window:AddTab("Visual", "eye"),
+    Vehicle  = Window:AddTab("Vehicle", "car"),
+    Settings = Window:AddTab("Settings", "settings"),
+}
+
+------------------------------------------------------------
+-- COMBAT TAB
+------------------------------------------------------------
+local SilentBox = Tabs.Combat:AddLeftGroupbox("Silent Aim")
+
+SilentBox:AddToggle("SilentAim", { Text = "Silent Aim", Default = false })
+    :AddKeyPicker("SilentKey", { Default = "None", Mode = "Toggle", Text = "Silent Aim", SyncToggleState = true })
+
+SilentBox:AddToggle("ShowFOV", { Text = "Show FOV", Default = true })
+    :AddColorPicker("FOVColor", { Default = Color3.fromRGB(80, 255, 120), Title = "FOV Color" })
+
+SilentBox:AddSlider("FOVSize", { Text = "FOV Size", Default = 220, Min = 40, Max = 600, Rounding = 0, Suffix = "px" })
+SilentBox:AddSlider("MaxDistance", { Text = "Max Distance", Default = 500, Min = 50, Max = 1600, Rounding = 0, Suffix = " st" })
+
+SilentBox:AddDropdown("HitPart", {
+    Text = "Hit Part",
+    Values = { "Head", "UpperTorso", "HumanoidRootPart" },
+    Default = 1,
+    Multi = false,
+})
+
+SilentBox:AddToggle("StickyTarget", { Text = "Lock Single Target", Default = true })
+SilentBox:AddToggle("FallbackPart", { Text = "Fallback Body Part", Default = true })
+SilentBox:AddToggle("WallCheck", { Text = "Wall Check", Default = true })
+SilentBox:AddToggle("IgnoreDowned", { Text = "Skip Downed", Default = true })
+SilentBox:AddToggle("AimSync", { Text = "Aim Sync", Default = true })
+SilentBox:AddToggle("LogShots", { Text = "Log Shots", Default = false })
+
+local TargetBox = Tabs.Combat:AddRightGroupbox("Targets")
+TargetBox:AddDropdown("TargetRoles", {
+    Text = "Target Roles",
+    Values = { "Criminals", "Police", "Civilians" },
+    Default = { "Criminals", "Police", "Civilians" },
+    Multi = true,
+})
+
+local WeaponBox = Tabs.Combat:AddRightGroupbox("Weapon")
+WeaponBox:AddToggle("NoSpray", { Text = "No Spray", Default = false })
+WeaponBox:AddToggle("NoRecoil", { Text = "No Recoil", Default = false })
+WeaponBox:AddToggle("RapidFire", { Text = "Rapid Fire", Default = false })
+WeaponBox:AddSlider("FireRate", { Text = "Fire Rate", Default = 125, Min = 100, Max = 200, Rounding = 0, Suffix = "%" })
+
+------------------------------------------------------------
+-- VEHICLE TAB
+------------------------------------------------------------
+local DriveBox = Tabs.Vehicle:AddLeftGroupbox("Drive")
+DriveBox:AddToggle("VehEnabled", { Text = "Vehicle Mods", Default = false })
+DriveBox:AddSlider("VehAccel", { Text = "Acceleration", Default = 100, Min = 100, Max = 500, Rounding = 0, Suffix = "%" })
+DriveBox:AddSlider("VehTopSpeed", { Text = "Top Speed", Default = 100, Min = 100, Max = 400, Rounding = 0, Suffix = "%" })
+DriveBox:AddSlider("VehBrake", { Text = "Brake Force", Default = 100, Min = 100, Max = 400, Rounding = 0, Suffix = "%" })
+
+local ReverseBox = Tabs.Vehicle:AddRightGroupbox("Reverse")
+ReverseBox:AddSlider("VehRevAccel", { Text = "Reverse Acceleration", Default = 100, Min = 100, Max = 500, Rounding = 0, Suffix = "%" })
+ReverseBox:AddSlider("VehRevSpeed", { Text = "Reverse Top Speed", Default = 100, Min = 100, Max = 400, Rounding = 0, Suffix = "%" })
+
+local EngineBox = Tabs.Vehicle:AddRightGroupbox("Engine")
+EngineBox:AddSlider("VehShift", { Text = "Shift Speed", Default = 100, Min = 100, Max = 500, Rounding = 0, Suffix = "%" })
+EngineBox:AddSlider("VehStart", { Text = "Engine Start", Default = 100, Min = 100, Max = 1000, Rounding = 0, Suffix = "%" })
+
+------------------------------------------------------------
+-- VISUAL TAB
+------------------------------------------------------------
+local EspBox = Tabs.Visual:AddLeftGroupbox("ESP")
+
+EspBox:AddToggle("EspEnabled", { Text = "ESP", Default = false })
+    :AddKeyPicker("EspKey", { Default = "None", Mode = "Toggle", Text = "ESP", SyncToggleState = true })
+EspBox:AddToggle("EspBox", { Text = "Box", Default = true })
+EspBox:AddToggle("EspFilled", { Text = "Filled Box", Default = false })
+EspBox:AddSlider("EspFillAlpha", { Text = "Fill Transparency", Default = 0.8, Min = 0, Max = 1, Rounding = 2 })
+EspBox:AddToggle("EspNames", { Text = "Names", Default = true })
+EspBox:AddToggle("EspDistance", { Text = "Distance", Default = true })
+EspBox:AddToggle("EspHealth", { Text = "Health Bar", Default = true })
+EspBox:AddToggle("EspHighlight", { Text = "Highlight", Default = false })
+EspBox:AddSlider("EspMaxDistance", { Text = "ESP Distance", Default = 1500, Min = 100, Max = 5000, Rounding = 0, Suffix = " st" })
+
+local RoleBox = Tabs.Visual:AddRightGroupbox("Roles")
+RoleBox:AddDropdown("EspRoles", {
+    Text = "Show Roles",
+    Values = { "Criminals", "Police", "Civilians" },
+    Default = { "Criminals", "Police", "Civilians" },
+    Multi = true,
+})
+RoleBox:AddLabel("Criminal"):AddColorPicker("ColorCriminal", { Default = Color3.fromRGB(255, 70, 70), Title = "Criminal" })
+RoleBox:AddLabel("Police"):AddColorPicker("ColorPolice", { Default = Color3.fromRGB(70, 130, 255), Title = "Police" })
+RoleBox:AddLabel("Civilian"):AddColorPicker("ColorCivilian", { Default = Color3.fromRGB(235, 235, 235), Title = "Civilian" })
+
+local function role_color(role)
+    local o = Options["Color" .. role]
+    return o and o.Value or Color3.new(1, 1, 1)
+end
+
+local function role_selected(dropdown_idx, role)
+    local o = Options[dropdown_idx]
+    return o and o.Value and o.Value[ROLE_LABEL[role]] == true
+end
+
+------------------------------------------------------------
+-- SETTINGS TAB
+------------------------------------------------------------
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then Library.KeybindFrame.Visible = Value end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value) Library.ShowCustomCursor = Value end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then Window:SetAlwaysOnTop(Value) end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Snow Background",
+    Default = true,
+    Callback = function(Value)
+        if Window.SetSnowEnabled then Window:SetSnowEnabled(Value) end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value) Library:SetNotifySide(Value) end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then Window:SetCornerRadius(Value) end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function() Library:Unload() end,
+})
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- SILENT AIM: seleccion de objetivo
+------------------------------------------------------------
+local alive = true
+local conns = {}
+local pg = lp:WaitForChild("PlayerGui")
+
+local bullet_params = RaycastParams.new()
+bullet_params.FilterType = Enum.RaycastFilterType.Exclude
+bullet_params.IgnoreWater = true
+
+local function refresh_bullet_params()
+    local f = {}
+    if lp.Character then f[#f + 1] = lp.Character end
+    local fx = workspace:FindFirstChild("ClientFx")
+    if fx then f[#f + 1] = fx end
+    bullet_params.FilterDescendantsInstances = f
+    local ok, reg = pcall(function() return PhysicsService:IsCollisionGroupRegistered("TPSBullet") end)
+    if ok and reg then bullet_params.CollisionGroup = "TPSBullet" end
+end
+
+-- usa el mismo ShotRay que el arma: devuelve true si el primer impacto es el propio personaje
+local function line_clear(origin, pos, char)
+    local v = pos - origin
+    local dist = v.Magnitude
+    if dist < 0.01 then return false end
+    local hit = ShotRay.cast(origin, v.Unit * (dist + 2.5), bullet_params)
+    return hit ~= nil and hit.Instance:IsDescendantOf(char)
+end
+
+local lock = { player = nil, t = 0 }
+
+-- el cursor: si el mouse esta libre se usa su posicion, si esta bloqueado al centro (3ra persona) el centro de pantalla
+local function aim_center(vs)
+    if UIS.MouseBehavior == Enum.MouseBehavior.Default then
+        return UIS:GetMouseLocation() - GuiService:GetGuiInset()
+    end
+    return Vector2.new(vs.X / 2, vs.Y / 2)
+end
+
+-- mejor parte alcanzable de un jugador; devuelve parte y distancia en pantalla al cursor
+local function best_part(p, origin, cam, center, ctx, check_fov)
+    local c = p.Character
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    if not role_selected("TargetRoles", role_of(p)) then return nil end
+    if ctx.skip_down and is_downed(c) then return nil end
+    local root = c:FindFirstChild("HumanoidRootPart")
+    if not root or not finite_vec(root.Position) or (root.Position - origin).Magnitude > ctx.max_dist then return nil end
+    local ref = c:FindFirstChild(ctx.order[1]) or root
+    local sp, on = cam:WorldToViewportPoint(ref.Position)
+    if not on or sp.Z <= 0 then return nil end
+    local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+    if check_fov and d > ctx.fov then return nil end
+    for _, name in ipairs(ctx.order) do
+        local part = c:FindFirstChild(name)
+        if part and finite_vec(part.Position) then
+            local dir = part.Position - origin
+            if dir.Magnitude > 0.01 and dir.Unit:Dot(ctx.look) >= COS_MAX_DEV
+                and (not ctx.use_wall or line_clear(origin, part.Position, c)) then
+                return part, d
+            end
+        end
+        if not ctx.use_fallback then break end
+    end
+    return nil
+end
+
+local function pick_target(origin)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    refresh_bullet_params()
+
+    local ctx = {
+        fov = Options.FOVSize.Value,
+        max_dist = Options.MaxDistance.Value,
+        order = PART_ORDER[Options.HitPart.Value] or PART_ORDER.Head,
+        use_fallback = Toggles.FallbackPart.Value,
+        use_wall = Toggles.WallCheck.Value,
+        skip_down = Toggles.IgnoreDowned.Value,
+        look = cam.CFrame.LookVector,
+    }
+    local center = aim_center(cam.ViewportSize)
+
+    -- objetivo fijo: se mantiene el mismo jugador hasta que muera, se pierda o pasen 2.5 s sin disparar
+    if Toggles.StickyTarget.Value then
+        if lock.player and lock.player.Parent and os.clock() - lock.t < 2.5 then
+            local part = best_part(lock.player, origin, cam, center, ctx, false)
+            if part then
+                lock.t = os.clock()
+                return part
+            end
+        end
+    end
+    lock.player = nil
+
+    local best, best_p, best_d = nil, nil, ctx.fov
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then
+            local part, d = best_part(p, origin, cam, center, ctx, true)
+            if part and d < best_d then best, best_p, best_d = part, p, d end
+        end
+    end
+    -- si apuntas a alguien caido (para rematarlo) mas cerca del cursor que el objetivo vivo, el disparo sale normal
+    if best and ctx.skip_down then
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c = p ~= lp and p.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            if hum and root and hum.Health > 0 and is_downed(c) then
+                local sp, on = cam:WorldToViewportPoint(root.Position)
+                if on and sp.Z > 0 and (Vector2.new(sp.X, sp.Y) - center).Magnitude < math.min(best_d, 120) then
+                    return nil
+                end
+            end
+        end
+    end
+    if best then
+        lock.player, lock.t = best_p, os.clock()
+    end
+    return best
+end
+
+------------------------------------------------------------
+-- SILENT AIM: hook de Remotes.Fire
+------------------------------------------------------------
+local stats = { redirects = 0, hits = 0 }
+local spoofed_at = nil -- momento del ultimo Aim falso enviado
+
+-- el servidor compara cada disparo con el ultimo Aim recibido (MaxAimDeviation 30 grados):
+-- si queda un Aim falso activo, un disparo normal hacia otro lado se rechaza, asi que se restablece el real
+local function send_real_aim()
+    spoofed_at = nil
+    if type(State.Pitch) == "number" and type(State.Yaw) == "number" then
+        AimRemote:FireServer(Vector2.new(State.Pitch, State.Yaw % (2 * math.pi)))
+    end
+end
+
+-- devuelve una copia del disparo redirigida, o nil si no hay objetivo
+local function redirect_shot(shot)
+    local part = pick_target(shot.o)
+    if not part then return nil end
+    local dir = part.Position - shot.o
+    if dir.Magnitude <= 0.001 then return nil end
+    dir = dir.Unit
+    local spread = 0
+    if not Toggles.NoSpray.Value and type(State.Spread) == "number" and State.Spread == State.Spread then
+        spread = State.Spread
+    end
+    local ok, newd = pcall(Ballistics.spreadDirection, dir, math.rad(spread), shot.seed)
+    if not (ok and typeof(newd) == "Vector3" and finite_vec(newd)) then return nil end
+    if Toggles.AimSync.Value then
+        local pitch, yaw = dir_to_pitch_yaw(dir)
+        AimRemote:FireServer(Vector2.new(pitch, yaw))
+        spoofed_at = os.clock()
+    end
+    local copy = table.clone(shot)
+    copy.d = newd
+    stats.redirects += 1
+    if Toggles.LogShots.Value then
+        print("[LUNAR] redirect", part.Parent.Name, part.Name, "spread", spread)
+    end
+    return copy
+end
+
+if game_ready and hookmetamethod and getnamecallmethod and setnamecallmethod and checkcaller and newcclosure then
+    local old
+    old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        if alive and getnamecallmethod() == "FireServer" and not checkcaller()
+            and typeof(self) == "Instance" and self.Name == FireRemoteName
+            and self.Parent and self.Parent.Name == "Remotes" then
+            local args = table.pack(...)
+            local shot = args[1]
+            if type(shot) == "table" and typeof(shot.o) == "Vector3" and typeof(shot.d) == "Vector3"
+                and type(shot.seed) == "number" and finite_vec(shot.o) then
+                local new_shot = nil
+                if Toggles.SilentAim and Toggles.SilentAim.Value then
+                    local ok, res = pcall(redirect_shot, shot)
+                    if ok then
+                        new_shot = res
+                    elseif Toggles.LogShots.Value then
+                        warn("[LUNAR] hook error:", res)
+                    end
+                end
+                if new_shot then
+                    args[1] = new_shot
+                elseif spoofed_at then
+                    pcall(send_real_aim)
+                end
+            end
+            -- las llamadas con ":" de arriba (WorldToViewportPoint, FindFirstChild...) pisan el namecall activo:
+            -- sin restaurarlo, el original se ejecuta con otro metodo y rompe el disparo
+            setnamecallmethod("FireServer")
+            -- el disparo siempre sale, aunque falle algo de lo anterior
+            return old(self, table.unpack(args, 1, args.n))
+        end
+        return old(self, ...)
+    end))
+end
+
+if game_ready then
+    local hc = RS.Remotes:FindFirstChild("HitConfirm")
+    if hc then
+        conns[#conns + 1] = hc.OnClientEvent:Connect(function(kind)
+            stats.hits += 1
+            if Toggles.LogShots.Value then
+                print("[LUNAR] HitConfirm kind", tostring(kind), "hits", stats.hits, "redirects", stats.redirects)
+            end
+        end)
+    end
+end
+
+-- el cliente solo reenvia su Aim real cuando mueves la camara; pasado un momento sin disparar se restablece
+if game_ready then
+    conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+        if spoofed_at and os.clock() - spoofed_at > 0.3 then
+            pcall(send_real_aim)
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- NO SPRAY / NO RECOIL
+------------------------------------------------------------
+local orig_add_recoil, orig_kick
+if ok_c and type(CameraMod) == "table" then
+    orig_add_recoil, orig_kick = CameraMod.addRecoil, CameraMod.kick
+    if type(orig_add_recoil) == "function" then
+        CameraMod.addRecoil = function(...)
+            if alive and Toggles.NoRecoil and Toggles.NoRecoil.Value then return end
+            return orig_add_recoil(...)
+        end
+    end
+    if type(orig_kick) == "function" then
+        CameraMod.kick = function(...)
+            if alive and Toggles.NoRecoil and Toggles.NoRecoil.Value then return end
+            return orig_kick(...)
+        end
+    end
+end
+
+-- el arma recalcula State.Spread en "TPSWeapon" (Camera + 2); lo anulamos justo despues
+if ok_s then
+    RunService:BindToRenderStep("LunarNoSpray", Enum.RenderPriority.Camera.Value + 3, function()
+        if alive and Toggles.NoSpray and Toggles.NoSpray.Value then
+            State.Spread = 0
+            State.PelletSpread = 0
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- OVERLAY: circulo FOV + ESP (ScreenGui en PlayerGui)
+------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "LunarOverlay"
+gui.IgnoreGuiInset = true
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 2147483646
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = pg
+
+local ring = Instance.new("Frame")
+ring.AnchorPoint = Vector2.new(0.5, 0.5)
+ring.Position = UDim2.fromScale(0.5, 0.5)
+ring.BackgroundTransparency = 1
+ring.Visible = false
+ring.Parent = gui
+Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+local ring_stroke = Instance.new("UIStroke")
+ring_stroke.Thickness = 2
+ring_stroke.Parent = ring
+
+local items = {}
+
+local function make_label(parent, size)
+    local t = Instance.new("TextLabel")
+    t.BackgroundTransparency = 1
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = size
+    t.TextStrokeTransparency = 0.35
+    t.Parent = parent
+    return t
+end
+
+local function build_item(p)
+    local it = {}
+    it.box = Instance.new("Frame")
+    it.box.BackgroundTransparency = 1
+    it.box.BorderSizePixel = 0
+    it.box.Visible = false
+    it.box.Parent = gui
+    it.stroke = Instance.new("UIStroke")
+    it.stroke.Thickness = 1.5
+    it.stroke.Parent = it.box
+    it.fill = Instance.new("Frame")
+    it.fill.Size = UDim2.fromScale(1, 1)
+    it.fill.BorderSizePixel = 0
+    it.fill.Visible = false
+    it.fill.Parent = it.box
+    it.name = make_label(gui, 13)
+    it.name.AnchorPoint = Vector2.new(0.5, 1)
+    it.name.Size = UDim2.fromOffset(200, 16)
+    it.info = make_label(gui, 12)
+    it.info.AnchorPoint = Vector2.new(0.5, 0)
+    it.info.Size = UDim2.fromOffset(200, 14)
+    it.hp_bg = Instance.new("Frame")
+    it.hp_bg.BackgroundColor3 = Color3.new(0, 0, 0)
+    it.hp_bg.BackgroundTransparency = 0.35
+    it.hp_bg.BorderSizePixel = 0
+    it.hp_bg.Parent = gui
+    it.hp_fill = Instance.new("Frame")
+    it.hp_fill.AnchorPoint = Vector2.new(0, 1)
+    it.hp_fill.Position = UDim2.fromScale(0, 1)
+    it.hp_fill.BorderSizePixel = 0
+    it.hp_fill.Parent = it.hp_bg
+    it.hl = Instance.new("Highlight")
+    it.hl.FillTransparency = 0.6
+    it.hl.OutlineColor = Color3.new(1, 1, 1)
+    it.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    it.hl.Enabled = false
+    it.hl.Parent = gui
+    items[p] = it
+    return it
+end
+
+local function hide_item(it)
+    it.box.Visible = false
+    it.name.Visible = false
+    it.info.Visible = false
+    it.hp_bg.Visible = false
+    it.hl.Enabled = false
+end
+
+local function destroy_item(p)
+    local it = items[p]
+    if not it then return end
+    for _, k in ipairs({ "box", "name", "info", "hp_bg", "hl" }) do
+        pcall(function() it[k]:Destroy() end)
+    end
+    items[p] = nil
+end
+
+local function char_screen_rect(cam, c)
+    local cf, size = c:GetBoundingBox()
+    local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
+    for ix = -1, 1, 2 do
+        for iy = -1, 1, 2 do
+            for iz = -1, 1, 2 do
+                local wp = cf:PointToWorldSpace(Vector3.new(size.X / 2 * ix, size.Y / 2 * iy, size.Z / 2 * iz))
+                local sp = cam:WorldToViewportPoint(wp)
+                if sp.Z <= 0 then return nil end
+                if sp.X < minx then minx = sp.X end
+                if sp.Y < miny then miny = sp.Y end
+                if sp.X > maxx then maxx = sp.X end
+                if sp.Y > maxy then maxy = sp.Y end
+            end
+        end
+    end
+    if maxx - minx < 2 or maxy - miny < 2 then return nil end
+    return minx, miny, maxx, maxy
+end
+
+conns[#conns + 1] = RunService.RenderStepped:Connect(function()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vs = cam.ViewportSize
+
+    -- circulo FOV
+    local show_ring = Toggles.ShowFOV.Value and Toggles.SilentAim.Value
+    ring.Visible = show_ring
+    if show_ring then
+        local r = Options.FOVSize.Value
+        ring.Size = UDim2.fromOffset(r * 2, r * 2)
+        local rc = aim_center(vs)
+        ring.Position = UDim2.fromOffset(rc.X, rc.Y)
+        ring_stroke.Color = Options.FOVColor.Value
+    end
+
+    -- ESP
+    local esp_on = Toggles.EspEnabled.Value
+    local my_root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    local max_d = Options.EspMaxDistance.Value
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= lp then
+            local it = items[p] or build_item(p)
+            local c = p.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            local role = role_of(p)
+            if esp_on and hum and root and hum.Health > 0 and role_selected("EspRoles", role)
+                and (not my_root or (root.Position - my_root.Position).Magnitude <= max_d) then
+                local col = role_color(role)
+                local x0, y0, x1, y1 = char_screen_rect(cam, c)
+                if x0 then
+                    local w, h = x1 - x0, y1 - y0
+                    it.box.Position = UDim2.fromOffset(x0, y0)
+                    it.box.Size = UDim2.fromOffset(w, h)
+                    it.box.Visible = Toggles.EspBox.Value or Toggles.EspFilled.Value
+                    it.stroke.Enabled = Toggles.EspBox.Value
+                    it.stroke.Color = col
+                    it.fill.Visible = Toggles.EspFilled.Value
+                    it.fill.BackgroundColor3 = col
+                    it.fill.BackgroundTransparency = Options.EspFillAlpha.Value
+
+                    it.name.Visible = Toggles.EspNames.Value
+                    it.name.Position = UDim2.fromOffset(x0 + w / 2, y0 - 2)
+                    it.name.Text = p.Name
+                    it.name.TextColor3 = col
+
+                    local dist = my_root and math.floor((root.Position - my_root.Position).Magnitude) or 0
+                    it.info.Visible = Toggles.EspDistance.Value
+                    it.info.Position = UDim2.fromOffset(x0 + w / 2, y1 + 2)
+                    it.info.Text = string.format("[%dm]", dist)
+                    it.info.TextColor3 = col
+
+                    it.hp_bg.Visible = Toggles.EspHealth.Value
+                    it.hp_bg.Position = UDim2.fromOffset(x0 - 6, y0)
+                    it.hp_bg.Size = UDim2.fromOffset(3, h)
+                    local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                    it.hp_fill.Size = UDim2.fromScale(1, frac)
+                    it.hp_fill.BackgroundColor3 = Color3.fromRGB(255 * (1 - frac), 255 * frac, 60)
+                else
+                    it.box.Visible = false
+                    it.name.Visible = false
+                    it.info.Visible = false
+                    it.hp_bg.Visible = false
+                end
+                it.hl.Adornee = c
+                it.hl.FillColor = col
+                it.hl.Enabled = Toggles.EspHighlight.Value
+            else
+                hide_item(it)
+            end
+        end
+    end
+    for p in pairs(items) do
+        if not p.Parent then destroy_item(p) end
+    end
+end)
+
+------------------------------------------------------------
+-- RAPID FIRE: escala FireInterval del arma equipada (el servidor limita con Net.FireRateTolerance = 0.78)
+------------------------------------------------------------
+local weapon_orig = setmetatable({}, { __mode = "k" })
+local current_weapon = nil
+
+local function restore_weapon(w)
+    local o = w and weapon_orig[w]
+    if o then
+        pcall(function()
+            w.FireInterval = o.fi
+            if o.bi then w.BurstInterval = o.bi end
+        end)
+    end
+end
+
+if ok_s then
+    conns[#conns + 1] = RunService.RenderStepped:Connect(function()
+        local w = State.Weapon
+        if w ~= current_weapon then
+            restore_weapon(current_weapon)
+            current_weapon = w
+        end
+        if type(w) == "table" and type(w.FireInterval) == "number" then
+            local o = weapon_orig[w]
+            if not o then
+                o = { fi = w.FireInterval, bi = (type(w.BurstInterval) == "number") and w.BurstInterval or nil }
+                weapon_orig[w] = o
+            end
+            local mult = Toggles.RapidFire.Value and (Options.FireRate.Value / 100) or 1
+            pcall(function()
+                w.FireInterval = o.fi / mult
+                if o.bi then w.BurstInterval = o.bi / mult end
+            end)
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- VEHICLE: escala los valores de CarConfig que lee CarSim en cada tick
+------------------------------------------------------------
+local ok_cc, CarConfig = pcall(function() return require(RS.RobRunMovement.CarConfig) end)
+local veh_orig = setmetatable({}, { __mode = "k" }) -- tabla -> { campo = valor original }
+
+-- { grupo, campo, slider, direccion }  direccion 1 = multiplica, -1 = divide (duraciones)
+local VEH_FIELDS = {
+    { "Handling", "ForwardMaxVelocity", "VehTopSpeed", 1 },
+    { "Handling", "BackwardMaxVelocity", "VehRevSpeed", 1 },
+    { "Transmission", "DriveForceAcceleration", "VehAccel", 1 },
+    { "Transmission", "ReverseDriveForceAcceleration", "VehRevAccel", 1 },
+    { "Transmission", "BrakeForceAcceleration", "VehBrake", 1 },
+    { "Transmission", "GearShiftCooldown", "VehShift", -1 },
+    { "Transmission", "GearShiftDuration", "VehShift", -1 },
+    { "Engine", "StartDuration", "VehStart", -1 },
+}
+
+local function veh_apply()
+    if not (ok_cc and type(CarConfig) == "table" and type(CarConfig.Cars) == "table") then return end
+    local on = Toggles.VehEnabled.Value
+    for _, car in pairs(CarConfig.Cars) do
+        if type(car) == "table" then
+            for _, f in ipairs(VEH_FIELDS) do
+                local group = car[f[1]]
+                if type(group) == "table" and type(group[f[2]]) == "number" then
+                    local rec = veh_orig[group]
+                    if not rec then rec = {}; veh_orig[group] = rec end
+                    if rec[f[2]] == nil then rec[f[2]] = group[f[2]] end
+                    local mult = on and (Options[f[3]].Value / 100) or 1
+                    local value = (f[4] == 1) and (rec[f[2]] * mult) or (rec[f[2]] / mult)
+                    pcall(function() group[f[2]] = value end)
+                end
+            end
+        end
+    end
+end
+
+local function veh_restore()
+    for group, rec in pairs(veh_orig) do
+        for k, v in pairs(rec) do pcall(function() group[k] = v end) end
+    end
+end
+
+Toggles.VehEnabled:OnChanged(veh_apply)
+for _, id in ipairs({ "VehAccel", "VehTopSpeed", "VehBrake", "VehRevAccel", "VehRevSpeed", "VehShift", "VehStart" }) do
+    Options[id]:OnChanged(veh_apply)
+end
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/LootWorld")
+
+SaveManager:BuildConfigSection(Tabs.Settings)
+ThemeManager:ApplyToTab(Tabs.Settings)
+SaveManager:LoadAutoloadConfig()
+veh_apply()
+
+------------------------------------------------------------
+-- UNLOAD
+------------------------------------------------------------
+local function cleanup()
+    alive = false
+    pcall(function() RunService:UnbindFromRenderStep("LunarNoSpray") end)
+    restore_weapon(current_weapon)
+    veh_restore()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    for p in pairs(items) do destroy_item(p) end
+    pcall(function() gui:Destroy() end)
+    if ok_c and type(CameraMod) == "table" then
+        if orig_add_recoil then CameraMod.addRecoil = orig_add_recoil end
+        if orig_kick then CameraMod.kick = orig_kick end
+    end
+end
+genv.__LootCleanup = cleanup
+
+Library:OnUnload(function()
+    cleanup()
+    print("[LUNAR] Unloaded")
+end)
+
+if game.PlaceId ~= EXPECTED_PLACE then
+    Library:Notify({ Title = "LUNAR", Description = "PlaceId distinto al esperado", Type = "Warning", Time = 5 })
+end
+if not game_ready then
+    Library:Notify({ Title = "LUNAR", Description = "Modulos del juego no encontrados: silent aim desactivado", Type = "Error", Time = 6 })
+elseif not (hookmetamethod and getnamecallmethod and setnamecallmethod and checkcaller and newcclosure) then
+    Library:Notify({ Title = "LUNAR", Description = "El ejecutor no soporta hooks: silent aim desactivado", Type = "Error", Time = 6 })
+else
+    Library:Notify({ Title = "LUNAR", Description = "Loot World cargado", Type = "Success", Time = 4 })
+end
+
+print("[LUNAR] Loot World loaded", "game_ready", game_ready)
