@@ -436,8 +436,10 @@ local CFG = {
     Keybinds        = {},
 }
 
+do
 local CFG_DEFAULTS = {}
 for k, v in pairs(CFG) do CFG_DEFAULTS[k] = v end
+end
 
 local CONFIG_FILE = "zexhub_robrush_config.lua"
 
@@ -490,6 +492,7 @@ local function cfgSave()
 end
 ((getgenv and getgenv()) or _G).__ZEX_CFG_SAVE = cfgSave
 
+do
 local function cfgLoad()
     if not (readfile and isfile) then return end
     local okExists, exists = pcall(isfile, CONFIG_FILE)
@@ -760,6 +763,7 @@ local function cfgLoad()
 end
 
 cfgLoad()
+end
 
 if CFG.SilentEnabled then CFG.AimBotEnabled = false end
 if isfile and not isfile(CONFIG_FILE) then cfgSave() end
@@ -835,9 +839,11 @@ local AIM_PARTS = {
     fallback = { "RRHitHead", "Hitbox_Chest", "Hitbox_Legs", "Head", "HumanoidRootPart" },
 }
 local AIM_PART_ORDER = { "Head", "Chest", "Legs", "Neck", "Closest" }
+do
 local function aimPartDefault(v)
     for i, k in ipairs(AIM_PART_ORDER) do if k == v then return i end end
     return 1
+end
 end
 
 local RIG_CACHE = setmetatable({}, { __mode = "k" })
@@ -1424,6 +1430,7 @@ GENV.__ZEX_TARGET = TARGET
 -- ============================================================
 local VIS = { cache = {}, budget = 0, interval = 0.15, perFrame = 12 }
 
+do
 local function visSample(char)
     local root = char:FindFirstChild("HumanoidRootPart")
         or char:FindFirstChild("Torso")
@@ -1442,6 +1449,7 @@ function TARGET.cachedSee(plr, char)
     if not ok then visible = true end
     VIS.cache[plr] = { visible = visible == true, at = now }
     return visible == true
+end
 end
 
 -- ============================================================
@@ -1599,6 +1607,7 @@ local function aimbotKeyDown()
     return st.toggled == true
 end
 
+do
 local function resolveAimKey(value)
     if typeof(value) == "EnumItem" then return value end
     local name = keyName(value)
@@ -1609,6 +1618,7 @@ local function resolveAimKey(value)
     local ok2, btn = pcall(function() return Enum.UserInputType[name] end)
     if ok2 and btn then return btn end
     return Enum.KeyCode.Q
+end
 end
 
 GENV.__ZEX_KEYS = KEY_DOWN
@@ -4374,6 +4384,7 @@ local function aimbotStopFire()
     end
 end
 
+do
 local function aimbotRelease()
     aimbotStopFire()
     AIMBOT.target, AIMBOT.part, AIMBOT.char = nil, nil, nil
@@ -4508,6 +4519,7 @@ pcall(function()
     RunService:UnbindFromRenderStep("ZEX_AIMBOT_STEP")
     RunService:BindToRenderStep("ZEX_AIMBOT_STEP", Enum.RenderPriority.Camera.Value + 5, aimbotStep)
 end)
+end
 
 -- ============================================================
 -- TRIGGERBOT
@@ -4568,6 +4580,7 @@ end
 -- silent aim uses, with auto=true (role enemy, standing, distance gate).
 AIMBOT.auto = { armed = false, held = false, wasKey = false, target = nil, targetName = nil, sprintUntil = 0 }
 
+do
 local function saClick(down)
     local vp = viewport()
     local ok = pcall(function()
@@ -4631,6 +4644,7 @@ AIMBOT.autoStep = function()
         DIAG.auto = 4
         AIMBOT.autoRelease()
     end
+end
 end
 
 -- fire() drops every shot while RRSprint is true, and Animate re-stamps that
@@ -5387,6 +5401,7 @@ RAGE.cast = ORIGINAL_CAST or (GunFeel and GunFeel.castPellet) or nil
 -- Server hit feedback. Combat sends ("hit", victim, weapon, position, kind,
 -- shooter, damage, headshot, killed, confirmed). kind == "car" means the shot
 -- stopped on the bodywork; head/body confirm the occupant was reached.
+do
 local RAGE_HITS = GENV.__ZEX_RAGE_HITS
 if type(RAGE_HITS) ~= "table" then
     RAGE_HITS = { hits = 0, head = 0, body = 0, car = 0, kills = 0, last = "" }
@@ -5411,12 +5426,14 @@ if not GENV.__ZEX_RAGE_HIT_HOOK and RAGE.combat and RAGE.combat.OnClientEvent th
         if killed == true then RAGE_HITS.kills = RAGE_HITS.kills + 1 end
     end)
 end
+end
 
 
 -- Server shot echo. Every accepted shoot packet comes back as ("shot",
 -- shooterName, ...). A packet the server rejects (origin outside its sphere or
 -- embedded in geometry) leaves no echo. track the last echo so fire() can
 -- rotate away from a rejected vantage instead of retrying it forever.
+do
 local RAGE_ECHO = GENV.__ZEX_RAGE_ECHO
 if type(RAGE_ECHO) ~= "table" then
     RAGE_ECHO = { at = 0 }
@@ -5434,6 +5451,7 @@ if not GENV.__ZEX_RAGE_ECHO_HOOK and RAGE.combat and RAGE.combat.OnClientEvent t
             RAGE_ECHO.at = os.clock()
         end
     end)
+end
 end
 
 
@@ -5653,6 +5671,7 @@ function RAGE.cameraClear(model, point, fromPos)
     return hit.Instance == model or hit.Instance:IsDescendantOf(model)
 end
 
+do
 local RAGE_RAY = RaycastParams.new()
 
 -- Only large solid geometry counts as a wall. Parking meters, poles, signs and
@@ -6138,6 +6157,7 @@ function RAGE.findWallOrigin(target, point, origin, range, radius, part)
         end
     end
     return nil
+end
 end
 
 -- Hitboxes worth reporting through cover, head first. RRHitHead is the only
@@ -7304,6 +7324,7 @@ function HIT.setVolume(v)
     for i = 1, #HIT.sounds do HIT.sounds[i].Volume = v end
 end
 
+do
 local function hitEnsureMarker()
     if HIT.marker then return HIT.marker end
     local parent = espGui(); local m = {}
@@ -7344,6 +7365,7 @@ function HIT.step(dt)
     elseif ov and ov.Visible then ov.Visible = false end
     if HIT.pendingSound then HIT.pendingSound = false; HIT.playSound() end
     DIAG.hitAt = HIT.at > 0 and os.clock() - HIT.at or nil; DIAG.hitPlayer = HIT.player and HIT.player.Name or nil
+end
 end
 
 function HIT.preview() HIT.at = os.clock(); HIT.pendingSound = true end
@@ -7575,6 +7597,7 @@ local BULLET = { live = {}, pool = {}, glowPool = {}, max = 48, color = nil, rat
 GENV.__ZEX_BULLET = BULLET
 
 local TRACER_GUI = nil
+do
 local function tracerGui()
     if TRACER_GUI and TRACER_GUI.Parent then return TRACER_GUI end
     local parent = uiParent()
@@ -7628,6 +7651,7 @@ task.spawn(function()
         BULLET.glowPool[#BULLET.glowPool + 1] = f
     end
 end)
+end
 
 local function bulletFrame()
     local f = table.remove(BULLET.pool)
@@ -7657,6 +7681,7 @@ end
 local function finite(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
 end
+do
 local function finiteVec(v)
     return typeof(v) == "Vector3" and finite(v.X) and finite(v.Y) and finite(v.Z)
 end
@@ -7710,6 +7735,7 @@ bulletEmit = function(spec, dir, hit)
             DIAG.emitErr = tostring(err) .. "\n" .. debug.traceback("", 2)
         end
     end
+end
 end
 GENV.__ZEX_TRACER_EMIT = bulletEmit
 
@@ -8842,6 +8868,7 @@ end)
 -- ============================================================
 -- MAIN RENDER LOOP (OPTIMIZED - SINGLE RUN.Stepped)
 -- ============================================================
+do
 local ESP_WAS_ON = false
 local ESP_SCRUB_AT = 0
 local ESP_RENDER_CONN = RunService.RenderStepped:Connect(function(dt)
@@ -8980,6 +9007,7 @@ Library:OnUnload(function()
     if POTATO.on then potatoRestore() end
     print("[Zex Hub] Unloaded cleanly")
 end)
+end
 
 -- ============================================================
 -- UI TABS
@@ -11641,6 +11669,7 @@ RageMain:AddToggle("RageEnabled", { Text = "Enabled", Default = CFG.RageEnabled,
 RageMain:AddSlider("RageFOV", { Text = "FOV (pixels)", Default = CFG.RageFOV, Min = 30, Max = 600, Rounding = 0, Callback = function(v) CFG.RageFOV = v; cfgSave() end })
 RageMain:AddToggle("RageCircle", { Text = "FOV Circle", Default = CFG.RageCircle, Callback = function(v) CFG.RageCircle = v; cfgSave() end })
 RageMain:AddSlider("RageMaxDist", { Text = "Max Distance", Default = CFG.RageMaxDist, Min = 10, Max = 1000, Rounding = 0, Callback = function(v) CFG.RageMaxDist = v; cfgSave() end })
+RageMain:AddToggle("RageTargetHL", { Text = "Target Highlight", Default = CFG.TargetHL, Callback = function(v) CFG.TargetHL = v; cfgSave() end })
 
 local RageTargeting = Tabs.Rage:AddLeftGroupbox("Targeting")
 RageTargeting:AddToggle("RageVisible", { Text = "Visible Only", Default = CFG.RageVisible, Callback = function(v) CFG.RageVisible = v; cfgSave() end })
@@ -11653,18 +11682,7 @@ RageTargeting:AddToggle("RageResolver", { Text = "Hidden Head Resolver", Default
 RageTargeting:AddToggle("RagePreferUp", { Text = "Standing Targets First", Default = CFG.RagePreferUp, Callback = function(v) CFG.RagePreferUp = v; cfgSave() end })
 RageTargeting:AddToggle("RagePredict", { Text = "Movement Prediction", Default = CFG.RagePredict, Callback = function(v) CFG.RagePredict = v; cfgSave() end })
 
-local RageAutoSec = Tabs.Rage:AddRightGroupbox("Auto Shoot")
-RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Callback = function(v) CFG.RageAuto = v; cfgSave() end })
-RageAutoSec:AddDropdown("RageAutoRoles", { Text = "Auto Shoot Targets", Values = { "Criminal", "Police", "Civilian" }, Multi = true, Default = CFG.RageAutoRoles, Callback = roleListCallback("RageAutoRoles") })
-RageAutoSec:AddToggle("RageAutoNoSprint", { Text = "Stop Sprint While Shooting", Default = CFG.RageAutoNoSprint, Callback = function(v) CFG.RageAutoNoSprint = v; cfgSave() end })
-RageAutoSec:AddToggle("RageAutoStrict", { Text = "Only Shoot When Clear", Default = CFG.RageAutoStrict, Callback = function(v) CFG.RageAutoStrict = v; cfgSave() end })
-RageAutoSec:AddToggle("RageAutoReload", { Text = "Auto Reload", Default = CFG.RageAutoReload, Callback = function(v) CFG.RageAutoReload = v; cfgSave() end })
-RageAutoSec:AddToggle("RageAutoFov", { Text = "Use FOV", Default = CFG.RageAutoFov, Callback = function(v) CFG.RageAutoFov = v; cfgSave() end })
-RageAutoSec:AddSlider("RageAutoDist", { Text = "Auto Shoot Distance", Default = CFG.RageAutoDist, Min = 10, Max = 1000, Rounding = 0, Callback = function(v) CFG.RageAutoDist = v; cfgSave() end })
-RageAutoSec:AddSlider("RageRapidScale", { Text = "Rapid Fire Pace (x stock delay)", Default = math.clamp(tonumber(CFG.RageRapidScale) or 0.92, 0.3, 1), Min = 0.3, Max = 1, Rounding = 2, Callback = function(v) CFG.RageRapidScale = v; cfgSave() end })
-RageAutoSec:AddToggle("RageAutoDowned", { Text = "Shoot Downed Players", Default = CFG.RageAutoDowned, Callback = function(v) CFG.RageAutoDowned = v; cfgSave() end })
-
-local RageVehSec = Tabs.Rage:AddRightGroupbox("Vehicles")
+local RageVehSec = Tabs.Rage:AddLeftGroupbox("Vehicles")
 RageVehSec:AddSlider("RageLead", { Text = "Lead Multiplier", Default = CFG.RageLead, Min = 0.5, Max = 2.5, Rounding = 2, Callback = function(v) CFG.RageLead = v; cfgSave() end })
 RageVehSec:AddToggle("RageVehicleBypass", {
     Text = "Vehicle Hit Flag",
@@ -11678,8 +11696,16 @@ RageVehSec:AddSlider("RageVehicleLift", {
     Callback = function(v) CFG.RageVehicleLift = v; cfgSave() end,
 })
 
-local RageVisSec = Tabs.Rage:AddRightGroupbox("Visuals")
-RageVisSec:AddToggle("RageTargetHL", { Text = "Target Highlight", Default = CFG.TargetHL, Callback = function(v) CFG.TargetHL = v; cfgSave() end })
+local RageAutoSec = Tabs.Rage:AddRightGroupbox("Auto Shoot")
+RageAutoSec:AddToggle("RageAuto", { Text = "Auto Shoot", Default = CFG.RageAuto, Callback = function(v) CFG.RageAuto = v; cfgSave() end })
+RageAutoSec:AddDropdown("RageAutoRoles", { Text = "Auto Shoot Targets", Values = { "Criminal", "Police", "Civilian" }, Multi = true, Default = CFG.RageAutoRoles, Callback = roleListCallback("RageAutoRoles") })
+RageAutoSec:AddToggle("RageAutoFov", { Text = "Use FOV", Default = CFG.RageAutoFov, Callback = function(v) CFG.RageAutoFov = v; cfgSave() end })
+RageAutoSec:AddSlider("RageAutoDist", { Text = "Auto Shoot Distance", Default = CFG.RageAutoDist, Min = 10, Max = 1000, Rounding = 0, Callback = function(v) CFG.RageAutoDist = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoDowned", { Text = "Shoot Downed Players", Default = CFG.RageAutoDowned, Callback = function(v) CFG.RageAutoDowned = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoNoSprint", { Text = "Stop Sprint", Default = CFG.RageAutoNoSprint, Callback = function(v) CFG.RageAutoNoSprint = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoStrict", { Text = "Only Shoot When Clear", Default = CFG.RageAutoStrict, Callback = function(v) CFG.RageAutoStrict = v; cfgSave() end })
+RageAutoSec:AddToggle("RageAutoReload", { Text = "Auto Reload", Default = CFG.RageAutoReload, Callback = function(v) CFG.RageAutoReload = v; cfgSave() end })
+RageAutoSec:AddSlider("RageRapidScale", { Text = "Rapid Fire Pace", Default = math.clamp(tonumber(CFG.RageRapidScale) or 0.92, 0.3, 1), Min = 0.3, Max = 1, Rounding = 2, Callback = function(v) CFG.RageRapidScale = v; cfgSave() end })
 
 -- Camera / Screen Field of View: lives in Rage because a wider camera shows
 -- targets behind cover and around corners before Shoot Through Walls shifts
@@ -11843,4 +11869,3 @@ end)
 
 end
 __ZEX_BUILD_UI()
-
