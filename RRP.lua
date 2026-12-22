@@ -5820,9 +5820,9 @@ RAGE.visCache = RAGE.visCache or setmetatable({}, { __mode = "k" })
 -- repeated for every walled-off player, so it is held longer the further the player is. Close players
 -- stay at 0.05 s so someone stepping out of cover is still picked up at once.
 function RAGE.visTtl(entry, row)
-    if entry.visible then return 0.1 end
+    if entry.visible then return 0.06 end
     local d = row.dist or 0
-    if d < 60 then return 0.05 end
+    if d < 60 then return 0.03 end
     if d < 150 then return 0.12 end
     if d < 300 then return 0.3 end
     return 0.5
@@ -5897,7 +5897,7 @@ RAGE.AUTO_RESCAN = 0.03
 -- A target fire() could not shoot (wall on the barrel line, out of range) is skipped for a
 -- moment so the next candidate gets the shots instead of the auto shoot stalling on one row.
 RAGE.autoSkip = RAGE.autoSkip or setmetatable({}, { __mode = "k" })
-RAGE.AUTO_SKIP_SECS = 0.15
+RAGE.AUTO_SKIP_SECS = 0.1
 -- Planner searches (shotFeasible) allowed per scan; the rest wait for the next 0.05 s scan.
 RAGE.AUTO_HEAVY_MAX = 3
 -- Per-target shot history. sentAt: last packet that went out. failN: consecutive attempts that could not
@@ -5933,16 +5933,18 @@ function RAGE.autoSkipTarget(row, secs)
     RAGE.autoAt = 0
     RAGE.cache = nil
 end
-RAGE.AUTO_RESCAN_HELD = 0.12
+RAGE.AUTO_RESCAN_HELD = 0.07
 -- Nothing usable last scan (everyone far, behind walls, out of range): scanning again 30 ms later only
 -- repeats the same raycasts for every player in the server, which is what made crowded lobbies lag.
-RAGE.AUTO_RESCAN_EMPTY = 0.06
+RAGE.AUTO_RESCAN_EMPTY = 0.03
+RAGE.AUTO_RESCAN_FAR = 0.08 -- nobody within AUTO_NEAR studs: nothing to react to yet
+RAGE.AUTO_NEAR = 160
 function RAGE.pickAuto()
     local now = os.clock()
     -- While a target is held and still valid, a full player scan every 30 ms is wasted work on every
     -- frame of the burst; re-evaluate the pick a little slower. Losing the target (skip, death, cover)
     -- zeroes autoAt and rescans at once.
-    if now - RAGE.autoAt < (RAGE.autoRow and RAGE.AUTO_RESCAN_HELD or (RAGE.autoEmpty and RAGE.AUTO_RESCAN_EMPTY or RAGE.AUTO_RESCAN)) then
+    if now - RAGE.autoAt < (RAGE.autoRow and RAGE.AUTO_RESCAN_HELD or (RAGE.autoEmpty and (RAGE.autoNear and RAGE.AUTO_RESCAN_EMPTY or RAGE.AUTO_RESCAN_FAR) or RAGE.AUTO_RESCAN)) then
         local r = RAGE.autoRow
         local skipUntil = r and RAGE.autoSkip[r.model]
         if r and r.model.Parent and r.hum.Health > 0
@@ -6071,6 +6073,10 @@ function RAGE.pickAuto()
     end
     RAGE.autoRow = best
     RAGE.autoEmpty = (best == nil)
+    RAGE.autoNear = false
+    for i = 1, #cands do
+        if cands[i].dist <= RAGE.AUTO_NEAR then RAGE.autoNear = true break end
+    end
     return best
 end
 
