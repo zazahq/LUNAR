@@ -43,7 +43,7 @@ local LocalPlayer = Players.LocalPlayer
 ------------------------------------------------------------
 local Window = Library:CreateWindow({
     Title = "LUNAR",
-    Subtitle = "Guild Wars",
+    Subtitle = "Guild Wars · Premium",
     Footer = "discord.gg/uQ3KsKdW6r",
     Icon = 73449116961640,
     NotifySide = "Right",
