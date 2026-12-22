@@ -383,6 +383,8 @@ local CFG = {
     VehGrip         = 1,
     VehFastReverse  = false,
     VehSafeExit     = true,
+    AutoExecute     = true,
+    AutoExecuteInit = false,
     VehFly          = false,
     VehFlySpeed     = 120,
     VehFlyNoclip    = true,
@@ -9325,6 +9327,7 @@ local Tabs = {
     Vehicles = Window:AddTab("Vehicles", "car"),
     World = Window:AddTab("World", "globe"),
     Extra = Window:AddTab("Extra", "zap"),
+    AutoExec = Window:AddTab("Auto Execute", "zap"),
     Whitelist = Window:AddTab("Whitelist", "shield"),
     Settings = Window:AddTab("Settings", "settings"),
 }
@@ -12142,6 +12145,43 @@ if VEH.flyAvailable then bindToggleKey("VehFly", "VehFlyToggleKey", "Car Fly") e
 bindToggleKey("CarSpy", "CarSpyToggleKey", "Car Spy")
 
 -- ============================================================
+-- AUTO EXECUTE TAB: re-run the script after a teleport (new place / new server)
+-- ============================================================
+do
+    local AUTO_EXEC_SRC = 'loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/95b5f4086d323b9677949529b71fa3e962e66ab387386b31663d217c1eda4bac/download"))()'
+    local queueFn = (type(queue_on_teleport) == "function" and queue_on_teleport)
+        or (type(queueonteleport) == "function" and queueonteleport)
+        or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+        or nil
+    -- queue_on_teleport only lives for the next teleport of this session, and the re-run script queues itself
+    -- again from the saved setting, so it keeps following the player across places. One queue per execution.
+    local function queueNow()
+        if not queueFn then return false end
+        if GENV.__ZEX_AUTOEXEC_QUEUED then return true end
+        local ok = pcall(queueFn, AUTO_EXEC_SRC)
+        if ok then GENV.__ZEX_AUTOEXEC_QUEUED = true end
+        return ok
+    end
+    local AutoSec = Tabs.AutoExec:AddLeftGroupbox("Auto Execute")
+    AutoSec:AddToggle("AutoExecute", { Text = "Auto Execute", Default = CFG.AutoExecute ~= false, Callback = function(v)
+        CFG.AutoExecute = v
+        cfgSave()
+        if v then
+            local ok = queueNow()
+            pcall(function()
+                Library:Notify({ Title = "Auto Execute", Description = ok and "The script will run again when you change place." or "Your executor has no queue_on_teleport.", Time = 4 })
+            end)
+        else
+            GENV.__ZEX_AUTOEXEC_QUEUED = nil
+        end
+    end })
+    AutoSec:AddLabel({ Text = queueFn and "Runs the script again after every place change while this is on." or "Not supported: this executor has no queue_on_teleport.", DoesWrap = true })
+    if CFG.AutoExecute ~= false then queueNow() end
+    -- note: an already queued run cannot be cancelled by turning the toggle off; it only stops following
+    -- the player from the next session on.
+end
+
+-- ============================================================
 -- SETTINGS TAB
 -- ============================================================
 local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
@@ -12181,6 +12221,15 @@ SaveManager:LoadAutoloadConfig()
 do
     local mig = GENV.__ZEX_CFG_MIG
     local migVer = mig and tonumber(mig.ver) or nil
+    -- Auto Execute ships ON: a config saved while it still defaulted to off is switched on once, then the
+    -- player's own choice is kept.
+    if CFG.AutoExecuteInit ~= true then
+        CFG.AutoExecuteInit = true
+        CFG.AutoExecute = true
+        local ae = Toggles.AutoExecute
+        if ae and ae.Value ~= true then ae:SetValue(true) end
+        cfgSave()
+    end
     if migVer and migVer < 19 then
         local rv = Toggles.RageVisible
         if rv and rv.Value ~= true then rv:SetValue(true) end
