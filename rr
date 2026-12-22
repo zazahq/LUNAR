@@ -120,7 +120,7 @@ local PART_ORDER = {
 ------------------------------------------------------------
 local Window = Library:CreateWindow({
     Title = "LUNAR",
-    Subtitle = "Rod Raid",
+    Subtitle = "Rob Raid",
     Footer = "discord.gg/uQ3KsKdW6r",
     Icon = 73449116961640,
     NotifySide = "Right",
@@ -171,7 +171,6 @@ SilentBox:AddToggle("FallbackPart", { Text = "Fallback Body Part", Default = tru
 SilentBox:AddToggle("WallCheck", { Text = "Wall Check", Default = true })
 SilentBox:AddToggle("IgnoreDowned", { Text = "Skip Downed", Default = true })
 SilentBox:AddToggle("AimSync", { Text = "Aim Sync", Default = true })
-SilentBox:AddToggle("LogShots", { Text = "Log Shots", Default = false })
 
 local TargetBox = Tabs.Combat:AddRightGroupbox("Targets")
 TargetBox:AddDropdown("TargetRoles", {
@@ -478,9 +477,6 @@ local function redirect_shot(shot)
     local copy = table.clone(shot)
     copy.d = newd
     stats.redirects += 1
-    if Toggles.LogShots.Value then
-        print("[LUNAR] redirect", part.Parent.Name, part.Name, "spread", spread)
-    end
     return copy
 end
 
@@ -497,11 +493,7 @@ if game_ready and hookmetamethod and getnamecallmethod and setnamecallmethod and
                 local new_shot = nil
                 if Toggles.SilentAim and Toggles.SilentAim.Value then
                     local ok, res = pcall(redirect_shot, shot)
-                    if ok then
-                        new_shot = res
-                    elseif Toggles.LogShots.Value then
-                        warn("[LUNAR] hook error:", res)
-                    end
+                    if ok then new_shot = res end
                 end
                 if new_shot then
                     args[1] = new_shot
@@ -524,9 +516,6 @@ if game_ready then
     if hc then
         conns[#conns + 1] = hc.OnClientEvent:Connect(function(kind)
             stats.hits += 1
-            if Toggles.LogShots.Value then
-                print("[LUNAR] HitConfirm kind", tostring(kind), "hits", stats.hits, "redirects", stats.redirects)
-            end
         end)
     end
 end
