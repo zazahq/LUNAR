@@ -148,6 +148,7 @@ local CFG = {
     AvatarSkin = "Tung Tung Tung Sahur",
     AvatarSkinOn = false,
     AvatarFit = 1,
+    AvatarSize = 1,
 
     -- Kill Aim / Aimbot (Mouse / Camera Hybrid)
     AimBotEnabled   = false,
@@ -5502,7 +5503,7 @@ function RAGE.pick(forceFresh)
     local cam = currentCamera()
     if not cam then return nil end
     local now = os.clock()
-    if not forceFresh and RAGE.cache and now - RAGE.cacheAt < 0.035 then return RAGE.cache end
+    if not forceFresh and RAGE.cache and now - RAGE.cacheAt < 0.016 then return RAGE.cache end
 
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -5797,7 +5798,7 @@ RAGE.visCache = RAGE.visCache or setmetatable({}, { __mode = "k" })
 function RAGE.visible(row, cam)
     local now = os.clock()
     local entry = RAGE.visCache[row.model]
-    if entry and now - entry.at < 0.12 then return entry.visible end
+    if entry and now - entry.at < (entry.visible and 0.1 or 0.03) then return entry.visible end
     -- Overhead View raises the camera for the player's eyes; the shot itself is computed from the
     -- game's own camera and the barrel, so visibility is judged from there. A raised camera "saw" players
     -- the barrel could not reach, and the picked target then never got a shot.
@@ -5823,11 +5824,11 @@ end
 -- visible, inside RageAutoDist. Tiers, best first: on foot with a weapon, in a vehicle with a weapon,
 -- on foot unarmed, in a vehicle unarmed. Nearest to me wins inside a tier.
 RAGE.autoRow, RAGE.autoAt = nil, 0
-RAGE.AUTO_RESCAN = 0.05
+RAGE.AUTO_RESCAN = 0.016
 -- A target fire() could not shoot (wall on the barrel line, out of range) is skipped for a
 -- moment so the next candidate gets the shots instead of the auto shoot stalling on one row.
 RAGE.autoSkip = RAGE.autoSkip or setmetatable({}, { __mode = "k" })
-RAGE.AUTO_SKIP_SECS = 0.35
+RAGE.AUTO_SKIP_SECS = 0.15
 -- Planner searches (shotFeasible) allowed per scan; the rest wait for the next 0.05 s scan.
 RAGE.AUTO_HEAVY_MAX = 3
 function RAGE.autoSkipTarget(row, secs)
@@ -6175,7 +6176,7 @@ RAGE.planCache = RAGE.planCache or setmetatable({}, { __mode = "k" })
 RAGE.rejectAt = RAGE.rejectAt or setmetatable({}, { __mode = "k" })
 RAGE.noEcho = RAGE.noEcho or setmetatable({}, { __mode = "k" })
 -- After a failed origin search the target is not searched again for this long; cheap checks still run.
-RAGE.PLAN_RETRY = 0.12
+RAGE.PLAN_RETRY = 0.06
 
 function RAGE.wallShotPlan(target, part, point, origin, range, radius, lead, seated)
     if not (target and target.model) or typeof(point) ~= "Vector3" or typeof(origin) ~= "Vector3" then return nil end
@@ -6280,7 +6281,7 @@ end
 -- per target and reused by the next shot (wallShotPlan's planCache), so a
 -- hidden muzzle no longer re-ran the full search on every scan and shot.
 RAGE.feasibleCache = RAGE.feasibleCache or setmetatable({}, { __mode = "k" })
-RAGE.FEASIBLE_BAD_TTL = 0.25
+RAGE.FEASIBLE_BAD_TTL = 0.08
 function RAGE.shotFeasible(row, part, point)
     if CFG.RageThroughWalls ~= true then return true end
     if not (row and row.model and part) then return false end
@@ -7021,10 +7022,12 @@ function RAGE.fire(forced)
         -- Pace the legacy packet from the stock GUN_CD table with a small guard.
         local stockCd = GUN_CD[wid] or tonumber(cfg.rr.cd) or (60 / math.max(tonumber(cfg.rpm) or 60, 1))
         local gap = stockCd + 0.004
-        if CFG.RapidFireEnabled then
+        if CFG.RapidFireEnabled or CFG.InstantHit then
             -- Rapid Fire: pace at a fraction of the stock cd. 0.92 was measured on jp7_m3
             -- only (0.065 vs stock 0.0706 -> 8/8 accepted); other guns are unverified.
-            gap = stockCd * math.clamp(tonumber(CFG.RageRapidScale) or 0.92, 0.3, 1)
+            -- Same cadence as the backup build: the config cd already carries Rapid Fire x / Instant Hit
+            -- (AIMBOT.rateApply), so shots follow the Rapid Fire x slider.
+            gap = tonumber(cfg.rr.cd) or stockCd
         end
         gap = math.max(gap, 0.025)
         -- Schedule from the time this shot was due, not from the frame it happened to run on:
@@ -7166,7 +7169,7 @@ function RAGE.step()
                 if sc:GetAttribute("RRSprint") == true then
                     RAGE.sprintAt = os.clock()
                 end
-                if RAGE.sprintAt and os.clock() - RAGE.sprintAt < 0.12 then
+                if RAGE.sprintAt and os.clock() - RAGE.sprintAt < 0.06 then
                     RAGE.stats.last = "sprint"
                     RAGE.faceRelease()
                     return
@@ -10830,6 +10833,14 @@ local SKINS = {
         LeftLeg = 96326200173108,
         RightLeg = 131255069507252,
     },
+    ["Fat Santa Claus"] = {
+        Head = 117031584118091,
+        Torso = 116662135652604,
+        LeftArm = 96204435054087,
+        RightArm = 82100840558853,
+        LeftLeg = 89650761620863,
+        RightLeg = 134951818865059,
+    },
     ["Peely"] = {
         Head = 98654391155386,
         Torso = 102385945364353,
@@ -10839,7 +10850,7 @@ local SKINS = {
         RightLeg = 79741197647245,
     },
 }
-local ORDER = { "Tung Tung Tung Sahur", "Peely" }
+local ORDER = { "Tung Tung Tung Sahur", "Peely", "Fat Santa Claus" }
 
 local function cleanOld()
     for _, obj in ipairs(workspace:GetChildren()) do
@@ -10933,7 +10944,7 @@ local function buildBundle(char, name)
     local fit = math.clamp(tonumber(CFG.AvatarFit) or 1, 0, 1)
     local charScale = 1
     pcall(function() charScale = char:GetScale() end)
-    local scale = 1 + (charScale - 1) * fit
+    local scale = (1 + (charScale - 1) * fit)
     pcall(function() model:ScaleTo(scale) end)
 
     MODEL = Instance.new("Model")
@@ -10975,6 +10986,19 @@ local function buildBundle(char, name)
     model:Destroy()
     return n > 0, n
 end
+local BASE_SCALE = nil
+local SEATED = false
+local function setBodyScale(char, want)
+    local cur = 1
+    pcall(function() cur = char:GetScale() end)
+    if want then
+        if not BASE_SCALE then BASE_SCALE = cur end
+        if math.abs(cur - want) > 0.001 then pcall(function() char:ScaleTo(want) end); task.wait(0.2) end
+    elseif BASE_SCALE then
+        if math.abs(cur - BASE_SCALE) > 0.001 then pcall(function() char:ScaleTo(BASE_SCALE) end) end
+        BASE_SCALE = nil
+    end
+end
 local function apply(on, name)
     local char = LocalPlayer.Character
     if not char then return end
@@ -10984,6 +11008,9 @@ local function apply(on, name)
         if MODEL then pcall(function() MODEL:Destroy() end); MODEL = nil end
         restoreBody()
         CURRENT = name
+        local size = math.clamp(tonumber(CFG.AvatarSize) or 1, 0.25, 20)
+        if SEATED then size = 1 end
+        setBodyScale(char, math.abs(size - 1) > 0.01 and size or nil)
         local ok, info = buildBundle(char, name)
         if not ok then
             local msg = info == "r15" and "Avatar: R15 rig required"
@@ -10999,9 +11026,25 @@ local function apply(on, name)
     else
         if MODEL then pcall(function() MODEL:Destroy() end); MODEL = nil end
         restoreBody()
+        setBodyScale(char, nil)
         ON = false
     end
 end
+
+task.spawn(function()
+    while task.wait(0.2) do
+        if GENV.__ZEX_SKIN ~= nil and GENV.__ZEX_SKIN.apply ~= apply then break end
+        if ON and math.abs((tonumber(CFG.AvatarSize) or 1) - 1) > 0.01 then
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local seated = hum ~= nil and hum.SeatPart ~= nil
+            if seated ~= SEATED then
+                SEATED = seated
+                apply(true, CURRENT)
+            end
+        end
+    end
+end)
 
 GENV.__ZEX_SKIN = {
     apply = apply,
@@ -11057,6 +11100,21 @@ AvatarSec:AddButton("Rebuild skin", function()
     task.defer(function() API.apply(true, selected) end)
 end)
 local fitRebuild
+AvatarSec:AddSlider("AvatarSize", {
+    Text = "Skin size",
+    Default = math.floor((tonumber(CFG.AvatarSize) or 1) * 10),
+    Min = 3,
+    Max = 200,
+    Rounding = 0,
+    Callback = function(v)
+        CFG.AvatarSize = v / 10
+        if fitRebuild then pcall(task.cancel, fitRebuild) end
+        fitRebuild = task.delay(0.35, function()
+            fitRebuild = nil
+            if API.isOn() then API.apply(true, selected) end
+        end)
+    end,
+})
 AvatarSec:AddSlider("AvatarFit", {
     Text = "Limb fit",
     Default = math.floor((tonumber(CFG.AvatarFit) or 1) * 100),
@@ -11705,7 +11763,6 @@ RageAutoSec:AddToggle("RageAutoDowned", { Text = "Shoot Downed Players", Default
 RageAutoSec:AddToggle("RageAutoNoSprint", { Text = "Stop Sprint", Default = CFG.RageAutoNoSprint, Callback = function(v) CFG.RageAutoNoSprint = v; cfgSave() end })
 RageAutoSec:AddToggle("RageAutoStrict", { Text = "Only Shoot When Clear", Default = CFG.RageAutoStrict, Callback = function(v) CFG.RageAutoStrict = v; cfgSave() end })
 RageAutoSec:AddToggle("RageAutoReload", { Text = "Auto Reload", Default = CFG.RageAutoReload, Callback = function(v) CFG.RageAutoReload = v; cfgSave() end })
-RageAutoSec:AddSlider("RageRapidScale", { Text = "Rapid Fire Pace", Default = math.clamp(tonumber(CFG.RageRapidScale) or 0.92, 0.3, 1), Min = 0.3, Max = 1, Rounding = 2, Callback = function(v) CFG.RageRapidScale = v; cfgSave() end })
 
 -- Camera / Screen Field of View: lives in Rage because a wider camera shows
 -- targets behind cover and around corners before Shoot Through Walls shifts
@@ -11869,3 +11926,4 @@ end)
 
 end
 __ZEX_BUILD_UI()
+
