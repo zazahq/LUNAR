@@ -1,0 +1,2158 @@
+--[[
+    LUNAR - Guild Wars
+    UI: LUNAR-UI (zazahq). Tabs: Combat (silent aim), Visuals (ESP without lines), World (map, radar, lighting), Settings.
+
+    Silent aim works at the TirArme remote: the game decides the hit on the client (raycast against the
+    local hit boxes in Workspace.ZonesLocales) and reports origin, direction, character, zone and hit
+    position. This script rewrites those fields toward the chosen zone of the best target.
+]]
+
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local CollectionService = game:GetService("CollectionService")
+local LocalPlayer = Players.LocalPlayer
+
+------------------------------------------------------------
+-- WINDOW
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Guild Wars",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    ShowMobileButtons = true,
+    Snow = true,
+    SnowCount = 24,
+})
+
+local Tabs = {
+    Combat   = Window:AddTab("Combat", "crosshair"),
+    Visuals  = Window:AddTab("Visuals", "eye"),
+    World    = Window:AddTab("World", "globe"),
+    Skins    = Window:AddTab("Skins", "palette"),
+    Settings = Window:AddTab("Settings", "settings"),
+}
+
+local Alive = true
+
+------------------------------------------------------------
+-- COMBAT TAB
+------------------------------------------------------------
+local AimBox = Tabs.Combat:AddLeftGroupbox("Silent Aim")
+
+AimBox:AddToggle("SilentAim", { Text = "Silent Aim", Default = false })
+    :AddKeyPicker("SilentAimKey", { Default = "None", Mode = "Always", Text = "Silent Aim", NoUI = false })
+
+AimBox:AddDropdown("AimPart", {
+    Text = "Target Part",
+    Values = { "Head", "UpperTorso", "LowerTorso", "Closest" },
+    Default = 1,
+    Multi = false,
+})
+AimBox:AddToggle("VisibleCheck", { Text = "Visible Check", Default = true })
+AimBox:AddToggle("Humanize", { Text = "Humanize (mixed zones + jitter)", Default = true })
+AimBox:AddToggle("TargetNpcs", { Text = "Target NPCs", Default = true })
+AimBox:AddToggle("IgnoreDead", { Text = "Ignore Dead", Default = true })
+AimBox:AddSlider("MaxDistance", { Text = "Max Distance", Default = 400, Min = 20, Max = 1500, Rounding = 0, Suffix = " st" })
+AimBox:AddSlider("MaxAngle", {
+    Text = "Max Angle", Default = 8, Min = 1, Max = 90, Rounding = 0, Suffix = " deg",
+})
+
+local FovBox = Tabs.Combat:AddRightGroupbox("FOV")
+FovBox:AddToggle("UseFov", { Text = "Limit To FOV", Default = true })
+FovBox:AddToggle("ShowFov", { Text = "Show FOV", Default = true })
+    :AddColorPicker("FovColor", { Default = Color3.fromRGB(142, 98, 255), Title = "FOV Color" })
+FovBox:AddSlider("FovSize", { Text = "FOV Size", Default = 140, Min = 20, Max = 600, Rounding = 0, Suffix = " px" })
+FovBox:AddToggle("FovFilled", { Text = "Filled FOV", Default = false })
+FovBox:AddSlider("FovTransparency", { Text = "Fill Transparency", Default = 0.85, Min = 0, Max = 1, Rounding = 2 })
+
+------------------------------------------------------------
+-- TARGETING
+------------------------------------------------------------
+local Camera = Workspace.CurrentCamera
+local RegistreZones
+pcall(function() RegistreZones = require(ReplicatedStorage:WaitForChild("Weapons", 5):WaitForChild("RegistreZones", 5)) end)
+local VehicleConfig
+pcall(function() VehicleConfig = require(ReplicatedStorage:WaitForChild("VehicleSystem", 5):WaitForChild("Config", 5)) end)
+
+local ZONE_ORDER = { "Head", "UpperTorso", "LowerTorso" }
+local ZONE_WEIGHTS = { Head = 0.35, UpperTorso = 0.45, LowerTorso = 0.20 }
+-- Inside a vehicle the game (ArmesClient.zonesOccupant) only registers Head and UpperTorso.
+local SEATED_ZONES = { Head = true, UpperTorso = true }
+local rng = Random.new()
+local Locked = nil -- last target, for the debug line
+
+local function zonesFolder(plr)
+    local root = Workspace:FindFirstChild("ZonesLocales")
+    return root and root:FindFirstChild(plr.Name) or nil
+end
+
+local function isAlive(plr)
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    return hum.Health > 0
+end
+
+local function vehicleOf(inst)
+    local cur = inst
+    while cur and cur ~= Workspace do
+        if cur:IsA("Model") and CollectionService:HasTag(cur, "Vehicle") then return cur end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function seatedVehicle(char)
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local seat = hum and hum.SeatPart
+    return seat and vehicleOf(seat) or nil
+end
+
+local function vehicleBlocks(veh)
+    if not veh then return false end
+    if veh:GetAttribute("PareBalles") == true then return true end
+    local ok, cfg = pcall(function()
+        return VehicleConfig and VehicleConfig.Get and VehicleConfig.Get(veh:GetAttribute("FicheVoiture"))
+    end)
+    return ok and type(cfg) == "table" and cfg.BulletProof == true
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+-- The game's bullet raycast hits the invisible zone parts in ZonesLocales directly, even when the
+-- target is seated inside a vehicle. Excluding ZonesLocales here made every car body count as a wall.
+local function visibleFrom(origin, part, model)
+    local filter = { LocalPlayer.Character, Camera }
+    local zf = Workspace:FindFirstChild("ZonesLocales")
+    local ownZones = zf and zf:FindFirstChild(LocalPlayer.Name)
+    if ownZones then filter[#filter + 1] = ownZones end
+    if model then filter[#filter + 1] = model end
+    rayParams.FilterDescendantsInstances = filter
+    local hit = Workspace:Raycast(origin, part.Position - origin, rayParams)
+    return hit == nil or hit.Instance == part
+end
+
+-- NPC/bot targets: bots get a ZonesLocales folder just like players, with their own names.
+-- Anything in ZonesLocales whose name is not a connected player is a bot. Zombies are not
+-- registered in RegistreZones and cannot be hit through TirArme, so they stay out.
+local npcCache = {}
+local function refreshNpcCache()
+    local list = {}
+    local zf = Workspace:FindFirstChild("ZonesLocales")
+    if not zf then npcCache = list return end
+    for _, folder in ipairs(zf:GetChildren()) do
+        local owner = Players:FindFirstChild(folder.Name)
+        if not owner then
+            local visual = Workspace:FindFirstChild("Dummies")
+            visual = visual and visual:FindFirstChild(folder.Name) or nil
+            if #list < 200 then list[#list + 1] = { model = folder, visual = visual } end
+        end
+    end
+    npcCache = list
+end
+task.spawn(function()
+    while Alive do
+        pcall(refreshNpcCache)
+        task.wait(2)
+    end
+end)
+
+local function pickZone(folder, camPos, mode, allowed)
+    local names = {}
+    for _, name in ipairs(ZONE_ORDER) do
+        if not allowed or allowed[name] then names[#names + 1] = name end
+    end
+    if mode == "Mixed" then
+        local total = 0
+        for _, name in ipairs(names) do total = total + (ZONE_WEIGHTS[name] or 0) end
+        if total <= 0 then total = 1 end
+        local roll = rng:NextNumber() * total
+        local acc = 0
+        for _, name in ipairs(names) do
+            acc = acc + (ZONE_WEIGHTS[name] or 0)
+            if roll <= acc then
+                local p = folder:FindFirstChild(name)
+                if p and p:IsA("BasePart") then return p end
+            end
+        end
+        for _, name in ipairs(names) do
+            local p = folder:FindFirstChild(name)
+            if p and p:IsA("BasePart") then return p end
+        end
+        return nil
+    end
+    if mode == "Closest" then
+        local best, bestD
+        for _, name in ipairs(names) do
+            local p = folder:FindFirstChild(name)
+            if p and p:IsA("BasePart") then
+                local d = (p.Position - camPos).Magnitude
+                if not bestD or d < bestD then best, bestD = p, d end
+            end
+        end
+        return best
+    end
+    if not allowed or allowed[mode] then
+        local p = folder:FindFirstChild(mode)
+        if p and p:IsA("BasePart") then return p end
+    end
+    for _, name in ipairs(names) do
+        local p = folder:FindFirstChild(name)
+        if p and p:IsA("BasePart") then return p end
+    end
+    return nil
+end
+
+-- Best target for a shot leaving `origin` with camera direction `camDir`.
+local function bestTarget(origin, camDir)
+    if not Camera then return nil end
+    local vp = Camera.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local maxAngle = math.rad(Options.MaxAngle.Value)
+    local maxDist = Options.MaxDistance.Value
+    local useFov = Toggles.UseFov.Value
+    local fov = Options.FovSize.Value
+    local mode = Toggles.Humanize.Value and "Mixed" or Options.AimPart.Value
+    local camPos = Camera.CFrame.Position
+    local best, bestScore
+    local function consider(part, model, target)
+        local to = part.Position - origin
+        local dist = to.Magnitude
+        if dist > maxDist or dist <= 1 then return end
+        local angle = math.acos(math.clamp(to.Unit:Dot(camDir), -1, 1))
+        if angle > maxAngle then return end
+        local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+        if useFov and sd > fov then return end
+        if Toggles.VisibleCheck.Value and not visibleFrom(camPos, part, model) then return end
+        if not bestScore or sd < bestScore then
+            best, bestScore = target, sd
+        end
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and (not Toggles.IgnoreDead.Value or isAlive(plr)) then
+            local folder = zonesFolder(plr)
+            local char = plr.Character
+            if folder and char then
+                local veh = seatedVehicle(char)
+                if not (veh and vehicleBlocks(veh)) then
+                    local part = pickZone(folder, camPos, mode, veh and SEATED_ZONES or nil)
+                    if part then
+                        consider(part, char, { plr = plr, part = part, seated = veh ~= nil })
+                    end
+                end
+            end
+        end
+    end
+    if Toggles.TargetNpcs and Toggles.TargetNpcs.Value then
+        for _, entry in ipairs(npcCache) do
+            local part = pickZone(entry.model, camPos, mode)
+            if part then
+                consider(part, entry.visual, { npc = true, part = part })
+            end
+        end
+    end
+    return best
+end
+
+------------------------------------------------------------
+-- HOOK: Remotes.TirArme:FireServer(origin, dir, charId, zone, hitPos, car, glass, pierced, spread, n, camOrigin, camDir, aimPoint, look)
+------------------------------------------------------------
+local TirArme
+pcall(function() TirArme = ReplicatedStorage:WaitForChild("Remotes", 10):WaitForChild("TirArme", 10) end)
+local statShots, statRedirected = 0, 0
+local onShotTracer = nil -- assigned by the Tracers module further down
+
+if TirArme and hookfunction then
+    local fire = Instance.new("RemoteEvent").FireServer
+    local old
+    old = hookfunction(fire, newcclosure(function(self, ...)
+        if self == TirArme and Alive then
+            local args = table.pack(...)
+            statShots = statShots + 1
+            if Toggles.SilentAim and Toggles.SilentAim.Value then
+                local ok = pcall(function()
+                    local origin, camOrigin, camDir = args[1], args[11], args[12]
+                    if typeof(origin) ~= "Vector3" or typeof(camOrigin) ~= "Vector3" or typeof(camDir) ~= "Vector3" then return end
+                    local t = bestTarget(origin, camDir.Unit)
+                    if not t then Locked = nil return end
+                    local info = RegistreZones and RegistreZones.pieces and RegistreZones.pieces[t.part]
+                    if not info then
+                        if t.npc then info = { char = t.part, name = t.part.Name } else return end
+                    end
+                    local char = info.char
+                    -- Sample a point inside the hitbox instead of its exact center.
+                    local size = t.part.Size
+                    local pos = t.part.Position + Vector3.new(
+                        (rng:NextNumber() - 0.5) * size.X * 0.35,
+                        (rng:NextNumber() - 0.5) * size.Y * 0.35,
+                        (rng:NextNumber() - 0.5) * size.Z * 0.35
+                    )
+                    -- Rebuild every camera field around the redirected ray so camDir, origin, dir and hitPos agree.
+                    local newCam = (pos - camOrigin).Unit
+                    local along = (origin - camOrigin):Dot(newCam)
+                    if along < 0.5 then along = 0.5 end
+                    local newOrigin = camOrigin + newCam * along
+                    args[1] = newOrigin
+                    args[2] = (pos - newOrigin).Unit
+                    args[3] = (char and char:GetAttribute("BrouillardId")) or char
+                    args[4] = info.name
+                    args[5] = pos
+                    args[6] = nil
+                    args[7] = {}
+                    args[8] = nil
+                    args[12] = newCam
+                    args[13] = pos
+                    args[14] = newCam
+                    Locked = t.plr
+                    statRedirected = statRedirected + 1
+                end)
+            end
+            if onShotTracer then
+                pcall(onShotTracer, args)
+            end
+            return old(self, table.unpack(args, 1, args.n))
+        end
+        return old(self, ...)
+    end))
+else
+    Library:Notify({ Title = "Silent Aim", Description = "TirArme remote or hookfunction not found.", Type = "Error", Time = 6 })
+end
+
+------------------------------------------------------------
+-- FOV CIRCLE
+------------------------------------------------------------
+local drawings = {}
+local function newDrawing(kind, props)
+    if not Drawing then return nil end
+    local d = Drawing.new(kind)
+    for k, v in pairs(props or {}) do d[k] = v end
+    drawings[#drawings + 1] = d
+    return d
+end
+
+local fovLine = newDrawing("Circle", { Thickness = 1.5, NumSides = 64, Filled = false, Visible = false })
+local fovFill = newDrawing("Circle", { Thickness = 0, NumSides = 64, Filled = true, Visible = false })
+
+------------------------------------------------------------
+-- VISUALS TAB (no tracers / lines)
+------------------------------------------------------------
+local EspBox = Tabs.Visuals:AddLeftGroupbox("ESP")
+EspBox:AddToggle("Esp", { Text = "Enable ESP", Default = false })
+EspBox:AddToggle("EspNpcs", { Text = "NPC ESP", Default = false })
+EspBox:AddToggle("EspBox", { Text = "Box", Default = true })
+    :AddColorPicker("EspBoxColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Box Color" })
+EspBox:AddToggle("EspFill", { Text = "Filled Box", Default = false })
+    :AddColorPicker("EspFillColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Fill Color" })
+EspBox:AddSlider("EspFillTransparency", { Text = "Fill Transparency", Default = 0.8, Min = 0, Max = 1, Rounding = 2 })
+EspBox:AddToggle("EspSkeleton", { Text = "Skeleton", Default = true })
+    :AddColorPicker("EspSkeletonColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Skeleton Color" })
+EspBox:AddToggle("EspHealth", { Text = "Health Bar", Default = true })
+    :AddColorPicker("EspHealthLow", { Default = Color3.fromRGB(255, 60, 60), Title = "Low Health" })
+    :AddColorPicker("EspHealthFull", { Default = Color3.fromRGB(70, 255, 100), Title = "Full Health" })
+EspBox:AddToggle("EspName", { Text = "Name", Default = true })
+    :AddColorPicker("EspNameColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Name Color" })
+EspBox:AddToggle("EspDistance", { Text = "Distance", Default = true })
+    :AddColorPicker("EspDistanceColor", { Default = Color3.fromRGB(200, 200, 200), Title = "Distance Color" })
+EspBox:AddToggle("EspHighlight", { Text = "Highlight", Default = false })
+    :AddColorPicker("EspHighlightColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Highlight Color" })
+
+local EspCfg = Tabs.Visuals:AddRightGroupbox("ESP Settings")
+EspCfg:AddSlider("EspMaxDistance", { Text = "Max Distance", Default = 1000, Min = 50, Max = 3000, Rounding = 0, Suffix = " st" })
+EspCfg:AddSlider("EspTextSize", { Text = "Text Size", Default = 13, Min = 9, Max = 24, Rounding = 0 })
+EspCfg:AddToggle("EspOutline", { Text = "Box Outline", Default = true })
+EspCfg:AddToggle("EspHideDead", { Text = "Hide Dead", Default = true })
+
+-- Game tracer catalog, read straight from the game's own modules: Cosmetiques.objets.Tracer holds
+-- the paid shop tracers (Prix in Robux: 99 / 149) and Weapons holds the event tracer modules.
+local GAME_TRACERS = {}
+local GAME_TRACER_BY_LABEL = {}
+local function buildGameTracers()
+    local list = {}
+    local okC, C = pcall(require, ReplicatedStorage:FindFirstChild("Cosmetiques"))
+    if okC and type(C) == "table" and type(C.objets) == "table" and type(C.objets.Tracer) == "table" then
+        for _, e in ipairs(C.objets.Tracer) do
+            local id = e.id or e.name
+            if id then
+                local label = tostring(id)
+                if not GAME_TRACER_BY_LABEL[label] then
+                    local entry = { label = label, kind = "cosmetic", id = label }
+                    list[#list + 1] = entry
+                    GAME_TRACER_BY_LABEL[label] = entry
+                end
+            end
+        end
+    end
+    local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+    if weapons then
+        local mods = {}
+        for _, c in ipairs(weapons:GetChildren()) do
+            if c:IsA("ModuleScript") and c.Name:lower():find("traceur") then
+                mods[#mods + 1] = c.Name
+            end
+        end
+        table.sort(mods)
+        for _, name in ipairs(mods) do
+            if not GAME_TRACER_BY_LABEL[name] then
+                local entry = { label = name, kind = "module", id = name }
+                list[#list + 1] = entry
+                GAME_TRACER_BY_LABEL[name] = entry
+            end
+        end
+    end
+    return list
+end
+GAME_TRACERS = buildGameTracers()
+local gameTracerLabels = { "LUNAR" }
+for _, e in ipairs(GAME_TRACERS) do gameTracerLabels[#gameTracerLabels + 1] = e.label end
+
+local TracerBox = Tabs.Visuals:AddRightGroupbox("Tracers")
+TracerBox:AddToggle("Tracers", { Text = "Enable Tracers", Default = true })
+    :AddColorPicker("TracerColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Tracer Color" })
+TracerBox:AddToggle("TracerGradient", { Text = "Gradient", Default = true })
+    :AddColorPicker("TracerColor2", { Default = Color3.fromRGB(255, 255, 255), Title = "Gradient Color" })
+TracerBox:AddToggle("TracerGlow", { Text = "Glow", Default = true })
+TracerBox:AddSlider("TracerThickness", { Text = "Thickness", Default = 2, Min = 1, Max = 8, Rounding = 1 })
+TracerBox:AddSlider("TracerGlowWidth", { Text = "Glow Width", Default = 4, Min = 1.5, Max = 8, Rounding = 1, Suffix = "x" })
+TracerBox:AddSlider("TracerLifetime", { Text = "Lifetime", Default = 0.35, Min = 0.05, Max = 1.5, Rounding = 2, Suffix = " s" })
+TracerBox:AddDropdown("TracerOrigin", { Text = "Origin", Values = { "Muzzle", "Camera", "Gun Offset" }, Default = 1, Multi = false })
+TracerBox:AddDropdown("TracerGame", { Text = "Game Tracer", Values = gameTracerLabels, Default = 1, Multi = false })
+TracerBox:AddToggle("TracerShimmer", { Text = "Shimmer", Default = true })
+TracerBox:AddToggle("TracerImpact", { Text = "Impact Burst", Default = false })
+TracerBox:AddToggle("TracerMuzzleFlash", { Text = "Muzzle Flash", Default = true })
+
+------------------------------------------------------------
+-- WORLD TAB (map awareness, lighting, radar, travel)
+------------------------------------------------------------
+local WORLD_POIS = {
+    { name = "PosteArmurerie",      label = "Armory" },
+    { name = "AtelierPerso",        label = "Workshop" },
+    { name = "SouthSide_Atelier",   label = "South Atelier" },
+    { name = "RankedV2_Entree",     label = "Ranked" },
+    { name = "TunnelEvasion",       label = "Escape Tunnel" },
+    { name = "PortailsIle",         label = "Portals" },
+    { name = "PlateformePetroliere",label = "Oil Rig" },
+    { name = "MerSouthSide",        label = "South Sea" },
+    { name = "SalleApparition",     label = "Spawn Room" },
+    { name = "SafeZones",           label = "Safe Zone" },
+    { name = "ShatteredGuildWorld", label = "Shattered World" },
+    { name = "EvenementConcert",    label = "Concert" },
+}
+
+local RADAR_COLORS = {
+    poi     = Color3.fromRGB(160, 110, 255),
+    player  = Color3.fromRGB(255, 80, 80),
+    npc     = Color3.fromRGB(255, 170, 60),
+    vehicle = Color3.fromRGB(70, 200, 255),
+}
+
+local worldDrawings = {}
+local worldMarkers = {}
+local radarDots = {}
+local radarBg = nil
+local poiCache = {}
+local lastPoiScan = 0
+local lastRadar = 0
+local savedPosition = nil
+local lightingSaved = nil
+local fogSaved = nil
+local hiddenEmitters = {}
+local lastEmitterScan = 0
+local camBaseFov = nil
+local camBaseZoom = nil
+local prevFov, prevZoom = false, false
+local prevFb, prevPost, prevShadow, prevTime = false, false, false, false
+local worldErrLogged = false
+local skinErrLogged = false
+
+local function wDraw(kind, props)
+    if not Drawing then return nil end
+    local d = Drawing.new(kind)
+    for k, v in pairs(props or {}) do d[k] = v end
+    worldDrawings[#worldDrawings + 1] = d
+    return d
+end
+
+-- Model pivot when it has one, otherwise the first part inside (Folders such as AtelierPerso
+-- only expose their children).
+local function pivotOf(inst)
+    if inst:IsA("Model") then
+        local ok, cf = pcall(function() return inst:GetPivot() end)
+        if ok and cf then return cf.Position end
+        local ok2, cf2 = pcall(function() return inst:GetBoundingBox() end)
+        if ok2 and cf2 then return cf2.Position end
+    end
+    local part = inst:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function teleportTo(pos)
+    local ch = LocalPlayer.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not hrp or typeof(pos) ~= "Vector3" then return false end
+    hrp.CFrame = CFrame.new(pos)
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end) end
+    return true
+end
+
+local function scanPois(now, force)
+    if not force and now - lastPoiScan < 5 and #poiCache > 0 then return end
+    lastPoiScan = now
+    local list = {}
+    for _, def in ipairs(WORLD_POIS) do
+        local inst = Workspace:FindFirstChild(def.name)
+        if inst then
+            local pos = pivotOf(inst)
+            if pos then list[#list + 1] = { name = def.name, label = def.label, pos = pos } end
+        end
+    end
+    poiCache = list
+end
+
+local function saveLighting()
+    if lightingSaved then return end
+    local saved = {
+        ambient = Lighting.Ambient,
+        outdoor = Lighting.OutdoorAmbient,
+        brightness = Lighting.Brightness,
+        exposure = Lighting.ExposureCompensation,
+        clock = Lighting.ClockTime,
+        shadows = Lighting.GlobalShadows,
+        post = {},
+    }
+    for _, c in ipairs(Lighting:GetChildren()) do
+        if c:IsA("PostEffect") then saved.post[c] = c.Enabled end
+    end
+    lightingSaved = saved
+end
+
+local function restoreBase()
+    if not lightingSaved then return end
+    Lighting.Ambient = lightingSaved.ambient
+    Lighting.OutdoorAmbient = lightingSaved.outdoor
+    Lighting.Brightness = lightingSaved.brightness
+    Lighting.ExposureCompensation = lightingSaved.exposure
+end
+
+local function restorePost()
+    if not lightingSaved then return end
+    for c, en in pairs(lightingSaved.post) do
+        if c.Parent then pcall(function() c.Enabled = en end) end
+    end
+end
+
+local function saveFog()
+    if fogSaved then return end
+    local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+    fogSaved = {
+        start = Lighting.FogStart,
+        finish = Lighting.FogEnd,
+        color = Lighting.FogColor,
+        atmoRef = atmo,
+        atmo = atmo and { density = atmo.Density, haze = atmo.Haze, offset = atmo.Offset } or nil,
+    }
+end
+
+local function restoreFog()
+    if not fogSaved then return end
+    Lighting.FogStart = fogSaved.start
+    Lighting.FogEnd = fogSaved.finish
+    Lighting.FogColor = fogSaved.color
+    if fogSaved.atmoRef and fogSaved.atmoRef.Parent and fogSaved.atmo then
+        fogSaved.atmoRef.Density = fogSaved.atmo.density
+        fogSaved.atmoRef.Haze = fogSaved.atmo.haze
+        fogSaved.atmoRef.Offset = fogSaved.atmo.offset
+    end
+    fogSaved = nil
+end
+
+local function restoreParticles()
+    for d in pairs(hiddenEmitters) do
+        if d.Parent then pcall(function() d.Enabled = true end) end
+    end
+    hiddenEmitters = {}
+end
+
+local function applyParticles(now)
+    if Toggles.WorldNoParticles.Value then
+        if now - lastEmitterScan > 4 then
+            lastEmitterScan = now
+            for _, d in ipairs(Workspace:GetDescendants()) do
+                if d:IsA("ParticleEmitter") and d.Enabled and not hiddenEmitters[d] then
+                    hiddenEmitters[d] = true
+                    d.Enabled = false
+                end
+            end
+        end
+    elseif next(hiddenEmitters) then
+        restoreParticles()
+    end
+end
+
+local function applyCamera()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local fovOn = Toggles.WorldFov.Value
+    local zoomOn = Toggles.WorldZoom.Value
+    if fovOn then
+        if not camBaseFov then camBaseFov = cam.FieldOfView end
+        cam.FieldOfView = Options.WorldFovValue.Value
+    elseif prevFov and camBaseFov then
+        cam.FieldOfView = camBaseFov
+        camBaseFov = nil
+    end
+    if zoomOn then
+        if not camBaseZoom then camBaseZoom = LocalPlayer.CameraMaxZoomDistance end
+        LocalPlayer.CameraMaxZoomDistance = Options.WorldZoomValue.Value
+    elseif prevZoom and camBaseZoom then
+        LocalPlayer.CameraMaxZoomDistance = camBaseZoom
+        camBaseZoom = nil
+    end
+    prevFov, prevZoom = fovOn, zoomOn
+end
+
+-- Fullbright / no post fx / no shadows / custom time. Everything is saved once and restored
+-- when the last of these toggles goes back off, so the game's own ambience returns intact.
+local function applyLighting(now)
+    local fb = Toggles.WorldFullbright.Value
+    local nopost = Toggles.WorldNoPostFx.Value
+    local shadow = Toggles.WorldNoShadows.Value
+    local time = Toggles.WorldCustomTime.Value
+
+    if fb or nopost or shadow or time then saveLighting() end
+
+    if fb then
+        Lighting.Ambient = Color3.fromRGB(190, 190, 190)
+        Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
+        Lighting.Brightness = 2.8 * (Options.WorldBrightness.Value / 100)
+        Lighting.ExposureCompensation = 0.25
+    elseif prevFb and lightingSaved then
+        restoreBase()
+    end
+
+    if fb or nopost then
+        for _, c in ipairs(Lighting:GetChildren()) do
+            if c:IsA("PostEffect") then c.Enabled = false end
+        end
+    elseif prevPost and lightingSaved then
+        restorePost()
+    end
+
+    if shadow then
+        pcall(function() Lighting.GlobalShadows = false end)
+    elseif prevShadow and lightingSaved then
+        pcall(function() Lighting.GlobalShadows = lightingSaved.shadows end)
+    end
+
+    if time then
+        Lighting.ClockTime = Options.WorldTime.Value
+    elseif prevTime and lightingSaved then
+        Lighting.ClockTime = lightingSaved.clock
+    end
+
+    prevFb, prevPost, prevShadow, prevTime = fb, (fb or nopost), shadow, time
+
+    if Toggles.WorldNoFog.Value then
+        saveFog()
+        Lighting.FogStart = 0
+        Lighting.FogEnd = 1e7
+        local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+        if atmo then
+            atmo.Density = 0
+            atmo.Haze = 0
+        end
+    elseif fogSaved then
+        restoreFog()
+    end
+
+    applyParticles(now)
+    applyCamera()
+end
+
+local function getMarker(key)
+    local o = worldMarkers[key]
+    if not o then
+        o = wDraw("Text", { Center = true, Outline = true, Font = 2, Visible = false })
+        worldMarkers[key] = o
+    end
+    return o
+end
+
+local function updateMarkers()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    if not Toggles.WorldMarkers.Value then
+        for _, o in pairs(worldMarkers) do o.Visible = false end
+        return
+    end
+    local camPos = cam.CFrame.Position
+    local maxD = Options.WorldMarkerDistance.Value
+    local vp = cam.ViewportSize
+    local entries = {}
+
+    if Toggles.WorldMarkerPois.Value then
+        for _, poi in ipairs(poiCache) do
+            entries[#entries + 1] = { key = "poi_" .. poi.name, pos = poi.pos, label = poi.label, color = Options.WorldMarkerColor.Value }
+        end
+    end
+    if Toggles.WorldMarkerPlayers.Value then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local ch = plr.Character
+                local head = ch and ch:FindFirstChild("Head")
+                if head and head:IsA("BasePart") then
+                    entries[#entries + 1] = {
+                        key = "pl_" .. plr.Name,
+                        pos = head.Position,
+                        label = (plr.DisplayName ~= "" and plr.DisplayName or plr.Name),
+                        color = Color3.fromRGB(255, 90, 90),
+                    }
+                end
+            end
+        end
+    end
+    if Toggles.WorldMarkerNpcs.Value then
+        for _, npc in ipairs(npcCache) do
+            local folder = npc.model
+            local head = folder and folder:FindFirstChild("Head")
+            if not (head and head:IsA("BasePart")) then
+                local visual = npc.visual
+                head = visual and visual:FindFirstChild("Head")
+            end
+            if head and head:IsA("BasePart") then
+                entries[#entries + 1] = {
+                    key = "npc_" .. folder.Name,
+                    pos = head.Position,
+                    label = folder.Name,
+                    color = Color3.fromRGB(255, 170, 60),
+                }
+            end
+        end
+    end
+    if Toggles.WorldMarkerVehicles.Value then
+        for _, veh in ipairs(CollectionService:GetTagged("Vehicle")) do
+            local pos = pivotOf(veh)
+            if pos then
+                entries[#entries + 1] = {
+                    key = "veh_" .. veh.Name,
+                    pos = pos,
+                    label = "Vehicle",
+                    color = Color3.fromRGB(70, 200, 255),
+                }
+            end
+        end
+    end
+
+    local active = {}
+    for _, e in ipairs(entries) do
+        local dist = (e.pos - camPos).Magnitude
+        if dist <= maxD then
+            local sp, on = cam:WorldToViewportPoint(e.pos)
+            if on and sp.Z > 0 and sp.X >= 0 and sp.Y >= 0 and sp.X <= vp.X and sp.Y <= vp.Y then
+                local o = getMarker(e.key)
+                if o then
+                    o.Text = string.format("%s  %dst", e.label, math.floor(dist))
+                    o.Color = e.color
+                    o.Size = Options.WorldMarkerSize.Value
+                    o.Position = Vector2.new(sp.X, sp.Y - 16)
+                    o.Visible = true
+                    active[e.key] = true
+                end
+            end
+        end
+    end
+    for key, o in pairs(worldMarkers) do
+        if not active[key] then o.Visible = false end
+    end
+end
+
+local function ensureRadarBg()
+    if radarBg then return radarBg end
+    radarBg = {
+        bg = wDraw("Circle", { Filled = true, NumSides = 64, Thickness = 0, Color = Color3.fromRGB(10, 10, 14), Transparency = 0.45, Visible = false }),
+        ring = wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1.5, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.35, Visible = false }),
+        inner = wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.65, Visible = false }),
+        h = wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
+        v = wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
+    }
+    return radarBg
+end
+
+local function getRadarDot(key, kind)
+    local d = radarDots[key]
+    if d then return d end
+    if kind == "poi" then
+        d = wDraw("Square", { Filled = true, Visible = false })
+    else
+        d = wDraw("Circle", { Filled = true, NumSides = 24, Thickness = 1, Visible = false })
+    end
+    radarDots[key] = { obj = d, kind = kind }
+    return radarDots[key]
+end
+
+local function hideRadar()
+    if radarBg then
+        for _, o in pairs(radarBg) do o.Visible = false end
+    end
+    for _, d in pairs(radarDots) do d.obj.Visible = false end
+end
+
+local function updateRadar(now)
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    if not Toggles.WorldRadar.Value then
+        hideRadar()
+        return
+    end
+    if now - lastRadar < 0.05 then return end
+    lastRadar = now
+
+    local bg = ensureRadarBg()
+    local vp = cam.ViewportSize
+    local size = Options.WorldRadarSize.Value
+    local radius = size / 2
+    local margin = 18
+    local posName = Options.WorldRadarPos.Value
+    local x0, y0
+    if posName == "Top Left" then
+        x0, y0 = margin, margin
+    elseif posName == "Top Right" then
+        x0, y0 = vp.X - size - margin, margin
+    elseif posName == "Bottom Left" then
+        x0, y0 = margin, vp.Y - size - margin
+    else
+        x0, y0 = vp.X - size - margin, vp.Y - size - margin
+    end
+    local center = Vector2.new(x0 + radius, y0 + radius)
+
+    bg.bg.Position = center
+    bg.bg.Radius = radius
+    bg.bg.Visible = true
+    bg.ring.Position = center
+    bg.ring.Radius = radius
+    bg.ring.Visible = true
+    bg.inner.Position = center
+    bg.inner.Radius = radius * 0.55
+    bg.inner.Visible = true
+    bg.h.From = center - Vector2.new(radius, 0)
+    bg.h.To = center + Vector2.new(radius, 0)
+    bg.h.Visible = true
+    bg.v.From = center - Vector2.new(0, radius)
+    bg.v.To = center + Vector2.new(0, radius)
+    bg.v.Visible = true
+
+    local look = cam.CFrame.LookVector
+    local f = Vector3.new(look.X, 0, look.Z)
+    if f.Magnitude < 1e-3 then f = Vector3.new(0, 0, -1) end
+    f = f.Unit
+    local r = Vector3.new(-f.Z, 0, f.X)
+    if not Toggles.WorldRadarRotate.Value then
+        f = Vector3.new(0, 0, -1)
+        r = Vector3.new(1, 0, 0)
+    end
+
+    local range = Options.WorldRadarRange.Value
+    local dotSize = Options.WorldRadarDot.Value
+    local camPos = cam.CFrame.Position
+    local entries = {}
+    if Toggles.WorldRadarPois.Value then
+        for _, poi in ipairs(poiCache) do entries[#entries + 1] = { key = "poi_" .. poi.name, kind = "poi", pos = poi.pos } end
+    end
+    if Toggles.WorldRadarPlayers.Value then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local ch = plr.Character
+                local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch:FindFirstChild("UpperTorso") or ch:FindFirstChild("Torso"))
+                if root and root:IsA("BasePart") then
+                    entries[#entries + 1] = { key = "pl_" .. plr.Name, kind = "player", pos = root.Position }
+                end
+            end
+        end
+    end
+    if Toggles.WorldRadarNpcs.Value then
+        for _, npc in ipairs(npcCache) do
+            local folder = npc.model
+            local root = folder and (folder:FindFirstChild("UpperTorso") or folder:FindFirstChild("Head"))
+            if root and root:IsA("BasePart") then
+                entries[#entries + 1] = { key = "npc_" .. folder.Name, kind = "npc", pos = root.Position }
+            end
+        end
+    end
+    if Toggles.WorldRadarVehicles.Value then
+        for _, veh in ipairs(CollectionService:GetTagged("Vehicle")) do
+            local pos = pivotOf(veh)
+            if pos then entries[#entries + 1] = { key = "veh_" .. veh.Name, kind = "vehicle", pos = pos } end
+        end
+    end
+
+    local active = {}
+    for _, e in ipairs(entries) do
+        local delta = e.pos - camPos
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local dist = flat.Magnitude
+        if dist <= range then
+            local px = flat:Dot(r) / range * radius
+            local py = flat:Dot(f) / range * radius
+            local dot = getRadarDot(e.key, e.kind)
+            local screen = center + Vector2.new(px, -py)
+            if e.kind == "poi" then
+                dot.obj.Position = screen - Vector2.new(dotSize, dotSize)
+                dot.obj.Size = Vector2.new(dotSize * 2, dotSize * 2)
+            else
+                dot.obj.Position = screen
+                dot.obj.Radius = dotSize
+            end
+            dot.obj.Color = RADAR_COLORS[e.kind] or Color3.new(1, 1, 1)
+            dot.obj.Transparency = 0.05
+            dot.obj.Visible = true
+            active[e.key] = true
+        end
+    end
+    for key, d in pairs(radarDots) do
+        if not active[key] then d.obj.Visible = false end
+    end
+end
+
+local function updateWorld(now)
+    applyLighting(now)
+    scanPois(now)
+    updateMarkers()
+    updateRadar(now)
+end
+
+local function restoreWorld()
+    if lightingSaved then
+        restoreBase()
+        restorePost()
+        pcall(function() Lighting.GlobalShadows = lightingSaved.shadows end)
+        Lighting.ClockTime = lightingSaved.clock
+        lightingSaved = nil
+    end
+    restoreFog()
+    restoreParticles()
+    local cam = Workspace.CurrentCamera
+    if prevFov and cam and camBaseFov then cam.FieldOfView = camBaseFov end
+    if prevZoom and camBaseZoom then LocalPlayer.CameraMaxZoomDistance = camBaseZoom end
+    prevFov, prevZoom = false, false
+    for _, d in ipairs(worldDrawings) do pcall(function() d:Remove() end) end
+    worldDrawings = {}
+    worldMarkers = {}
+    radarDots = {}
+    radarBg = nil
+end
+
+local WorldBox = Tabs.World:AddLeftGroupbox("World")
+WorldBox:AddToggle("WorldFullbright", { Text = "Fullbright", Default = false })
+WorldBox:AddSlider("WorldBrightness", { Text = "Brightness", Default = 100, Min = 50, Max = 250, Rounding = 0, Suffix = "%" })
+WorldBox:AddToggle("WorldNoPostFx", { Text = "No Post FX", Default = false })
+WorldBox:AddToggle("WorldNoShadows", { Text = "No Shadows", Default = false })
+WorldBox:AddToggle("WorldNoFog", { Text = "No Fog", Default = false })
+WorldBox:AddToggle("WorldNoParticles", { Text = "No Particles", Default = false })
+WorldBox:AddToggle("WorldCustomTime", { Text = "Custom Time", Default = false })
+WorldBox:AddSlider("WorldTime", { Text = "Time of Day", Default = 16, Min = 0, Max = 24, Rounding = 1, Suffix = " h" })
+
+local CamBox = Tabs.World:AddLeftGroupbox("Camera")
+CamBox:AddToggle("WorldFov", { Text = "Custom FOV", Default = false })
+CamBox:AddSlider("WorldFovValue", { Text = "FOV", Default = 70, Min = 40, Max = 120, Rounding = 0 })
+CamBox:AddToggle("WorldZoom", { Text = "Max Zoom", Default = false })
+CamBox:AddSlider("WorldZoomValue", { Text = "Zoom Distance", Default = 128, Min = 20, Max = 1000, Rounding = 0, Suffix = " st" })
+
+local MarkerBox = Tabs.World:AddRightGroupbox("Map Markers")
+MarkerBox:AddToggle("WorldMarkers", { Text = "Enable Markers", Default = false })
+    :AddColorPicker("WorldMarkerColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Marker Color" })
+MarkerBox:AddToggle("WorldMarkerPois", { Text = "Points of Interest", Default = true })
+MarkerBox:AddToggle("WorldMarkerPlayers", { Text = "Players", Default = true })
+MarkerBox:AddToggle("WorldMarkerNpcs", { Text = "Bots / NPCs", Default = true })
+MarkerBox:AddToggle("WorldMarkerVehicles", { Text = "Vehicles", Default = true })
+MarkerBox:AddSlider("WorldMarkerDistance", { Text = "Max Distance", Default = 1200, Min = 50, Max = 4000, Rounding = 0, Suffix = " st" })
+MarkerBox:AddSlider("WorldMarkerSize", { Text = "Text Size", Default = 13, Min = 8, Max = 22, Rounding = 0 })
+
+local RadarBox = Tabs.World:AddRightGroupbox("Radar")
+RadarBox:AddToggle("WorldRadar", { Text = "Enable Radar", Default = false })
+RadarBox:AddSlider("WorldRadarSize", { Text = "Size", Default = 180, Min = 100, Max = 320, Rounding = 0, Suffix = " px" })
+RadarBox:AddSlider("WorldRadarRange", { Text = "Range", Default = 600, Min = 100, Max = 2000, Rounding = 0, Suffix = " st" })
+RadarBox:AddSlider("WorldRadarDot", { Text = "Dot Size", Default = 3, Min = 1, Max = 6, Rounding = 1 })
+RadarBox:AddDropdown("WorldRadarPos", { Text = "Position", Values = { "Top Left", "Top Right", "Bottom Left", "Bottom Right" }, Default = 4, Multi = false })
+RadarBox:AddToggle("WorldRadarRotate", { Text = "Rotate With Camera", Default = true })
+RadarBox:AddToggle("WorldRadarPois", { Text = "POIs", Default = true })
+RadarBox:AddToggle("WorldRadarPlayers", { Text = "Players", Default = true })
+RadarBox:AddToggle("WorldRadarNpcs", { Text = "Bots / NPCs", Default = true })
+RadarBox:AddToggle("WorldRadarVehicles", { Text = "Vehicles", Default = true })
+
+local TravelBox = Tabs.World:AddRightGroupbox("Travel")
+local poiLabels = {}
+for _, def in ipairs(WORLD_POIS) do poiLabels[#poiLabels + 1] = def.label end
+TravelBox:AddDropdown("WorldPoiPick", { Text = "Destination", Values = poiLabels, Default = 1, Multi = false })
+TravelBox:AddButton({
+    Text = "Teleport To Destination",
+    Func = function()
+        scanPois(os.clock(), true)
+        local label = Options.WorldPoiPick.Value
+        local target
+        for _, poi in ipairs(poiCache) do
+            if poi.label == label then
+                target = poi.pos
+                break
+            end
+        end
+        if not target then
+            Library:Notify({ Title = "World", Description = "Destination not found in this server.", Type = "Warning", Time = 3 })
+            return
+        end
+        if teleportTo(target + Vector3.new(0, 6, 0)) then
+            Library:Notify({ Title = "World", Description = "Moved to " .. tostring(label), Type = "Success", Time = 2 })
+        end
+    end,
+})
+TravelBox:AddButton({
+    Text = "Save Position",
+    Func = function()
+        local ch = LocalPlayer.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        savedPosition = hrp.Position
+        Library:Notify({ Title = "World", Description = "Position saved.", Type = "Success", Time = 2 })
+    end,
+})
+TravelBox:AddButton({
+    Text = "Return To Saved",
+    Func = function()
+        if not savedPosition then
+            Library:Notify({ Title = "World", Description = "No saved position yet.", Type = "Warning", Time = 2 })
+            return
+        end
+        teleportTo(savedPosition + Vector3.new(0, 3, 0))
+    end,
+})
+
+------------------------------------------------------------
+-- SKINS TAB (game camos + rainbow weapons)
+------------------------------------------------------------
+-- The game ships 44 real weapon camos in Weapons.CatalogueMods.camos (solid paints, patterns,
+-- animated mythicals). CatalogueMods.peindreOutil(model, { Skin = id }) paints the live FX
+-- viewmodel with the real SurfaceAppearances; peindreOutil(model, {}) restores the stock look.
+local catalogueMods = nil
+local function getCatalogueMods()
+    if catalogueMods ~= nil then return catalogueMods or nil end
+    local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+    local mod = weapons and weapons:FindFirstChild("CatalogueMods")
+    if not mod then
+        catalogueMods = false
+        return nil
+    end
+    local ok, res = pcall(require, mod)
+    if ok and type(res) == "table" then
+        catalogueMods = res
+        return res
+    end
+    catalogueMods = false
+    return nil
+end
+
+local GAME_SKIN_LABELS = { "None (Stock)" }
+local GAME_SKIN_BY_LABEL = {}
+local GAME_SKIN_ORDER = {}
+
+local function buildGameSkins()
+    local cat = getCatalogueMods()
+    local camos = cat and cat.camos
+    if type(camos) ~= "table" then return end
+    local list = {}
+    for id, def in pairs(camos) do
+        if type(def) == "table" then
+            local name = tostring(def.name or id)
+            local rarity = def.Rarity and (" [" .. tostring(def.Rarity) .. "]") or ""
+            local label = name .. rarity .. " (" .. tostring(id) .. ")"
+            list[#list + 1] = { id = tostring(id), label = label, name = name }
+        end
+    end
+    table.sort(list, function(a, b) return a.name:lower() < b.name:lower() end)
+    for _, e in ipairs(list) do
+        GAME_SKIN_LABELS[#GAME_SKIN_LABELS + 1] = e.label
+        GAME_SKIN_BY_LABEL[e.label] = e.id
+        GAME_SKIN_ORDER[#GAME_SKIN_ORDER + 1] = e.id
+    end
+end
+pcall(buildGameSkins)
+
+local rainbow = {
+    model = nil,
+    parts = {},
+    minZ = 0,
+    maxZ = 1,
+    lastScan = 0,
+    lastNow = nil,
+    hue = 0,
+    light = nil,
+    lightOrig = nil,
+    lightOn = false,
+}
+
+local gameSkin = {
+    model = nil,
+    id = nil,
+    lastScan = 0,
+    errLogged = false,
+}
+
+local function restoreGameSkin()
+    if gameSkin.model and gameSkin.model.Parent then
+        local cat = getCatalogueMods()
+        if cat and type(cat.peindreOutil) == "function" then
+            pcall(cat.peindreOutil, gameSkin.model, {})
+        end
+    end
+    gameSkin.model = nil
+    gameSkin.id = nil
+end
+
+local function restoreSkins()
+    for part, info in pairs(rainbow.parts) do
+        if part and part.Parent then
+            pcall(function() part.Color = info.color end)
+        end
+        if info.hl then pcall(function() info.hl:Destroy() end) end
+        for sa, col in pairs(info.sa) do
+            if sa and sa.Parent then pcall(function() sa.Color = col end) end
+        end
+    end
+    rainbow.parts = {}
+    rainbow.model = nil
+    if rainbow.light and rainbow.lightOrig then
+        local lt = rainbow.light
+        local o = rainbow.lightOrig
+        if lt.Parent then
+            pcall(function()
+                lt.Color = o.color
+                lt.Brightness = o.brightness
+                lt.Range = o.range
+            end)
+        end
+    end
+    rainbow.light = nil
+    rainbow.lightOrig = nil
+    rainbow.lightOn = false
+end
+
+-- The visible weapon model lives under Workspace.FX (the Tool only has a Handle). Pick the
+-- FX model that owns a visible part closest to the local right hand.
+local function findWeaponModel()
+    local ch = LocalPlayer.Character
+    if not ch then return nil end
+    local hand = ch:FindFirstChild("RightHand") or ch:FindFirstChild("Right Arm")
+    if not hand then return nil end
+    local hp = hand.Position
+    local fx = Workspace:FindFirstChild("FX")
+    if not fx then return nil end
+    local best, bestD
+    for _, child in ipairs(fx:GetChildren()) do
+        if child:IsA("Model") then
+            for _, part in ipairs(child:GetDescendants()) do
+                if part:IsA("BasePart") and part.Transparency < 1 then
+                    local d = (part.Position - hp).Magnitude
+                    if d < 8 and (not bestD or d < bestD) then
+                        best, bestD = child, d
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function bindRainbowModel(model)
+    restoreSkins()
+    if not model then return end
+    rainbow.model = model
+    local pivotCF = model:GetPivot()
+    local minZ, maxZ = math.huge, -math.huge
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and d.Transparency < 1 then
+            local rel = pivotCF:PointToObjectSpace(d.Position)
+            if rel.Z < minZ then minZ = rel.Z end
+            if rel.Z > maxZ then maxZ = rel.Z end
+            local info = { color = d.Color, sa = {}, hl = nil }
+            for _, c in ipairs(d:GetChildren()) do
+                if c:IsA("SurfaceAppearance") then
+                    local okc, col = pcall(function() return c.Color end)
+                    if okc then info.sa[c] = col end
+                end
+            end
+            rainbow.parts[d] = info
+        end
+    end
+    if minZ == math.huge then minZ, maxZ = 0, 1 end
+    if maxZ - minZ < 0.01 then maxZ = minZ + 0.01 end
+    rainbow.minZ, rainbow.maxZ = minZ, maxZ
+end
+
+local function updateSkins(now)
+    local skinLabel = Options.GameSkin and Options.GameSkin.Value
+    local skinId = skinLabel and GAME_SKIN_BY_LABEL[skinLabel]
+    if skinId then
+        -- Game camo mode: release the rainbow tint first so peindreOutil paints clean parts.
+        if rainbow.model or next(rainbow.parts) or rainbow.light then restoreSkins() end
+        rainbow.lastNow = nil
+        if not gameSkin.model or not gameSkin.model.Parent or now - gameSkin.lastScan > 0.3 then
+            gameSkin.lastScan = now
+            local found = findWeaponModel()
+            if found ~= gameSkin.model then
+                gameSkin.model = found
+                gameSkin.id = nil
+            end
+        end
+        if not gameSkin.model then return end
+        if gameSkin.id ~= skinId then
+            gameSkin.id = skinId
+            local cat = getCatalogueMods()
+            if cat and type(cat.peindreOutil) == "function" then
+                local ok, err = pcall(cat.peindreOutil, gameSkin.model, { Skin = skinId })
+                if not ok and not gameSkin.errLogged then
+                    gameSkin.errLogged = true
+                    warn("[LUNAR Skins] " .. tostring(err))
+                end
+            end
+        end
+        return
+    end
+    if gameSkin.model or gameSkin.id then restoreGameSkin() end
+    if not (Toggles.RainbowWeapon and Toggles.RainbowWeapon.Value) then
+        if rainbow.model or next(rainbow.parts) then restoreSkins() end
+        return
+    end
+    local dt = rainbow.lastNow and math.min(now - rainbow.lastNow, 0.1) or 0
+    rainbow.lastNow = now
+    rainbow.hue = (rainbow.hue + dt * Options.RainbowSpeed.Value) % 1
+
+    if not rainbow.model or not rainbow.model.Parent or now - rainbow.lastScan > 0.3 then
+        rainbow.lastScan = now
+        local found = findWeaponModel()
+        if found ~= rainbow.model then
+            bindRainbowModel(found)
+        end
+    end
+    if not rainbow.model then return end
+
+    local pivotCF = rainbow.model:GetPivot()
+    local gradient = Toggles.RainbowGradient.Value
+    local sat = Options.RainbowSat.Value
+    local val = Options.RainbowVal.Value
+    local spread = Options.RainbowSpread.Value / 360
+    local alpha = Options.RainbowGlow.Value
+    local pulse = Toggles.RainbowPulse and Toggles.RainbowPulse.Value
+        and (0.88 + 0.12 * math.sin(now * 5.5)) or 1
+    local glowOn = Toggles.RainbowGlowOn.Value
+    local span = rainbow.maxZ - rainbow.minZ
+
+    for part, info in pairs(rainbow.parts) do
+        if part.Parent then
+            local rel = pivotCF:PointToObjectSpace(part.Position)
+            local t = math.clamp((rel.Z - rainbow.minZ) / span, 0, 1)
+            local hue = gradient and ((rainbow.hue + t * spread) % 1) or rainbow.hue
+            local col = Color3.fromHSV(hue, sat, math.clamp(val * pulse, 0, 1))
+            part.Color = col
+            for sa in pairs(info.sa) do
+                if sa and sa.Parent then pcall(function() sa.Color = col end) end
+            end
+            if glowOn then
+                if not info.hl or not info.hl.Parent then
+                    local hl = Instance.new("Highlight")
+                    hl.Name = "LunarRainbow"
+                    hl.Adornee = part
+                    hl.DepthMode = Enum.HighlightDepthMode.Occluded
+                    hl.Parent = part
+                    info.hl = hl
+                end
+                info.hl.FillColor = col
+                info.hl.OutlineColor = col
+                info.hl.FillTransparency = 1 - alpha
+                info.hl.OutlineTransparency = math.clamp(1 - alpha * 1.4, 0, 1)
+                info.hl.Enabled = true
+            elseif info.hl then
+                info.hl.Enabled = false
+            end
+        end
+    end
+
+    -- Muzzle PointLight on the Tool Handle follows the rainbow when present.
+    if Toggles.RainbowLight and Toggles.RainbowLight.Value then
+        if not rainbow.light or not rainbow.light.Parent then
+            local ch = LocalPlayer.Character
+            local tool = ch and ch:FindFirstChildOfClass("Tool")
+            local pl = tool and tool:FindFirstChildWhichIsA("PointLight", true)
+            if pl then
+                rainbow.light = pl
+                rainbow.lightOrig = { color = pl.Color, brightness = pl.Brightness, range = pl.Range }
+                rainbow.lightOn = true
+            end
+        end
+        if rainbow.light and rainbow.light.Parent then
+            rainbow.light.Color = Color3.fromHSV(rainbow.hue, sat, 1)
+            rainbow.light.Brightness = math.max(rainbow.lightOrig.brightness, 3) * pulse
+            rainbow.lightOn = true
+        end
+    elseif rainbow.lightOn and rainbow.light and rainbow.lightOrig then
+        if rainbow.light.Parent then
+            pcall(function()
+                rainbow.light.Color = rainbow.lightOrig.color
+                rainbow.light.Brightness = rainbow.lightOrig.brightness
+            end)
+        end
+        rainbow.lightOn = false
+    end
+end
+
+local GameSkinBox = Tabs.Skins:AddLeftGroupbox("Game Skins")
+GameSkinBox:AddDropdown("GameSkin", { Text = "Weapon Skin", Values = GAME_SKIN_LABELS, Default = 1, Multi = false })
+
+local RainbowBox = Tabs.Skins:AddLeftGroupbox("Rainbow Weapon")
+RainbowBox:AddToggle("RainbowWeapon", { Text = "Enable Rainbow Weapon", Default = false })
+RainbowBox:AddToggle("RainbowGradient", { Text = "Gradient Along Barrel", Default = true })
+RainbowBox:AddToggle("RainbowPulse", { Text = "Pulse Brightness", Default = true })
+RainbowBox:AddToggle("RainbowGlowOn", { Text = "Glow Overlay", Default = true })
+RainbowBox:AddToggle("RainbowLight", { Text = "Muzzle Light", Default = true })
+RainbowBox:AddSlider("RainbowSpeed", { Text = "Flow Speed", Default = 0.3, Min = 0.02, Max = 1.5, Rounding = 2 })
+RainbowBox:AddSlider("RainbowSpread", { Text = "Gradient Spread", Default = 200, Min = 0, Max = 360, Rounding = 0, Suffix = " deg" })
+RainbowBox:AddSlider("RainbowSat", { Text = "Saturation", Default = 1, Min = 0, Max = 1, Rounding = 2 })
+RainbowBox:AddSlider("RainbowVal", { Text = "Brightness", Default = 1, Min = 0.2, Max = 1, Rounding = 2 })
+RainbowBox:AddSlider("RainbowGlow", { Text = "Glow Strength", Default = 0.55, Min = 0, Max = 1, Rounding = 2 })
+
+local SKELETON_BONES_R15 = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local SKELETON_BONES_R6 = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Left Arm", "Left Leg" },
+    { "Torso", "Right Arm" }, { "Right Arm", "Right Leg" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+local SKELETON_LINE_COUNT = #SKELETON_BONES_R15
+
+-- Tracer engine: layered 2D Drawing overlay fed by the TirArme hook. The game ships its own 3D
+-- particle tracers in Weapons.EffetsTir (u2.profils perso/adverse, BindToRenderStep
+-- "EffetsTir.Tracantes"); these are purely ours, drawn on top and client-side only.
+local TRAIL_SEGMENTS = 6
+local SPARK_COUNT = 5
+local TRACER_MAX = 48
+local tracerList = {}
+local tracerRng = Random.new(7331)
+
+local function lerpVec(a, b, t)
+    return a + (b - a) * t
+end
+
+local function clamp01(x)
+    if x < 0 then return 0 end
+    if x > 1 then return 1 end
+    return x
+end
+
+local function removeTracer(tr)
+    for _, o in ipairs(tr.objects or {}) do pcall(function() o:Remove() end) end
+end
+
+local function clearTracers()
+    for _, tr in ipairs(tracerList) do removeTracer(tr) end
+    tracerList = {}
+end
+
+-- The equipped weapon's real barrel tip lives in Workspace.FX.<weapon>.Muzzle (the Tool itself
+-- only carries a Handle). Pick the Muzzle part closest to the local right hand.
+local function findMuzzle()
+    local ch = LocalPlayer.Character
+    if not ch then return nil end
+    local hand = ch:FindFirstChild("RightHand") or ch:FindFirstChild("Right Arm") or ch:FindFirstChild("HumanoidRootPart")
+    if not hand then return nil end
+    local hp = hand.Position
+    local bestPos, bestD
+    local fx = Workspace:FindFirstChild("FX")
+    if fx then
+        for _, d in ipairs(fx:GetDescendants()) do
+            if d.Name == "Muzzle" and d:IsA("BasePart") then
+                local dist = (d.Position - hp).Magnitude
+                if dist < 12 and (not bestD or dist < bestD) then
+                    bestPos, bestD = d.Position, dist
+                end
+            end
+        end
+    end
+    if bestPos then return bestPos end
+    for _, d in ipairs(ch:GetDescendants()) do
+        if d.Name == "Muzzle" and d:IsA("BasePart") then return d.Position end
+    end
+    return hp
+end
+
+local function trLine(tr, thickness, color, transp)
+    local l = Drawing.new("Line")
+    l.Thickness = thickness
+    l.Color = color
+    l.Transparency = transp or 0
+    l.Visible = false
+    tr.objects[#tr.objects + 1] = l
+    return l
+end
+
+local function trCircle(tr, filled, radius, thickness, color, transp)
+    local c = Drawing.new("Circle")
+    c.Filled = filled
+    c.Radius = radius
+    c.Thickness = thickness or 1
+    c.NumSides = 48
+    c.Color = color
+    c.Transparency = transp or 0
+    c.Visible = false
+    tr.objects[#tr.objects + 1] = c
+    return c
+end
+
+local gameTracerModules = {}
+local gameTracerEffets = nil
+
+-- Emits one of the game's own tracers locally. Paid shop tracers go through
+-- EffetsTir.tracanteCosmetique(id, from, to); event tracers are ModuleScripts with Emettre(from, to, _).
+local function emitGameTracer(label, fromPos, toPos)
+    local entry = GAME_TRACER_BY_LABEL[label]
+    if not entry then return false end
+    if entry.kind == "cosmetic" then
+        if not gameTracerEffets then
+            local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+            local m = weapons and weapons:FindFirstChild("EffetsTir")
+            if not m then return false end
+            local ok, mod = pcall(require, m)
+            if not ok or type(mod) ~= "table" or type(mod.tracanteCosmetique) ~= "function" then return false end
+            gameTracerEffets = mod
+        end
+        return pcall(gameTracerEffets.tracanteCosmetique, entry.id, fromPos, toPos)
+    end
+    local mod = gameTracerModules[entry.id]
+    if mod == nil then
+        local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+        local m = weapons and weapons:FindFirstChild(entry.id)
+        if not m then
+            gameTracerModules[entry.id] = false
+            mod = false
+        else
+            local ok, r = pcall(require, m)
+            mod = (ok and type(r) == "table" and type(r.Emettre) == "function") and r or false
+            gameTracerModules[entry.id] = mod
+        end
+    end
+    if not mod then return false end
+    return pcall(mod.Emettre, fromPos, toPos, nil)
+end
+
+local function spawnTracer(args)
+    if not Drawing then return end
+    if not (Toggles.Tracers and Toggles.Tracers.Value) then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local origin = args[1]
+    local hit = args[5]
+    if typeof(origin) ~= "Vector3" or typeof(hit) ~= "Vector3" then
+        local dir = args[2]
+        if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" then return end
+        hit = origin + dir * 250
+    end
+    local mode = Options.TracerOrigin.Value
+    local startWorld
+    if mode == "Camera" then
+        -- Camera position itself sits at z = 0 and does not project; step it forward onto the view ray.
+        startWorld = cam.CFrame.Position + cam.CFrame.LookVector * 1.5
+    elseif mode == "Gun Offset" or mode == "Gun" then
+        startWorld = cam.CFrame:PointToWorldSpace(Vector3.new(0.75, -0.55, -1.8))
+    else
+        startWorld = findMuzzle() or cam.CFrame:PointToWorldSpace(Vector3.new(0.75, -0.55, -1.8))
+    end
+    local gameLabel = Options.TracerGame and Options.TracerGame.Value
+    if gameLabel and gameLabel ~= "LUNAR" then
+        emitGameTracer(gameLabel, startWorld, hit)
+        return
+    end
+    local s2, sOn = cam:WorldToViewportPoint(startWorld)
+    local e2, eOn = cam:WorldToViewportPoint(hit)
+    if not sOn or not eOn or s2.Z <= 0 or e2.Z <= 0 then return end
+    local from = Vector2.new(s2.X, s2.Y)
+    local to = Vector2.new(e2.X, e2.Y)
+    local delta = to - from
+    local len = delta.Magnitude
+    if len < 4 then return end
+    local dir2 = delta / len
+    if #tracerList >= TRACER_MAX then
+        local oldest = table.remove(tracerList, 1)
+        removeTracer(oldest)
+    end
+    local colA = Options.TracerColor.Value
+    local gradient = Toggles.TracerGradient and Toggles.TracerGradient.Value
+    local colB = gradient and Options.TracerColor2.Value or colA
+    local white = Color3.new(1, 1, 1)
+    local thickness = Options.TracerThickness.Value
+    local glowOn = Toggles.TracerGlow and Toggles.TracerGlow.Value
+    local glowWidth = Options.TracerGlowWidth.Value
+    local life = math.max(Options.TracerLifetime.Value, 0.05)
+    local shimmerOn = Toggles.TracerShimmer and Toggles.TracerShimmer.Value
+    local tr = {
+        from = from,
+        to = to,
+        dir2 = dir2,
+        len = len,
+        birth = os.clock(),
+        life = life,
+        seed = tracerRng:NextNumber() * 100,
+        thickness = thickness,
+        glowWidth = glowWidth,
+        shimmer = shimmerOn,
+        objects = {},
+        beam = {},
+        glow = {},
+        head = {},
+    }
+
+    for j = 1, TRAIL_SEGMENTS do
+        local f = (j - 0.5) / TRAIL_SEGMENTS
+        tr.beam[j] = trLine(tr, thickness * (0.35 + f), colA:Lerp(colB, f), 0.2)
+    end
+    tr.head.halo = trCircle(tr, true, thickness * 4.2, 1, colB, 0.68)
+    tr.head.mid = trCircle(tr, true, thickness * 2.2, 1, colB, 0.35)
+    tr.head.core = trCircle(tr, true, math.max(1.5, thickness * 0.85), 1, colB:Lerp(white, 0.8), 0.05)
+
+    if glowOn then
+        tr.glow[1] = trLine(tr, thickness * glowWidth, colA, 0.88)
+        tr.glow[2] = trLine(tr, thickness * glowWidth * 0.55, colB, 0.72)
+    end
+
+    if Toggles.TracerMuzzleFlash and Toggles.TracerMuzzleFlash.Value then
+        local m = {
+            core = trCircle(tr, true, 4, 1, white, 0.05),
+            halo = trCircle(tr, true, 10, 1, colA, 0.5),
+            rays = {},
+            dirs = {},
+        }
+        local baseAng = math.atan2(dir2.Y, dir2.X)
+        for k = 1, 5 do
+            local off = (k - 3) * 0.38 + (tracerRng:NextNumber() - 0.5) * 0.3
+            local ang = baseAng + off
+            m.dirs[k] = Vector2.new(math.cos(ang), math.sin(ang))
+            m.rays[k] = trLine(tr, math.max(1, thickness * 0.6), colB:Lerp(white, 0.5), 0.15)
+        end
+        tr.muzzle = m
+    end
+
+    if Toggles.TracerImpact and Toggles.TracerImpact.Value then
+        local imp = {
+            point = to,
+            life = math.max(0.12, math.min(0.18, life)),
+            flash = trCircle(tr, true, 2.5, 1, colB:Lerp(white, 0.35), 0.45),
+            ring = trCircle(tr, false, 3, 1.1, colB, 0.45),
+            sparks = {},
+        }
+        for k = 1, SPARK_COUNT do
+            local ang = (k / SPARK_COUNT) * math.pi * 2 + (tracerRng:NextNumber() - 0.5) * 0.7
+            local sp = {
+                dir = Vector2.new(math.cos(ang), math.sin(ang)),
+                speed = 65 + tracerRng:NextNumber() * 75,
+                len = 4 + tracerRng:NextNumber() * 6,
+                line = trLine(tr, math.max(0.8, thickness * 0.4), colB:Lerp(white, tracerRng:NextNumber() * 0.25), 0.3),
+            }
+            imp.sparks[k] = sp
+        end
+        tr.impact = imp
+    end
+
+    tracerList[#tracerList + 1] = tr
+end
+
+local function updateTracers(now)
+    for idx = #tracerList, 1, -1 do
+        local tr = tracerList[idx]
+        local age = now - tr.birth
+        local t = age / tr.life
+        if t >= 1 then
+            removeTracer(tr)
+            table.remove(tracerList, idx)
+        else
+            local fade = clamp01(t)
+            local wave = tr.shimmer and math.sin(now * 44 + tr.seed) or 0
+            local wave2 = tr.shimmer and math.sin(now * 27 + tr.seed * 1.7) or 0
+
+            -- Dissipation curve: the beam retracts into the impact while the glow halo expands and
+            -- fades, the hot core lingers then snaps out, and a final vanish pass kills any residue.
+            local vanish = clamp01((t - 0.72) / 0.28)
+            local flick = tr.shimmer and (0.035 * math.sin(now * 68 + tr.seed * 2.3) * fade) or 0
+
+            local headFrac = clamp01(t / 0.4)
+                local tailRaw = clamp01((t - 0.28) / 0.72)
+                local tailFrac = tailRaw ^ 1.9
+                local settle = clamp01((t - 0.4) / 0.6)
+                local shrink = 1 - 0.55 * settle
+                local pTail = lerpVec(tr.from, tr.to, tailFrac)
+                local pHead = lerpVec(tr.from, tr.to, headFrac)
+                for j, l in ipairs(tr.beam) do
+                    local f0 = (j - 1) / TRAIL_SEGMENTS
+                    local f1 = j / TRAIL_SEGMENTS
+                    local taper = 0.35 + 1.15 * (f1 ^ 1.25)
+                    l.From = lerpVec(pTail, pHead, f0)
+                    l.To = lerpVec(pTail, pHead, f1)
+                    l.Thickness = math.max(0.5, tr.thickness * taper * shrink * (1 + 0.14 * wave))
+                    l.Transparency = clamp01(0.16 + (1 - f1) * 0.62 + (fade ^ 1.6) * 0.45 + 0.03 * wave2 + flick + vanish * 0.3)
+                    l.Visible = true
+                end
+                for gi, g in ipairs(tr.glow) do
+                    g.From = pTail
+                    g.To = pHead
+                    g.Thickness = (gi == 1 and tr.thickness * tr.glowWidth or tr.thickness * tr.glowWidth * 0.55)
+                        * (1 + 0.55 * settle) * (1 + 0.1 * wave)
+                    g.Transparency = clamp01(0.6 + 0.4 * (fade ^ 0.85) + 0.04 * wave2 + (gi == 2 and 0.08 or 0) + flick)
+                    g.Visible = true
+                end
+                if tr.head.core then
+                    local pulse = (1 + 0.14 * wave) * (1 - 0.5 * settle)
+                    tr.head.core.Position = pHead
+                    tr.head.core.Radius = math.max(1.2, tr.thickness * 0.85 * pulse)
+                    tr.head.core.Transparency = clamp01(0.04 + (fade ^ 2.2) * 0.86 + flick * 0.5 + vanish * 0.14)
+                    tr.head.core.Visible = true
+                    tr.head.mid.Position = pHead
+                    tr.head.mid.Radius = tr.thickness * 2.2 * pulse
+                    tr.head.mid.Transparency = clamp01(0.3 + (fade ^ 1.3) * 0.62 + flick + vanish * 0.15)
+                    tr.head.mid.Visible = true
+                    tr.head.halo.Position = pHead
+                    tr.head.halo.Radius = tr.thickness * 4.2 * (1 + 0.35 * settle) * pulse
+                    tr.head.halo.Transparency = clamp01(0.62 + 0.38 * (fade ^ 0.9) + flick)
+                    tr.head.halo.Visible = true
+                end
+            if tr.muzzle then
+                local mu = age / 0.1
+                if mu >= 1 then
+                    if not tr.muzzleDone then
+                        tr.muzzleDone = true
+                        tr.muzzle.core.Visible = false
+                        tr.muzzle.halo.Visible = false
+                        for _, ray in ipairs(tr.muzzle.rays) do ray.Visible = false end
+                    end
+                else
+                    local pos = tr.from
+                    local e = 1 - (1 - mu) * (1 - mu)
+                    tr.muzzle.core.Position = pos
+                    tr.muzzle.core.Radius = 3 + 7 * e
+                    tr.muzzle.core.Transparency = clamp01(0.05 + 0.8 * mu)
+                    tr.muzzle.core.Visible = true
+                    tr.muzzle.halo.Position = pos
+                    tr.muzzle.halo.Radius = 8 + 22 * e
+                    tr.muzzle.halo.Transparency = clamp01(0.42 + 0.5 * mu)
+                    tr.muzzle.halo.Visible = true
+                    for k, ray in ipairs(tr.muzzle.rays) do
+                        local d = tr.muzzle.dirs[k]
+                        local rl = (10 + 28 * e) * (1 - mu * 0.5)
+                        ray.From = pos + d * 3
+                        ray.To = pos + d * rl
+                        ray.Transparency = clamp01(0.1 + 0.85 * mu)
+                        ray.Visible = true
+                    end
+                end
+            end
+
+            if tr.impact then
+                local iu = age / tr.impact.life
+                if iu >= 1 then
+                    if not tr.impactDone then
+                        tr.impactDone = true
+                        tr.impact.flash.Visible = false
+                        tr.impact.ring.Visible = false
+                        for _, s in ipairs(tr.impact.sparks) do s.line.Visible = false end
+                    end
+                else
+                    local e = 1 - (1 - iu) * (1 - iu)
+                    local p = tr.impact.point
+                    tr.impact.flash.Position = p
+                    tr.impact.flash.Radius = 2.5 + 4 * e
+                    tr.impact.flash.Transparency = clamp01(0.45 + 0.55 * iu)
+                    tr.impact.flash.Visible = true
+                    tr.impact.ring.Position = p
+                    tr.impact.ring.Radius = 3 + 12 * e
+                    tr.impact.ring.Transparency = clamp01(0.45 + 0.5 * iu)
+                    tr.impact.ring.Visible = true
+                    for _, s in ipairs(tr.impact.sparks) do
+                        local dist = s.speed * (iu * tr.impact.life) * (0.6 + 0.4 * e)
+                        local pos = p + s.dir * dist
+                        s.line.From = pos - s.dir * s.len * (1 - iu * 0.7)
+                        s.line.To = pos
+                        s.line.Transparency = clamp01(0.3 + 0.68 * iu)
+                        s.line.Visible = true
+                    end
+                end
+            end
+        end
+    end
+end
+
+onShotTracer = spawnTracer
+
+local espObjects = {}
+local npcEspObjects = {}
+local npcModels = {}
+local lastNpcScan = 0
+
+local function buildEsp()
+    if not Drawing then return nil end
+    local skeleton = {}
+    for i = 1, SKELETON_LINE_COUNT do
+        local l = Drawing.new("Line")
+        l.Thickness = 1.5
+        l.Visible = false
+        skeleton[i] = l
+    end
+    local o = {
+        fill = Drawing.new("Square"),
+        outline = Drawing.new("Square"),
+        box = Drawing.new("Square"),
+        hpBack = Drawing.new("Square"),
+        hp = Drawing.new("Square"),
+        name = Drawing.new("Text"),
+        dist = Drawing.new("Text"),
+        skeleton = skeleton,
+    }
+    o.fill.Filled = true
+    o.outline.Filled = false
+    o.outline.Thickness = 3
+    o.outline.Color = Color3.new(0, 0, 0)
+    o.box.Filled = false
+    o.box.Thickness = 1
+    o.hpBack.Filled = true
+    o.hpBack.Color = Color3.new(0, 0, 0)
+    o.hp.Filled = true
+    for _, t in ipairs({ o.name, o.dist }) do
+        t.Center = true
+        t.Outline = true
+        t.Font = 2
+    end
+    return o
+end
+
+local function disposeEsp(o)
+    if not o then return end
+    for _, d in pairs(o) do
+        if typeof(d) == "Instance" then pcall(function() d:Destroy() end)
+        elseif d and d.Remove then pcall(function() d:Remove() end) end
+    end
+    if o.skeleton then
+        for _, l in ipairs(o.skeleton) do pcall(function() l:Remove() end) end
+    end
+end
+
+local function removeEsp(plr)
+    local o = espObjects[plr]
+    if not o then return end
+    disposeEsp(o)
+    espObjects[plr] = nil
+end
+
+local function removeNpcEsp(model)
+    local o = npcEspObjects[model]
+    if not o then return end
+    disposeEsp(o)
+    npcEspObjects[model] = nil
+end
+
+local function makeEsp(plr)
+    if espObjects[plr] then return end
+    espObjects[plr] = buildEsp()
+end
+
+local function hideEsp(o)
+    for _, d in pairs(o) do
+        if typeof(d) ~= "Instance" and typeof(d) ~= "table" then d.Visible = false end
+    end
+    if o.skeleton then
+        for _, l in ipairs(o.skeleton) do l.Visible = false end
+    end
+    if o.hl then o.hl.Enabled = false end
+end
+
+local function renderEsp(o, char, hum, head, root, label, on)
+    local show = on and char and hum and head and root and Camera
+        and not (Toggles.EspHideDead.Value and hum.Health <= 0)
+    local dist = show and (root.Position - Camera.CFrame.Position).Magnitude or 0
+    if show and dist > Options.EspMaxDistance.Value then show = false end
+    local top, topOn, bottom, bottomOn
+    if show then
+        top, topOn = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
+        bottom, bottomOn = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+        if not (topOn or bottomOn) or top.Z <= 0 then show = false end
+    end
+    if not show then
+        hideEsp(o)
+        return
+    end
+    local height = math.abs(bottom.Y - top.Y)
+    local width = height * 0.55
+    local x = top.X - width / 2
+    local y = top.Y
+    local size = Vector2.new(width, height)
+    local pos = Vector2.new(x, y)
+
+    o.fill.Visible = Toggles.EspFill.Value
+    o.fill.Color = Options.EspFillColor.Value
+    o.fill.Transparency = 1 - Options.EspFillTransparency.Value
+    o.fill.Position = pos
+    o.fill.Size = size
+
+    o.outline.Visible = Toggles.EspBox.Value and Toggles.EspOutline.Value
+    o.outline.Position = pos
+    o.outline.Size = size
+    o.box.Visible = Toggles.EspBox.Value
+    o.box.Color = Options.EspBoxColor.Value
+    o.box.Position = pos
+    o.box.Size = size
+
+    local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    o.hpBack.Visible = Toggles.EspHealth.Value
+    o.hpBack.Position = Vector2.new(x - 6, y - 1)
+    o.hpBack.Size = Vector2.new(4, height + 2)
+    o.hp.Visible = Toggles.EspHealth.Value
+    o.hp.Color = Options.EspHealthLow.Value:Lerp(Options.EspHealthFull.Value, frac)
+    o.hp.Position = Vector2.new(x - 5, y + height * (1 - frac))
+    o.hp.Size = Vector2.new(2, height * frac)
+
+    local ts = Options.EspTextSize.Value
+    o.name.Visible = Toggles.EspName.Value
+    o.name.Text = label
+    o.name.Color = Options.EspNameColor.Value
+    o.name.Size = ts
+    o.name.Position = Vector2.new(top.X, y - ts - 3)
+    o.dist.Visible = Toggles.EspDistance.Value
+    o.dist.Text = string.format("%d st", dist)
+    o.dist.Color = Options.EspDistanceColor.Value
+    o.dist.Size = ts
+    o.dist.Position = Vector2.new(top.X, y + height + 2)
+
+    if Toggles.EspHighlight.Value then
+        if not o.hl or not o.hl.Parent then
+            o.hl = Instance.new("Highlight")
+            o.hl.Name = "LunarGWHighlight"
+            o.hl.FillTransparency = 0.6
+            o.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        end
+        o.hl.Adornee = char
+        o.hl.FillColor = Options.EspHighlightColor.Value
+        o.hl.OutlineColor = Options.EspHighlightColor.Value
+        o.hl.Parent = Workspace.CurrentCamera
+        o.hl.Enabled = true
+    elseif o.hl then
+        o.hl.Enabled = false
+    end
+
+    local skelOn = Toggles.EspSkeleton and Toggles.EspSkeleton.Value
+    if skelOn then
+        local bones = char:FindFirstChild("UpperTorso") and SKELETON_BONES_R15 or SKELETON_BONES_R6
+        local skelColor = Options.EspSkeletonColor.Value
+        for i, l in ipairs(o.skeleton) do
+            local bone = bones[i]
+            local a = bone and char:FindFirstChild(bone[1])
+            local b = bone and char:FindFirstChild(bone[2])
+            if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+                local pa, paOn = Camera:WorldToViewportPoint(a.Position)
+                local pb, pbOn = Camera:WorldToViewportPoint(b.Position)
+                if paOn and pbOn and pa.Z > 0 and pb.Z > 0 then
+                    l.Color = skelColor
+                    l.From = Vector2.new(pa.X, pa.Y)
+                    l.To = Vector2.new(pb.X, pb.Y)
+                    l.Visible = true
+                else
+                    l.Visible = false
+                end
+            else
+                l.Visible = false
+            end
+        end
+    else
+        for _, l in ipairs(o.skeleton) do l.Visible = false end
+    end
+end
+
+-- NPC/bot visuals: any model with a Humanoid that does not belong to a player (Dummies bots, QuartierLocal zombies).
+local function scanNpcs()
+    local now = os.clock()
+    if now - lastNpcScan < 1.5 then return end
+    lastNpcScan = now
+    local list = {}
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if #list >= 200 then break end
+        if d:IsA("Model") and d ~= LocalPlayer.Character and not Players:GetPlayerFromCharacter(d) then
+            local hum = d:FindFirstChildOfClass("Humanoid")
+            local head = d:FindFirstChild("Head")
+            if hum and head and head:IsA("BasePart") then
+                list[#list + 1] = d
+            end
+        end
+    end
+    npcModels = list
+end
+
+local function updateEsp()
+    if not Drawing then return end
+    local on = Toggles.Esp and Toggles.Esp.Value
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            if on then makeEsp(plr) end
+            local o = espObjects[plr]
+            if o then
+                local char = plr.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local head = char and char:FindFirstChild("Head")
+                local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso"))
+                local label = plr.DisplayName ~= "" and plr.DisplayName or plr.Name
+                renderEsp(o, char, hum, head, root, label, on)
+            end
+        end
+    end
+
+    local npcOn = Toggles.EspNpcs and Toggles.EspNpcs.Value
+    if npcOn then
+        scanNpcs()
+        local active = {}
+        for _, model in ipairs(npcModels) do
+            active[model] = true
+            local o = npcEspObjects[model]
+            if not o then
+                o = buildEsp()
+                npcEspObjects[model] = o
+            end
+            if o then
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                local head = model:FindFirstChild("Head")
+                local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+                renderEsp(o, model, hum, head, root, model.Name, true)
+            end
+        end
+        for model in pairs(npcEspObjects) do
+            if not active[model] then removeNpcEsp(model) end
+        end
+    elseif next(npcEspObjects) then
+        for model in pairs(npcEspObjects) do removeNpcEsp(model) end
+    end
+end
+
+Players.PlayerRemoving:Connect(removeEsp)
+
+local renderConn = RunService.RenderStepped:Connect(function()
+    Camera = Workspace.CurrentCamera
+    if fovLine and Camera then
+        local vp = Camera.ViewportSize
+        local c = Vector2.new(vp.X / 2, vp.Y / 2)
+        local show = Toggles.ShowFov.Value and Toggles.UseFov.Value
+        fovLine.Visible = show
+        fovLine.Position = c
+        fovLine.Radius = Options.FovSize.Value
+        fovLine.Color = Options.FovColor.Value
+        fovFill.Visible = show and Toggles.FovFilled.Value
+        fovFill.Position = c
+        fovFill.Radius = Options.FovSize.Value
+        fovFill.Color = Options.FovColor.Value
+        fovFill.Transparency = 1 - Options.FovTransparency.Value
+    end
+    pcall(updateEsp)
+    pcall(updateTracers, os.clock())
+    local wok, werr = pcall(updateWorld, os.clock())
+    if not wok and not worldErrLogged then
+        worldErrLogged = true
+        warn("[LUNAR World] " .. tostring(werr))
+    end
+    local sok, serr = pcall(updateSkins, os.clock())
+    if not sok and not skinErrLogged then
+        skinErrLogged = true
+        warn("[LUNAR Skins] " .. tostring(serr))
+    end
+end)
+
+------------------------------------------------------------
+-- SETTINGS TAB — menu options + managers
+------------------------------------------------------------
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = Value
+        end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then
+            Window:SetAlwaysOnTop(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Snow Background",
+    Default = true,
+    Tooltip = "Falling snowflakes behind the UI",
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then
+            Window:SetCornerRadius(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+-- Bind menu toggle key to the keypicker
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+-- Don't save theme colors into game configs
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+-- Folder layout:
+--   LUNAR/              <- themes live here
+--   LUNAR/guild-wars/   <- configs for this script
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/guild-wars")
+-- Optional per-place subfolder:
+-- SaveManager:SetSubFolder("place-name")
+
+-- Config UI on the Settings tab (usually right side)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Theme UI on the Settings tab
+ThemeManager:ApplyToTab(Tabs.Settings)
+
+-- Load the config marked as autoload (if any)
+SaveManager:LoadAutoloadConfig()
+
+------------------------------------------------------------
+-- UNLOAD HOOK
+------------------------------------------------------------
+Library:OnUnload(function()
+    Alive = false
+    onShotTracer = nil
+    pcall(clearTracers)
+    pcall(restoreWorld)
+    pcall(restoreSkins)
+    pcall(restoreGameSkin)
+    pcall(function() renderConn:Disconnect() end)
+    for plr in pairs(espObjects) do removeEsp(plr) end
+    for model in pairs(npcEspObjects) do removeNpcEsp(model) end
+    for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
+    print("[LUNAR Guild Wars] Unloaded")
+end)
+
+Library:Notify({
+    Title = "LUNAR",
+    Description = "Guild Wars loaded",
+    Type = "Success",
+    Time = 4,
+})
+
+print("[LUNAR Guild Wars] loaded")
