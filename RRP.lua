@@ -12148,7 +12148,7 @@ bindToggleKey("CarSpy", "CarSpyToggleKey", "Car Spy")
 -- AUTO EXECUTE TAB: re-run the script after a teleport (new place / new server)
 -- ============================================================
 do
-    local AUTO_EXEC_SRC = 'loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/95b5f4086d323b9677949529b71fa3e962e66ab387386b31663d217c1eda4bac/download"))()'
+    local AUTO_EXEC_SRC = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/zazahq/LUNAR/main/RRP.lua"))()'
     local queueFn = (type(queue_on_teleport) == "function" and queue_on_teleport)
         or (type(queueonteleport) == "function" and queueonteleport)
         or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
