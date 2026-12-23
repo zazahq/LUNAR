@@ -43,7 +43,7 @@ local LocalPlayer = Players.LocalPlayer
 ------------------------------------------------------------
 local Window = Library:CreateWindow({
     Title = "LUNAR",
-    Subtitle = "Guild Wars · Premium",
+    Subtitle = "Guild Wars",
     Footer = "discord.gg/uQ3KsKdW6r",
     Icon = 73449116961640,
     NotifySide = "Right",
@@ -66,6 +66,8 @@ local Tabs = {
     Visuals  = Window:AddTab("Visuals", "eye"),
     World    = Window:AddTab("World", "globe"),
     Skins    = Window:AddTab("Skins", "palette"),
+    Misc     = Window:AddTab("Misc", "package"),
+    Zombies  = Window:AddTab("Farm Zombies", "skull"),
     Settings = Window:AddTab("Settings", "settings"),
 }
 
@@ -81,15 +83,16 @@ AimBox:AddToggle("SilentAim", { Text = "Silent Aim", Default = false })
 
 AimBox:AddDropdown("AimPart", {
     Text = "Target Part",
-    Values = { "Head", "UpperTorso", "LowerTorso", "Closest" },
+    Values = { "Head", "UpperTorso", "LowerTorso", "Closest", "Mixed" },
     Default = 1,
     Multi = false,
 })
 AimBox:AddToggle("VisibleCheck", { Text = "Visible Check", Default = true })
-AimBox:AddToggle("Humanize", { Text = "Humanize (mixed zones + jitter)", Default = true })
+AimBox:AddToggle("BodyFallback", { Text = "Body Fallback", Default = false })
+AimBox:AddToggle("Humanize", { Text = "Humanize", Default = true })
 AimBox:AddToggle("TargetNpcs", { Text = "Target NPCs", Default = true })
 AimBox:AddToggle("IgnoreDead", { Text = "Ignore Dead", Default = true })
-AimBox:AddSlider("MaxDistance", { Text = "Max Distance", Default = 400, Min = 20, Max = 1500, Rounding = 0, Suffix = " st" })
+AimBox:AddSlider("MaxDistance", { Text = "Max Distance", Default = 0, Min = 0, Max = 1500, Rounding = 0, Suffix = " st" })
 AimBox:AddSlider("MaxAngle", {
     Text = "Max Angle", Default = 8, Min = 1, Max = 90, Rounding = 0, Suffix = " deg",
 })
@@ -103,6 +106,102 @@ FovBox:AddToggle("FovFilled", { Text = "Filled FOV", Default = false })
 FovBox:AddSlider("FovTransparency", { Text = "Fill Transparency", Default = 0.85, Min = 0, Max = 1, Rounding = 2 })
 
 ------------------------------------------------------------
+-- GUN MODS: edits the client-side weapon sheet (Weapons.WeaponData[weapon]) that ArmesClient reads on every shot.
+-- Originals are stored per weapon the first time it is held and restored when a toggle goes off or on unload.
+------------------------------------------------------------
+local GunBox = Tabs.Combat:AddLeftGroupbox("Gun Mods")
+GunBox:AddToggle("NoRecoil", { Text = "No Recoil", Default = false })
+GunBox:AddToggle("NoSpread", { Text = "No Spread", Default = false })
+GunBox:AddToggle("RapidFire", { Text = "Rapid Fire", Default = false })
+GunBox:AddSlider("RapidFireMult", { Text = "Fire Rate Multiplier", Default = 2, Min = 1, Max = 5, Rounding = 1, Suffix = "x" })
+
+local WeaponData, WeaponConfig
+pcall(function() WeaponData = require(ReplicatedStorage:WaitForChild("Weapons", 5):WaitForChild("WeaponData", 5)) end)
+pcall(function() WeaponConfig = require(ReplicatedStorage:WaitForChild("Weapons", 5):WaitForChild("Config", 5)) end)
+
+-- The sheet's Fire / Recoil / Bloom subtables are frozen, so they cannot be edited in place. The sheet itself
+-- is not frozen: its keys are swapped between the original subtable and an unfrozen modified clone.
+local gunOriginal = {}   -- [weapon name] = { Fire, Recoil, Bloom } original subtable references
+local gunState = ""      -- last applied toggle signature; sheets are only rewritten when it changes
+local originalBloomScale = nil
+
+local function snapshotWeapon(name, sheet)
+    if gunOriginal[name] or type(sheet) ~= "table" then return false end
+    gunOriginal[name] = { Fire = sheet.Fire, Recoil = sheet.Recoil, Bloom = sheet.Bloom }
+    return true
+end
+
+local function writeSheet(sheet, o, noRecoil, noSpread, rapid, mult)
+    if type(o.Fire) == "table" then
+        if rapid and type(o.Fire.RPM) == "number" then
+            local f = table.clone(o.Fire)
+            f.RPM = o.Fire.RPM * mult
+            sheet.Fire = f
+        else
+            sheet.Fire = o.Fire
+        end
+    end
+    if type(o.Recoil) == "table" then
+        if noRecoil then
+            local r = table.clone(o.Recoil)
+            r.Up, r.Side = 0, 0
+            sheet.Recoil = r
+        else
+            sheet.Recoil = o.Recoil
+        end
+    end
+    if type(o.Bloom) == "table" then
+        if noSpread then
+            local b = table.clone(o.Bloom)
+            for _, k in ipairs({ "Hip", "Aim", "Move", "Air", "PerShot", "Max" }) do
+                if type(b[k]) == "number" then b[k] = 0 end
+            end
+            sheet.Bloom = b
+        else
+            sheet.Bloom = o.Bloom
+        end
+    end
+end
+
+local function applyGunMods()
+    if not WeaponData then return end
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    local held = tool and tool:GetAttribute("Weapon")
+    local fresh = false
+    if type(held) == "string" and WeaponData[held] then fresh = snapshotWeapon(held, WeaponData[held]) end
+
+    local noRecoil, noSpread = Toggles.NoRecoil.Value, Toggles.NoSpread.Value
+    local rapid, mult = Toggles.RapidFire.Value, Options.RapidFireMult.Value
+    local state = table.concat({ tostring(noRecoil), tostring(noSpread), tostring(rapid), tostring(mult) }, "|")
+    if state == gunState and not fresh then return end
+    gunState = state
+    for name, o in pairs(gunOriginal) do
+        local sheet = WeaponData[name]
+        if sheet then writeSheet(sheet, o, noRecoil, noSpread, rapid, mult) end
+    end
+    if WeaponConfig and type(WeaponConfig.Global) == "table" then
+        if originalBloomScale == nil then originalBloomScale = WeaponConfig.Global.BloomScale or 1 end
+        WeaponConfig.Global.BloomScale = noSpread and 0 or originalBloomScale
+    end
+end
+
+local function restoreGunMods()
+    if not WeaponData then return end
+    for name, o in pairs(gunOriginal) do
+        local sheet = WeaponData[name]
+        if sheet then writeSheet(sheet, o, false, false, false, 1) end
+    end
+    if WeaponConfig and type(WeaponConfig.Global) == "table" and originalBloomScale ~= nil then
+        WeaponConfig.Global.BloomScale = originalBloomScale
+    end
+end
+
+local gunConn = RunService.Heartbeat:Connect(function()
+    if Alive then pcall(applyGunMods) end
+end)
+
+------------------------------------------------------------
 -- TARGETING
 ------------------------------------------------------------
 local Camera = Workspace.CurrentCamera
@@ -110,6 +209,10 @@ local RegistreZones
 pcall(function() RegistreZones = require(ReplicatedStorage:WaitForChild("Weapons", 5):WaitForChild("RegistreZones", 5)) end)
 local VehicleConfig
 pcall(function() VehicleConfig = require(ReplicatedStorage:WaitForChild("VehicleSystem", 5):WaitForChild("Config", 5)) end)
+-- The game's own bullet-wall test (Weapons.LigneTir.MurEntre). Visible Check reuses it so "visible" means
+-- exactly what the game treats as not blocked: glass, accessories, small props and characters do not stop bullets.
+local LigneTir
+pcall(function() LigneTir = require(ReplicatedStorage:WaitForChild("Weapons", 5):WaitForChild("LigneTir", 5)) end)
 
 local ZONE_ORDER = { "Head", "UpperTorso", "LowerTorso" }
 local ZONE_WEIGHTS = { Head = 0.35, UpperTorso = 0.45, LowerTorso = 0.20 }
@@ -158,17 +261,50 @@ local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.IgnoreWater = true
 
--- The game's bullet raycast hits the invisible zone parts in ZonesLocales directly, even when the
--- target is seated inside a vehicle. Excluding ZonesLocales here made every car body count as a wall.
-local function visibleFrom(origin, part, model)
-    local filter = { LocalPlayer.Character, Camera }
+-- Same rule as LigneTir's voitureClient: anything under a model that owns a RacineVoiture is a car body.
+local function carBody(inst)
+    local m = inst:FindFirstAncestorOfClass("Model")
+    while m do
+        if m:FindFirstChild("RacineVoiture") then return true end
+        m = m:FindFirstAncestorOfClass("Model")
+    end
+    return false
+end
+
+-- True when the game would treat something between `from` and `to` as a bullet wall. The whole ZonesLocales
+-- tree is excluded (hitboxes are not walls); the target model is excluded so its own body never blocks it.
+local function wallBetween(from, to, model)
+    local filter = {}
+    if LocalPlayer.Character then filter[#filter + 1] = LocalPlayer.Character end
+    if Camera then filter[#filter + 1] = Camera end
     local zf = Workspace:FindFirstChild("ZonesLocales")
-    local ownZones = zf and zf:FindFirstChild(LocalPlayer.Name)
-    if ownZones then filter[#filter + 1] = ownZones end
+    if zf then filter[#filter + 1] = zf end
     if model then filter[#filter + 1] = model end
+    if LigneTir and LigneTir.MurEntre then
+        return LigneTir.MurEntre(from, to, filter, carBody) ~= nil
+    end
     rayParams.FilterDescendantsInstances = filter
-    local hit = Workspace:Raycast(origin, part.Position - origin, rayParams)
-    return hit == nil or hit.Instance == part
+    return Workspace:Raycast(from, to - from, rayParams) ~= nil
+end
+
+-- Points inside a hitbox in its own local space (fractions of Size). Center first, then the face centers,
+-- so a head peeking over cover still yields a clear point even when its center is blocked.
+local SAMPLE_OFFSETS = {
+    Vector3.new(0, 0, 0),
+    Vector3.new(0, 0.3, 0), Vector3.new(0.3, 0, 0), Vector3.new(-0.3, 0, 0),
+    Vector3.new(0, 0, 0.3), Vector3.new(0, 0, -0.3), Vector3.new(0, -0.3, 0),
+}
+
+-- First point of `part` that is clear from both the camera and the muzzle, or nil when fully covered.
+local function clearPoint(camPos, origin, part, model)
+    if not Toggles.VisibleCheck.Value then return part.Position end
+    for _, off in ipairs(SAMPLE_OFFSETS) do
+        local p = part.CFrame:PointToWorldSpace(off * part.Size)
+        if not wallBetween(camPos, p, model) and not wallBetween(origin, p, model) then
+            return p
+        end
+    end
+    return nil
 end
 
 -- NPC/bot targets: bots get a ZonesLocales folder just like players, with their own names.
@@ -196,50 +332,57 @@ task.spawn(function()
     end
 end)
 
-local function pickZone(folder, camPos, mode, allowed)
+local function zonePart(folder, name)
+    local p = folder:FindFirstChild(name)
+    return p and p:IsA("BasePart") and p or nil
+end
+
+-- Ordered zone candidates for one target. A fixed zone returns only that zone (a Head setting never silently
+-- becomes a chest shot); the rest are appended only when Body Fallback is on. Inside a vehicle `allowed`
+-- limits the list to the zones the game registers for seated occupants.
+local function zoneCandidates(folder, camPos, mode, allowed)
     local names = {}
     for _, name in ipairs(ZONE_ORDER) do
         if not allowed or allowed[name] then names[#names + 1] = name end
     end
+    local first = {}
     if mode == "Mixed" then
         local total = 0
         for _, name in ipairs(names) do total = total + (ZONE_WEIGHTS[name] or 0) end
-        if total <= 0 then total = 1 end
-        local roll = rng:NextNumber() * total
+        local roll = rng:NextNumber() * math.max(total, 0.0001)
         local acc = 0
         for _, name in ipairs(names) do
             acc = acc + (ZONE_WEIGHTS[name] or 0)
-            if roll <= acc then
-                local p = folder:FindFirstChild(name)
-                if p and p:IsA("BasePart") then return p end
-            end
+            if roll <= acc then first[1] = name break end
         end
+    elseif mode == "Closest" then
+        local sorted = table.clone(names)
+        table.sort(sorted, function(x, y)
+            local px, py = zonePart(folder, x), zonePart(folder, y)
+            if not px then return false end
+            if not py then return true end
+            return (px.Position - camPos).Magnitude < (py.Position - camPos).Magnitude
+        end)
+        first[1] = sorted[1]
+    elseif not allowed or allowed[mode] then
+        first[1] = mode
+    end
+    local out = {}
+    local function add(name)
+        local p = name and zonePart(folder, name)
+        if p then
+            for _, e in ipairs(out) do if e == p then return end end
+            out[#out + 1] = p
+        end
+    end
+    add(first[1])
+    if #out == 0 or Toggles.BodyFallback.Value or (first[1] == nil) then
         for _, name in ipairs(names) do
-            local p = folder:FindFirstChild(name)
-            if p and p:IsA("BasePart") then return p end
+            if #out > 0 and not Toggles.BodyFallback.Value then break end
+            add(name)
         end
-        return nil
     end
-    if mode == "Closest" then
-        local best, bestD
-        for _, name in ipairs(names) do
-            local p = folder:FindFirstChild(name)
-            if p and p:IsA("BasePart") then
-                local d = (p.Position - camPos).Magnitude
-                if not bestD or d < bestD then best, bestD = p, d end
-            end
-        end
-        return best
-    end
-    if not allowed or allowed[mode] then
-        local p = folder:FindFirstChild(mode)
-        if p and p:IsA("BasePart") then return p end
-    end
-    for _, name in ipairs(names) do
-        local p = folder:FindFirstChild(name)
-        if p and p:IsA("BasePart") then return p end
-    end
-    return nil
+    return out
 end
 
 -- Best target for a shot leaving `origin` with camera direction `camDir`.
@@ -248,25 +391,32 @@ local function bestTarget(origin, camDir)
     local vp = Camera.ViewportSize
     local center = Vector2.new(vp.X / 2, vp.Y / 2)
     local maxAngle = math.rad(Options.MaxAngle.Value)
-    local maxDist = Options.MaxDistance.Value
+    local maxDist = Options.MaxDistance.Value > 0 and Options.MaxDistance.Value or math.huge
     local useFov = Toggles.UseFov.Value
     local fov = Options.FovSize.Value
-    local mode = Toggles.Humanize.Value and "Mixed" or Options.AimPart.Value
+    local mode = Options.AimPart.Value
     local camPos = Camera.CFrame.Position
     local best, bestScore
-    local function consider(part, model, target)
-        local to = part.Position - origin
-        local dist = to.Magnitude
-        if dist > maxDist or dist <= 1 then return end
-        local angle = math.acos(math.clamp(to.Unit:Dot(camDir), -1, 1))
-        if angle > maxAngle then return end
-        local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
-        if not onScreen then return end
-        local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-        if useFov and sd > fov then return end
-        if Toggles.VisibleCheck.Value and not visibleFrom(camPos, part, model) then return end
-        if not bestScore or sd < bestScore then
-            best, bestScore = target, sd
+    -- Cheap filters (range, angle, FOV) run on every candidate; the expensive wall test only runs for the
+    -- candidates that could still win, nearest to the crosshair first.
+    local pool = {}
+    local function consider(zones, model, target)
+        for _, part in ipairs(zones) do
+            local to = part.Position - origin
+            local dist = to.Magnitude
+            if dist <= maxDist and dist > 1 then
+                local angle = math.acos(math.clamp(to.Unit:Dot(camDir), -1, 1))
+                if angle <= maxAngle then
+                    local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+                    if onScreen then
+                        local sd = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if not useFov or sd <= fov then
+                            pool[#pool + 1] = { part = part, model = model, target = target, sd = sd }
+                            return
+                        end
+                    end
+                end
+            end
         end
     end
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -276,20 +426,25 @@ local function bestTarget(origin, camDir)
             if folder and char then
                 local veh = seatedVehicle(char)
                 if not (veh and vehicleBlocks(veh)) then
-                    local part = pickZone(folder, camPos, mode, veh and SEATED_ZONES or nil)
-                    if part then
-                        consider(part, char, { plr = plr, part = part, seated = veh ~= nil })
-                    end
+                    local zones = zoneCandidates(folder, camPos, mode, veh and SEATED_ZONES or nil)
+                    consider(zones, char, { plr = plr, seated = veh ~= nil })
                 end
             end
         end
     end
     if Toggles.TargetNpcs and Toggles.TargetNpcs.Value then
         for _, entry in ipairs(npcCache) do
-            local part = pickZone(entry.model, camPos, mode)
-            if part then
-                consider(part, entry.visual, { npc = true, part = part })
-            end
+            consider(zoneCandidates(entry.model, camPos, mode), entry.visual, { npc = true })
+        end
+    end
+    table.sort(pool, function(x, y) return x.sd < y.sd end)
+    for i = 1, math.min(#pool, 4) do
+        local c = pool[i]
+        local point = clearPoint(camPos, origin, c.part, c.model)
+        if point then
+            best, bestScore = c.target, c.sd
+            best.part, best.point = c.part, point
+            break
         end
     end
     return best
@@ -321,13 +476,17 @@ if TirArme and hookfunction then
                         if t.npc then info = { char = t.part, name = t.part.Name } else return end
                     end
                     local char = info.char
-                    -- Sample a point inside the hitbox instead of its exact center.
-                    local size = t.part.Size
-                    local pos = t.part.Position + Vector3.new(
-                        (rng:NextNumber() - 0.5) * size.X * 0.35,
-                        (rng:NextNumber() - 0.5) * size.Y * 0.35,
-                        (rng:NextNumber() - 0.5) * size.Z * 0.35
-                    )
+                    -- t.point was already checked as clear of walls. Humanize only nudges it a little, in the
+                    -- hitbox's own axes, so the point stays inside the same zone.
+                    local pos = t.point
+                    if Toggles.Humanize.Value then
+                        local size = t.part.Size
+                        pos = pos + t.part.CFrame:VectorToWorldSpace(Vector3.new(
+                            (rng:NextNumber() - 0.5) * size.X * 0.15,
+                            (rng:NextNumber() - 0.5) * size.Y * 0.15,
+                            (rng:NextNumber() - 0.5) * size.Z * 0.15
+                        ))
+                    end
                     -- Rebuild every camera field around the redirected ray so camDir, origin, dir and hitPos agree.
                     local newCam = (pos - camOrigin).Unit
                     local along = (origin - camOrigin):Dot(newCam)
@@ -398,7 +557,7 @@ EspBox:AddToggle("EspHighlight", { Text = "Highlight", Default = false })
     :AddColorPicker("EspHighlightColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Highlight Color" })
 
 local EspCfg = Tabs.Visuals:AddRightGroupbox("ESP Settings")
-EspCfg:AddSlider("EspMaxDistance", { Text = "Max Distance", Default = 1000, Min = 50, Max = 3000, Rounding = 0, Suffix = " st" })
+EspCfg:AddSlider("EspMaxDistance", { Text = "Max Distance", Default = 1000, Min = 0, Max = 3000, Rounding = 0, Suffix = " st" })
 EspCfg:AddSlider("EspTextSize", { Text = "Text Size", Default = 13, Min = 9, Max = 24, Rounding = 0 })
 EspCfg:AddToggle("EspOutline", { Text = "Box Outline", Default = true })
 EspCfg:AddToggle("EspHideDead", { Text = "Hide Dead", Default = true })
@@ -443,23 +602,15 @@ local function buildGameTracers()
     return list
 end
 GAME_TRACERS = buildGameTracers()
-local gameTracerLabels = { "LUNAR" }
+local gameTracerLabels = {}
 for _, e in ipairs(GAME_TRACERS) do gameTracerLabels[#gameTracerLabels + 1] = e.label end
+if #gameTracerLabels == 0 then gameTracerLabels[1] = "LUNAR" end   -- only if the game's tracer modules cannot be read
+local defaultTracerIndex = table.find(gameTracerLabels, "Purple") or 1
 
 local TracerBox = Tabs.Visuals:AddRightGroupbox("Tracers")
 TracerBox:AddToggle("Tracers", { Text = "Enable Tracers", Default = true })
-    :AddColorPicker("TracerColor", { Default = Color3.fromRGB(142, 98, 255), Title = "Tracer Color" })
-TracerBox:AddToggle("TracerGradient", { Text = "Gradient", Default = true })
-    :AddColorPicker("TracerColor2", { Default = Color3.fromRGB(255, 255, 255), Title = "Gradient Color" })
-TracerBox:AddToggle("TracerGlow", { Text = "Glow", Default = true })
-TracerBox:AddSlider("TracerThickness", { Text = "Thickness", Default = 2, Min = 1, Max = 8, Rounding = 1 })
-TracerBox:AddSlider("TracerGlowWidth", { Text = "Glow Width", Default = 4, Min = 1.5, Max = 8, Rounding = 1, Suffix = "x" })
-TracerBox:AddSlider("TracerLifetime", { Text = "Lifetime", Default = 0.35, Min = 0.05, Max = 1.5, Rounding = 2, Suffix = " s" })
 TracerBox:AddDropdown("TracerOrigin", { Text = "Origin", Values = { "Muzzle", "Camera", "Gun Offset" }, Default = 1, Multi = false })
-TracerBox:AddDropdown("TracerGame", { Text = "Game Tracer", Values = gameTracerLabels, Default = 1, Multi = false })
-TracerBox:AddToggle("TracerShimmer", { Text = "Shimmer", Default = true })
-TracerBox:AddToggle("TracerImpact", { Text = "Impact Burst", Default = false })
-TracerBox:AddToggle("TracerMuzzleFlash", { Text = "Muzzle Flash", Default = true })
+TracerBox:AddDropdown("TracerGame", { Text = "Tracer", Values = gameTracerLabels, Default = defaultTracerIndex, Multi = false })
 
 ------------------------------------------------------------
 -- WORLD TAB (map awareness, lighting, radar, travel)
@@ -727,7 +878,7 @@ local function updateMarkers()
         return
     end
     local camPos = cam.CFrame.Position
-    local maxD = Options.WorldMarkerDistance.Value
+    local maxD = Options.WorldMarkerDistance.Value > 0 and Options.WorldMarkerDistance.Value or math.huge
     local vp = cam.ViewportSize
     local entries = {}
 
@@ -954,14 +1105,141 @@ local function updateRadar(now)
     end
 end
 
+local applyExtras, restoreExtras
+do
+-- World extras: colour grade, bloom, sun rays, custom ambient, no clouds, time lapse, server info HUD.
+-- Effects are created by this script (named LunarGW*) and destroyed on unload; game lighting is saved once and restored.
+local StatsService = game:GetService("Stats")
+local worldFx = {}
+local prevAmbient, prevLapse = false, false
+local cloudsRef = nil
+local lastExtras = nil
+local fpsAcc, fpsFrames, fpsValue = 0, 0, 60
+local infoText = nil
+
+local function ensureFx(class, name)
+    local inst = worldFx[name]
+    if inst and inst.Parent then return inst end
+    inst = Instance.new(class)
+    inst.Name = name
+    inst.Parent = Lighting
+    worldFx[name] = inst
+    return inst
+end
+
+local function dropFx(name)
+    local inst = worldFx[name]
+    if inst then pcall(function() inst:Destroy() end) end
+    worldFx[name] = nil
+end
+
+local function dropAllFx()
+    for name in pairs(worldFx) do dropFx(name) end
+end
+
+function applyExtras(now)
+    local dt = lastExtras and math.clamp(now - lastExtras, 0, 0.5) or 0
+    lastExtras = now
+
+    if Toggles.WorldGrade.Value then
+        local fx = ensureFx("ColorCorrectionEffect", "LunarGWGrade")
+        fx.Saturation = Options.WorldSaturation.Value
+        fx.Contrast = Options.WorldContrast.Value
+        fx.TintColor = Options.WorldTint.Value
+        fx.Enabled = true
+    else
+        dropFx("LunarGWGrade")
+    end
+
+    if Toggles.WorldBloom.Value then
+        local fx = ensureFx("BloomEffect", "LunarGWBloom")
+        fx.Intensity = Options.WorldBloomIntensity.Value
+        fx.Size = 28
+        fx.Threshold = 0.85
+    else
+        dropFx("LunarGWBloom")
+    end
+
+    if Toggles.WorldSunRays.Value then
+        local fx = ensureFx("SunRaysEffect", "LunarGWRays")
+        fx.Intensity = Options.WorldSunRaysIntensity.Value
+        fx.Spread = 0.8
+    else
+        dropFx("LunarGWRays")
+    end
+
+    local ambientOn = Toggles.WorldAmbient.Value and not Toggles.WorldFullbright.Value
+    if ambientOn then
+        saveLighting()
+        Lighting.Ambient = Options.WorldAmbientColor.Value
+        Lighting.OutdoorAmbient = Options.WorldAmbientColor.Value
+    elseif prevAmbient and lightingSaved and not Toggles.WorldFullbright.Value then
+        restoreBase()
+    end
+    prevAmbient = ambientOn
+
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    local clouds = terrain and terrain:FindFirstChildOfClass("Clouds")
+    if Toggles.WorldNoClouds.Value then
+        if clouds and clouds.Enabled then
+            cloudsRef = clouds
+            clouds.Enabled = false
+        end
+    elseif cloudsRef then
+        if cloudsRef.Parent then cloudsRef.Enabled = true end
+        cloudsRef = nil
+    end
+
+    local lapse = Toggles.WorldTimeLapse.Value and not Toggles.WorldCustomTime.Value
+    if lapse then
+        saveLighting()
+        Lighting.ClockTime = (Lighting.ClockTime + dt * Options.WorldTimeSpeed.Value) % 24
+    elseif prevLapse and lightingSaved and not Toggles.WorldCustomTime.Value then
+        Lighting.ClockTime = lightingSaved.clock
+    end
+    prevLapse = lapse
+
+    if Toggles.WorldInfo.Value and Drawing then
+        fpsAcc = fpsAcc + dt
+        fpsFrames = fpsFrames + 1
+        if fpsAcc >= 0.5 then
+            fpsValue = fpsFrames / fpsAcc
+            fpsAcc, fpsFrames = 0, 0
+        end
+        if not infoText then
+            infoText = wDraw("Text", { Size = 14, Outline = true, Center = false, Color = Color3.new(1, 1, 1), Visible = true })
+        end
+        if infoText then
+            local ping = 0
+            pcall(function() ping = StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+            local region = Workspace:GetAttribute("ServerRegion") or "?"
+            infoText.Text = string.format("FPS %d  |  Ping %d ms  |  Players %d/%d  |  %s  |  Server %s",
+                math.floor(fpsValue + 0.5), math.floor(ping + 0.5), #Players:GetPlayers(), Players.MaxPlayers, tostring(region), game.JobId:sub(1, 6))
+            infoText.Position = Vector2.new(12, 12)
+            infoText.Visible = true
+        end
+    elseif infoText then
+        infoText.Visible = false
+    end
+end
+
+function restoreExtras()
+    dropAllFx()
+    if cloudsRef and cloudsRef.Parent then cloudsRef.Enabled = true end
+    cloudsRef = nil
+    prevAmbient, prevLapse = false, false
+    infoText = nil
+end
+end
+
 local function updateWorld(now)
-    applyLighting(now)
     scanPois(now)
     updateMarkers()
     updateRadar(now)
 end
 
 local function restoreWorld()
+    pcall(restoreExtras)
     if lightingSaved then
         restoreBase()
         restorePost()
@@ -977,6 +1255,7 @@ local function restoreWorld()
     prevFov, prevZoom = false, false
     for _, d in ipairs(worldDrawings) do pcall(function() d:Remove() end) end
     worldDrawings = {}
+    infoText = nil
     worldMarkers = {}
     radarDots = {}
     radarBg = nil
@@ -1005,7 +1284,7 @@ MarkerBox:AddToggle("WorldMarkerPois", { Text = "Points of Interest", Default = 
 MarkerBox:AddToggle("WorldMarkerPlayers", { Text = "Players", Default = true })
 MarkerBox:AddToggle("WorldMarkerNpcs", { Text = "Bots / NPCs", Default = true })
 MarkerBox:AddToggle("WorldMarkerVehicles", { Text = "Vehicles", Default = true })
-MarkerBox:AddSlider("WorldMarkerDistance", { Text = "Max Distance", Default = 1200, Min = 50, Max = 4000, Rounding = 0, Suffix = " st" })
+MarkerBox:AddSlider("WorldMarkerDistance", { Text = "Max Distance", Default = 1200, Min = 0, Max = 4000, Rounding = 0, Suffix = " st" })
 MarkerBox:AddSlider("WorldMarkerSize", { Text = "Text Size", Default = 13, Min = 8, Max = 22, Rounding = 0 })
 
 local RadarBox = Tabs.World:AddRightGroupbox("Radar")
@@ -1066,6 +1345,24 @@ TravelBox:AddButton({
     end,
 })
 
+local AtmoBox = Tabs.World:AddLeftGroupbox("Atmosphere")
+AtmoBox:AddToggle("WorldGrade", { Text = "Color Grade", Default = false })
+    :AddColorPicker("WorldTint", { Default = Color3.fromRGB(255, 255, 255), Title = "Tint" })
+AtmoBox:AddSlider("WorldSaturation", { Text = "Saturation", Default = 0.2, Min = -1, Max = 1.5, Rounding = 2 })
+AtmoBox:AddSlider("WorldContrast", { Text = "Contrast", Default = 0.1, Min = -0.5, Max = 1, Rounding = 2 })
+AtmoBox:AddToggle("WorldBloom", { Text = "Bloom", Default = false })
+AtmoBox:AddSlider("WorldBloomIntensity", { Text = "Bloom Intensity", Default = 0.6, Min = 0, Max = 3, Rounding = 2 })
+AtmoBox:AddToggle("WorldSunRays", { Text = "Sun Rays", Default = false })
+AtmoBox:AddSlider("WorldSunRaysIntensity", { Text = "Sun Rays Intensity", Default = 0.15, Min = 0, Max = 1, Rounding = 2 })
+AtmoBox:AddToggle("WorldAmbient", { Text = "Custom Ambient", Default = false })
+    :AddColorPicker("WorldAmbientColor", { Default = Color3.fromRGB(120, 90, 200), Title = "Ambient Color" })
+AtmoBox:AddToggle("WorldNoClouds", { Text = "No Clouds", Default = false })
+AtmoBox:AddToggle("WorldTimeLapse", { Text = "Time Lapse", Default = false })
+AtmoBox:AddSlider("WorldTimeSpeed", { Text = "Lapse Speed", Default = 0.25, Min = 0.02, Max = 3, Rounding = 2, Suffix = " h/s" })
+
+local HudBox = Tabs.World:AddRightGroupbox("Server Info")
+HudBox:AddToggle("WorldInfo", { Text = "Show FPS / Ping / Players", Default = false })
+
 ------------------------------------------------------------
 -- SKINS TAB (game camos + rainbow weapons)
 ------------------------------------------------------------
@@ -1090,7 +1387,7 @@ local function getCatalogueMods()
     return nil
 end
 
-local GAME_SKIN_LABELS = { "None (Stock)" }
+local GAME_SKIN_LABELS = { "None" }
 local GAME_SKIN_BY_LABEL = {}
 local GAME_SKIN_ORDER = {}
 
@@ -1103,12 +1400,14 @@ local function buildGameSkins()
         if type(def) == "table" then
             local name = tostring(def.name or id)
             local rarity = def.Rarity and (" [" .. tostring(def.Rarity) .. "]") or ""
-            local label = name .. rarity .. " (" .. tostring(id) .. ")"
-            list[#list + 1] = { id = tostring(id), label = label, name = name }
+            list[#list + 1] = { id = tostring(id), label = name .. rarity, name = name }
         end
     end
-    table.sort(list, function(a, b) return a.name:lower() < b.name:lower() end)
+    table.sort(list, function(a, b) return a.name:lower() < b.name:lower() or (a.name:lower() == b.name:lower() and a.id < b.id) end)
+    local seen = {}
+    for _, e in ipairs(list) do seen[e.label] = (seen[e.label] or 0) + 1 end
     for _, e in ipairs(list) do
+        if seen[e.label] > 1 then e.label = e.label .. " " .. e.id end   -- only when two camos share a name
         GAME_SKIN_LABELS[#GAME_SKIN_LABELS + 1] = e.label
         GAME_SKIN_BY_LABEL[e.label] = e.id
         GAME_SKIN_ORDER[#GAME_SKIN_ORDER + 1] = e.id
@@ -1512,6 +1811,7 @@ local function spawnTracer(args)
         emitGameTracer(gameLabel, startWorld, hit)
         return
     end
+    if not Options.TracerColor then return end   -- the overlay tracer has no controls any more
     local s2, sOn = cam:WorldToViewportPoint(startWorld)
     local e2, eOn = cam:WorldToViewportPoint(hit)
     if not sOn or not eOn or s2.Z <= 0 or e2.Z <= 0 then return end
@@ -1811,25 +2111,63 @@ local function hideEsp(o)
     if o.hl then o.hl.Enabled = false end
 end
 
+-- Screen rectangle that encloses the whole character: the 8 corners of every body part, projected, so the box follows
+-- crouching, prone, rolling, swimming and seated poses instead of assuming a standing R15 rig.
+local BODY_PARTS = {
+    "Head", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot",
+    "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg",
+}
+local CORNER_SIGNS = {}
+for _, sx in ipairs({ -0.5, 0.5 }) do
+    for _, sy in ipairs({ -0.5, 0.5 }) do
+        for _, sz in ipairs({ -0.5, 0.5 }) do CORNER_SIGNS[#CORNER_SIGNS + 1] = Vector3.new(sx, sy, sz) end
+    end
+end
+
+local function screenBox(char)
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    local seen = 0
+    for _, name in ipairs(BODY_PARTS) do
+        local part = char:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            local cf, size = part.CFrame, part.Size
+            for _, sign in ipairs(CORNER_SIGNS) do
+                local p = Camera:WorldToViewportPoint(cf:PointToWorldSpace(sign * size))
+                if p.Z > 0 then
+                    seen = seen + 1
+                    if p.X < minX then minX = p.X end
+                    if p.X > maxX then maxX = p.X end
+                    if p.Y < minY then minY = p.Y end
+                    if p.Y > maxY then maxY = p.Y end
+                end
+            end
+        end
+    end
+    if seen == 0 or maxX - minX < 1 or maxY - minY < 1 then return nil end
+    local pad = 2
+    return minX - pad, minY - pad, maxX + pad, maxY + pad
+end
+
 local function renderEsp(o, char, hum, head, root, label, on)
     local show = on and char and hum and head and root and Camera
         and not (Toggles.EspHideDead.Value and hum.Health <= 0)
     local dist = show and (root.Position - Camera.CFrame.Position).Magnitude or 0
-    if show and dist > Options.EspMaxDistance.Value then show = false end
-    local top, topOn, bottom, bottomOn
+    if show and Options.EspMaxDistance.Value > 0 and dist > Options.EspMaxDistance.Value then show = false end
+    local bx0, by0, bx1, by1
     if show then
-        top, topOn = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
-        bottom, bottomOn = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
-        if not (topOn or bottomOn) or top.Z <= 0 then show = false end
+        bx0, by0, bx1, by1 = screenBox(char)
+        if not bx0 then show = false end
     end
     if not show then
         hideEsp(o)
         return
     end
-    local height = math.abs(bottom.Y - top.Y)
-    local width = height * 0.55
-    local x = top.X - width / 2
-    local y = top.Y
+    local height = by1 - by0
+    local width = bx1 - bx0
+    local x = bx0
+    local y = by0
+    local top = { X = (bx0 + bx1) / 2 }
     local size = Vector2.new(width, height)
     local pos = Vector2.new(x, y)
 
@@ -1977,6 +2315,131 @@ end
 
 Players.PlayerRemoving:Connect(removeEsp)
 
+------------------------------------------------------------
+-- LOOT / AIRDROP ESP
+-- Airdrops: instances tagged "AirdropCaisse" (attributes Arme = item, Preneur = taken, Partir = leaving), the same
+-- tag the game's AirdropArmeClient follows. Ground loot: direct children of the loot folders below. Folder names come
+-- from the workspace listing; their contents only exist while something is dropped, so entries are unverified until
+-- a drop is seen in-game.
+------------------------------------------------------------
+local LOOT_FOLDERS = {
+    CaissesAuSol = { label = "Crate", color = Color3.fromRGB(255, 200, 80) },
+    ButinLocal = { label = "Loot", color = Color3.fromRGB(255, 200, 80) },
+    ButinAuSol = { label = "Loot", color = Color3.fromRGB(255, 200, 80) },
+    SacsArgentAuSol = { label = "Cash bag", color = Color3.fromRGB(80, 225, 95) },
+    SacsBijouxAuSol = { label = "Jewel bag", color = Color3.fromRGB(120, 220, 255) },
+    CambriolageAuSol = { label = "Burglary loot", color = Color3.fromRGB(255, 200, 80) },
+    PileArgentLocal = { label = "Cash pile", color = Color3.fromRGB(80, 225, 95) },
+    BraquageObjets = { label = "Heist item", color = Color3.fromRGB(255, 140, 60) },
+}
+local AIRDROP_COLOR = Color3.fromRGB(255, 90, 200)
+local MAX_LOOT_ENTRIES = 150
+
+local LootBox = Tabs.Visuals:AddLeftGroupbox("Loot / Airdrop ESP")
+LootBox:AddToggle("LootEsp", { Text = "Loot ESP", Default = false })
+LootBox:AddToggle("LootAirdrops", { Text = "Airdrops", Default = true })
+LootBox:AddToggle("LootGround", { Text = "Ground Loot", Default = true })
+LootBox:AddSlider("LootMaxDistance", { Text = "Max Distance", Default = 0, Min = 0, Max = 4000, Rounding = 0, Suffix = " st" })
+LootBox:AddSlider("LootTextSize", { Text = "Text Size", Default = 13, Min = 8, Max = 22, Rounding = 0 })
+
+local lootTexts = {}   -- [instance] = Drawing Text
+local lootEntries = {}
+local lastLootScan = 0
+
+local function lootPosition(inst)
+    local collision = inst:FindFirstChild("Collision")
+    if collision and collision:IsA("BasePart") then return collision.Position end
+    if inst:IsA("BasePart") then return inst.Position end
+    return pivotOf(inst)
+end
+
+local function scanLoot(now)
+    if now - lastLootScan < 1 then return end
+    lastLootScan = now
+    local list = {}
+    if Toggles.LootAirdrops.Value then
+        for _, inst in ipairs(CollectionService:GetTagged("AirdropCaisse")) do
+            if inst:IsDescendantOf(Workspace) and not inst:GetAttribute("Preneur") and not inst:GetAttribute("Partir") then
+                local pos = lootPosition(inst)
+                if pos then
+                    local item = inst:GetAttribute("Arme")
+                    list[#list + 1] = {
+                        inst = inst, pos = pos, color = AIRDROP_COLOR,
+                        label = "AIRDROP" .. (type(item) == "string" and (": " .. item) or ""),
+                    }
+                end
+            end
+        end
+    end
+    if Toggles.LootGround.Value then
+        for folderName, def in pairs(LOOT_FOLDERS) do
+            local folder = Workspace:FindFirstChild(folderName)
+            if folder then
+                for _, child in ipairs(folder:GetChildren()) do
+                    if #list >= MAX_LOOT_ENTRIES then break end
+                    local pos = lootPosition(child)
+                    if pos then
+                        list[#list + 1] = { inst = child, pos = pos, color = def.color, label = def.label .. ": " .. child.Name }
+                    end
+                end
+            end
+        end
+    end
+    lootEntries = list
+end
+
+local function updateLoot()
+    local cam = Camera
+    if not Drawing or not cam then return end
+    if not Toggles.LootEsp.Value then
+        for _, t in pairs(lootTexts) do t.Visible = false end
+        return
+    end
+    local now = os.clock()
+    scanLoot(now)
+    local camPos = cam.CFrame.Position
+    local maxD = Options.LootMaxDistance.Value > 0 and Options.LootMaxDistance.Value or math.huge
+    local active = {}
+    for _, e in ipairs(lootEntries) do
+        if e.inst.Parent then
+            local dist = (e.pos - camPos).Magnitude
+            if dist <= maxD then
+                local sp = cam:WorldToViewportPoint(e.pos)
+                if sp.Z > 0 then
+                    local t = lootTexts[e.inst]
+                    if not t then
+                        t = Drawing.new("Text")
+                        t.Center = true
+                        t.Outline = true
+                        t.Font = 2
+                        lootTexts[e.inst] = t
+                    end
+                    t.Text = string.format("%s  %dst", e.label, math.floor(dist))
+                    t.Color = e.color
+                    t.Size = Options.LootTextSize.Value
+                    t.Position = Vector2.new(sp.X, sp.Y)
+                    t.Visible = true
+                    active[e.inst] = true
+                end
+            end
+        end
+    end
+    for inst, t in pairs(lootTexts) do
+        if not active[inst] then
+            t.Visible = false
+            if not inst.Parent then
+                pcall(function() t:Remove() end)
+                lootTexts[inst] = nil
+            end
+        end
+    end
+end
+
+local function clearLoot()
+    for _, t in pairs(lootTexts) do pcall(function() t:Remove() end) end
+    lootTexts, lootEntries = {}, {}
+end
+
 local renderConn = RunService.RenderStepped:Connect(function()
     Camera = Workspace.CurrentCamera
     if fovLine and Camera then
@@ -1994,6 +2457,7 @@ local renderConn = RunService.RenderStepped:Connect(function()
         fovFill.Transparency = 1 - Options.FovTransparency.Value
     end
     pcall(updateEsp)
+    pcall(updateLoot)
     pcall(updateTracers, os.clock())
     local wok, werr = pcall(updateWorld, os.clock())
     if not wok and not worldErrLogged then
@@ -2006,6 +2470,592 @@ local renderConn = RunService.RenderStepped:Connect(function()
         warn("[LUNAR Skins] " .. tostring(serr))
     end
 end)
+
+-- The game has 11 scripts that rewrite Lighting (zone ambience, graphics settings, night lights...). Measured with Fullbright on:
+-- about 4 frames per second had the game's value in Stepped / Heartbeat / PostSimulation, i.e. the game wrote after our render
+-- step and those frames were drawn without the override (the flicker). So the override runs in every phase of the frame and is
+-- re-applied the moment the game touches a Lighting property.
+local lightGuard = { conns = {} }
+do
+    local inPass = false
+    local function pass()
+        if inPass or not Alive then return end
+        inPass = true
+        local now = os.clock()
+        pcall(applyLighting, now)
+        pcall(applyExtras, now)
+        inPass = false
+    end
+    RunService:BindToRenderStep("LunarGWLighting", Enum.RenderPriority.Last.Value + 1, pass)
+    local conns = lightGuard.conns
+    conns[#conns + 1] = RunService.Stepped:Connect(pass)
+    conns[#conns + 1] = RunService.Heartbeat:Connect(pass)
+    for _, prop in ipairs({ "Ambient", "OutdoorAmbient", "Brightness", "ExposureCompensation", "FogStart", "FogEnd", "FogColor", "GlobalShadows" }) do
+        conns[#conns + 1] = Lighting:GetPropertyChangedSignal(prop):Connect(pass)
+    end
+    -- ClockTime is written by Time Lapse itself, so it is only watched for a fixed Custom Time.
+    conns[#conns + 1] = Lighting:GetPropertyChangedSignal("ClockTime"):Connect(function()
+        if Toggles.WorldCustomTime and Toggles.WorldCustomTime.Value then pass() end
+    end)
+    local atmoConns = {}
+    local function watchAtmosphere()
+        for _, c in ipairs(atmoConns) do c:Disconnect() end
+        atmoConns = {}
+        local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+        if not atmo then return end
+        for _, prop in ipairs({ "Density", "Haze", "Offset" }) do
+            atmoConns[#atmoConns + 1] = atmo:GetPropertyChangedSignal(prop):Connect(pass)
+        end
+    end
+    watchAtmosphere()
+    conns[#conns + 1] = Lighting.ChildAdded:Connect(function()
+        watchAtmosphere()
+        pass()
+    end)
+    conns[#conns + 1] = { Disconnect = function() for _, c in ipairs(atmoConns) do c:Disconnect() end end }
+end
+
+------------------------------------------------------------
+-- AVATAR OUTFITS (Skins tab)
+-- The game's wardrobe (GardeRobeClient) equips clothing with Remotes.Wardrobe.AppliquerTenue:InvokeServer(itemIds, tryOnId)
+-- and returns the list of ids the server accepted; Wardrobe.LireEtatTenue returns { current = worn ids, ... }; paid items
+-- are bought with Wardrobe.AcheterPiece(id). Item ids and names come from ReplicatedStorage.CatalogueGardeRobe.
+-- Outfits are applied on the server, so other players should see them (not checked from another account). Items the account does not own are refused by the server.
+------------------------------------------------------------
+local HttpService = game:GetService("HttpService")
+local WardrobeRemotes = ReplicatedStorage:FindFirstChild("Wardrobe")
+local WardrobeCatalogue
+pcall(function() WardrobeCatalogue = require(ReplicatedStorage:WaitForChild("CatalogueGardeRobe", 5)) end)
+local WardrobePrices
+pcall(function() WardrobePrices = require(ReplicatedStorage:WaitForChild("PrixGardeRobe", 5)) end)
+
+local OUTFIT_FILE = "LUNAR/guild-wars/outfits.json"
+-- Built-in outfits are complete: hair, top, pants, vest, headgear and glasses or mask. Applying one replaces everything worn.
+-- The server accepts at most 6 pieces per outfit (hair counts) and refuses priced items that are not bought; the pieces
+-- marked (paid) are refused until bought. Pants "with shoes" cover the shoes slot without spending a piece.
+local BUILTIN_OUTFITS = {
+    ["SWAT Black Ops"] = { 16023264914, 115612379232886, 94189216670201, 91134346258503, 119507919512585, 136457733167605 },
+    -- Wolf Cut, Black Essential Zip Up Hoodie, Ryon Black Camo Baggy Pants, FBI Pouch Vest, Green Military Helmet, Black Shades
+    ["Police Tactical"] = { 135938131411112, 137396789204984, 89388606824716, 81056234467054, 116839374752146, 91173065156014 },
+    -- Short Curly Locs, Dark Fitted Jacket, black sweats with shoes, Police Pouch Vest, Black Panama Boonie, Tactical Sport Sunglasses
+    ["Camo Soldier"] = { 128439303924172, 129673654249049, 71544275749409, 124152070588435, 119507919512585, 91173065156014 },
+    -- Messy Locs, Black Baggy Grunge Zip Up Jacket, Camo Woodland Military Pants, Mixpat Green Camo Vest, Green Military Helmet, Tactical Sport Sunglasses
+    ["Arctic Ops"] = { 97237322812192, 88672373322477, 112884831889813, 126554997186268, 63689493, 119089519451866 },
+    -- Curly Taper Fade + Band, White Designer Sweater, White Street Baggy Pants, Arctic White Armored Vest, Hunter Snow Cap, Ski Goggles
+    ["Hypebeast Black"] = { 75789488984068, 12444207285, 112286278969434, -170201, 136457733167605 },
+    -- Dreads + Cross Charms, Black Drip Hoodie, Y2K Drip Streetwear Jeans (Black), Tactical Pouch Vest Black, Black Shades
+    ["Grim Reaper"] = { 140086831576837, 86925897661263, 92619228568961, -170201, 108784427072546, 91173065156014 },
+    -- Long Messy Samurai, Black Hooded Sweatshirt, GRIM Baggy Pants, Tactical Pouch Vest Black, Black Neck Gaiter (paid 23000), Tactical Sport Sunglasses
+    ["Hacker"] = { 74060993334371, 115841512561984, 138505069557207, 89000003929646, 91134346258503, 136457733167605 },
+    -- Messy Hair 2, Hex Black Hoodie, Black Wide Sweatpants, Hacker Mask (paid 28000), FBI Pouch Vest, Black Shades
+    ["Joker"] = { 104316393037531, 129673654249049, 125804848705220, 128828738250065, -170201 },
+    -- Red Liberty Spikes, Black Baggy Grunge Zip Up Jacket, Stay Wild Clown Baggy Pants, Joker Mask (paid 28000), Tactical Pouch Vest Black
+    -- Server-tested pieces only (refused ones removed); ids come from the wardrobe catalogue dumps.
+    ["Favela Sniper"] = { 15612124345, 90866330053141, 96165813273531, 130873077687906, 136457733167605, -170201 },
+    ["Rio Carbono"] = { 97237322812192, 74204745176379, 112286278969434, 99992153512810, 72462982984413, 102957291927600 },
+    ["Cartel Diamante"] = { 75789488984068, 71543162508370, 98433770023257, 18194863735, 14012017490 },
+    ["Sombra Fantasma"] = { 102680315150792, 134433458261581, 93763107616135, 139485030923855, 136457733167605 },
+    ["Hellstar Profeta"] = { 104316393037531, 108443667753458, 112064518352507, 17611181557, 125253120217128, -170202 },
+    ["Bape Mercenario"] = { 128439303924172, 136167926153355, 94189216670201, 102675841456648, 73738603920572, 116839374752146 },
+    ["Spider Dominador"] = { 16023264914, 83184493768015, 82990722534096, 16491672397, 103944570297315 },
+    ["Paulista Noir"] = { 119924338734948, 137396789204984, 18964450118, 14012017490, 117607644753191 },
+    ["Carioca Kamikaze"] = { 135938131411112, 86455466542209, 92344629477926, 115936768450272, -170102 },
+}
+local BUILTIN_ORDER = { "SWAT Black Ops", "Police Tactical", "Camo Soldier", "Arctic Ops", "Hypebeast Black", "Grim Reaper", "Hacker", "Joker",
+    "Favela Sniper", "Rio Carbono", "Cartel Diamante", "Sombra Fantasma", "Hellstar Profeta", "Bape Mercenario", "Spider Dominador", "Paulista Noir", "Carioca Kamikaze" }
+
+local itemNames, itemSlots = {}, {}
+if WardrobeCatalogue and WardrobeCatalogue.categories then
+    for _, cat in ipairs(WardrobeCatalogue.categories) do
+        for _, it in ipairs(cat.items or {}) do
+            if type(it) == "table" then itemNames[it[1]] = it[2] itemSlots[it[1]] = cat.name end
+        end
+    end
+end
+local function itemLabel(id) return itemNames[id] or tostring(id) end
+
+local savedOutfits, savedOrder = {}, {}
+local function loadOutfits()
+    savedOutfits, savedOrder = {}, {}
+    local ok, raw = pcall(function() return readfile(OUTFIT_FILE) end)
+    if not ok or type(raw) ~= "string" then return end
+    local okj, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not okj or type(data) ~= "table" then return end
+    for _, entry in ipairs(data) do
+        if type(entry) == "table" and type(entry.name) == "string" and type(entry.items) == "table" then
+            savedOutfits[entry.name] = entry.items
+            savedOrder[#savedOrder + 1] = entry.name
+        end
+    end
+end
+local function persistOutfits()
+    local list = {}
+    for _, name in ipairs(savedOrder) do list[#list + 1] = { name = name, items = savedOutfits[name] } end
+    pcall(function()
+        if makefolder and isfolder then
+            if not isfolder("LUNAR") then makefolder("LUNAR") end
+            if not isfolder("LUNAR/guild-wars") then makefolder("LUNAR/guild-wars") end
+        end
+        writefile(OUTFIT_FILE, HttpService:JSONEncode(list))
+    end)
+end
+loadOutfits()
+
+local function outfitNames()
+    local names = {}
+    for _, n in ipairs(BUILTIN_ORDER) do names[#names + 1] = n end
+    for _, n in ipairs(savedOrder) do names[#names + 1] = n end
+    return names
+end
+
+local function readWorn()
+    if not WardrobeRemotes then return nil end
+    local lire = WardrobeRemotes:FindFirstChild("LireEtatTenue")
+    if not lire then return nil end
+    local ok, state = pcall(lire.InvokeServer, lire)
+    if not ok or type(state) ~= "table" or type(state.current) ~= "table" then return nil end
+    local list = {}
+    for _, id in ipairs(state.current) do list[#list + 1] = id end
+    return list
+end
+
+local startupOutfit = nil   -- what the account wore when the script loaded; used by "Restore Startup Outfit"
+
+local function slotOf(id)
+    local obj = WardrobeCatalogue and WardrobeCatalogue.objets and WardrobeCatalogue.objets[id]
+    return obj and (obj.slot or obj.category) or itemSlots[id]
+end
+
+-- Keeps the worn items whose slot the preset does not touch, then adds the preset pieces.
+local function mergeOutfit(base, extra)
+    local replaced = {}
+    for _, id in ipairs(extra) do
+        local slot = slotOf(id)
+        if slot then replaced[slot] = true end
+    end
+    local out = {}
+    for _, id in ipairs(base) do
+        local slot = slotOf(id)
+        if not (slot and replaced[slot]) and not table.find(extra, id) then out[#out + 1] = id end
+    end
+    for _, id in ipairs(extra) do out[#out + 1] = id end
+    return out
+end
+
+local function applyItems(items)
+    local aplique = WardrobeRemotes and WardrobeRemotes:FindFirstChild("AppliquerTenue")
+    if not aplique then return nil, "Wardrobe.AppliquerTenue not found" end
+    local ok, accepted = pcall(aplique.InvokeServer, aplique, items, nil)
+    if not ok or type(accepted) ~= "table" then return nil, "request failed" end
+    local acceptedSet = {}
+    for _, id in ipairs(accepted) do acceptedSet[id] = true end
+    local refused = {}
+    for _, id in ipairs(items) do
+        if not acceptedSet[id] then refused[#refused + 1] = id end
+    end
+    return refused
+end
+
+local function equipOutfit(name)
+    task.spawn(function()
+        if not WardrobeRemotes then
+            Library:Notify({ Title = "Outfits", Description = "Wardrobe remotes not found.", Type = "Error", Time = 4 })
+            return
+        end
+        local worn = readWorn()
+        if not worn then
+            Library:Notify({ Title = "Outfits", Description = "Could not read the current outfit.", Type = "Error", Time = 4 })
+            return
+        end
+        if not startupOutfit then startupOutfit = worn end
+        local items
+        if BUILTIN_OUTFITS[name] then
+            items = table.clone(BUILTIN_OUTFITS[name])
+        elseif savedOutfits[name] then
+            items = savedOutfits[name]
+        else
+            return
+        end
+        local refused, err = applyItems(items)
+        if not refused then
+            Library:Notify({ Title = "Outfits", Description = tostring(err), Type = "Error", Time = 4 })
+            return
+        end
+        local bought = {}
+        if #refused > 0 and Toggles.OutfitBuy.Value then
+            local comprar = WardrobeRemotes:FindFirstChild("AcheterPiece")
+            for _, id in ipairs(refused) do
+                local price = WardrobePrices and WardrobePrices.prix and select(2, pcall(WardrobePrices.prix, id))
+                if comprar and type(price) == "number" and price > 0 then
+                    local okb = pcall(comprar.InvokeServer, comprar, id)
+                    if okb then bought[#bought + 1] = id end
+                    task.wait(0.3)
+                end
+            end
+            if #bought > 0 then refused = applyItems(items) or refused end
+        end
+        local lines = { name .. ": " .. (#items - #refused) .. "/" .. #items .. " pieces applied" }
+        if #refused > 0 then
+            local names = {}
+            for _, id in ipairs(refused) do names[#names + 1] = itemLabel(id) end
+            local cost = 0
+            for _, id in ipairs(refused) do
+                local okp, price = pcall(WardrobePrices and WardrobePrices.prix or function() end, id)
+                if okp and type(price) == "number" then cost = cost + price end
+            end
+            lines[#lines + 1] = "Refused (not owned): " .. table.concat(names, ", ")
+            if cost > 0 then lines[#lines + 1] = string.format("Buying them costs $%d (toggle 'Buy missing paid items')", cost) end
+        end
+        if #bought > 0 then lines[#lines + 1] = "Bought " .. #bought .. " item(s)" end
+        Library:Notify({ Title = "Outfits", Description = table.concat(lines, "\n"), Type = #refused > 0 and "Warning" or "Success", Time = 7 })
+    end)
+end
+
+local OutfitBox = Tabs.Skins:AddRightGroupbox("Avatar Outfits")
+OutfitBox:AddDropdown("OutfitPick", { Text = "Outfit", Values = outfitNames(), Default = 1, Multi = false })
+OutfitBox:AddButton({ Text = "Equip Outfit", Func = function() equipOutfit(Options.OutfitPick.Value) end })
+OutfitBox:AddButton({
+    Text = "Restore Startup Outfit",
+    Func = function()
+        if not startupOutfit then
+            Library:Notify({ Title = "Outfits", Description = "Nothing to restore yet (no outfit was equipped).", Type = "Warning", Time = 3 })
+            return
+        end
+        task.spawn(function()
+            local refused = applyItems(startupOutfit)
+            Library:Notify({ Title = "Outfits", Description = refused and "Startup outfit restored." or "Restore failed.", Type = refused and "Success" or "Error", Time = 3 })
+        end)
+    end,
+})
+OutfitBox:AddDivider()
+local hasInput = pcall(function() OutfitBox:AddInput("OutfitName", { Text = "Save current as", Default = "", Placeholder = "Outfit name" }) end)
+OutfitBox:AddButton({
+    Text = "Save Current Outfit",
+    Func = function()
+        local name = hasInput and Options.OutfitName and tostring(Options.OutfitName.Value or "") or ""
+        name = name:gsub("^%s+", ""):gsub("%s+$", "")
+        if name == "" then name = "Outfit " .. (#savedOrder + 1) end
+        if BUILTIN_OUTFITS[name] then
+            Library:Notify({ Title = "Outfits", Description = "That name belongs to a built-in outfit.", Type = "Warning", Time = 3 })
+            return
+        end
+        task.spawn(function()
+            local worn = readWorn()
+            if not worn then
+                Library:Notify({ Title = "Outfits", Description = "Could not read the current outfit.", Type = "Error", Time = 3 })
+                return
+            end
+            if not savedOutfits[name] then savedOrder[#savedOrder + 1] = name end
+            savedOutfits[name] = worn
+            persistOutfits()
+            pcall(function() Options.OutfitPick:SetValues(outfitNames()) end)
+            pcall(function() Options.OutfitPick:SetValue(name) end)
+            Library:Notify({ Title = "Outfits", Description = "Saved '" .. name .. "' (" .. #worn .. " pieces).", Type = "Success", Time = 3 })
+        end)
+    end,
+})
+OutfitBox:AddButton({
+    Text = "Delete Selected",
+    Func = function()
+        local name = Options.OutfitPick.Value
+        if not savedOutfits[name] then
+            Library:Notify({ Title = "Outfits", Description = "Built-in outfits cannot be deleted.", Type = "Warning", Time = 3 })
+            return
+        end
+        savedOutfits[name] = nil
+        table.remove(savedOrder, table.find(savedOrder, name))
+        persistOutfits()
+        pcall(function() Options.OutfitPick:SetValues(outfitNames()) end)
+        pcall(function() Options.OutfitPick:SetValue(BUILTIN_ORDER[1]) end)
+    end,
+})
+OutfitBox:AddToggle("OutfitBuy", { Text = "Buy missing paid items", Default = false })
+
+------------------------------------------------------------
+-- MISC TAB: multi case opener
+-- The game's CaissesV2Client opens a case with Remotes.OuvrirCaisse:InvokeServer(caseId, currency) and gets back
+-- { ok = true, weapon = <item> }; the cinematic is client-side only. Here the same call is repeated N times.
+-- Case ids and prices come from Weapons.CaissesArmes / ReplicatedStorage.CaissesAccessoires:
+--   Legendary (Black Market Case) 37000 money / 30 tags, AttElite (Attachment Case) 30000 money / 40 tags.
+------------------------------------------------------------
+local OuvrirCaisse
+pcall(function() OuvrirCaisse = ReplicatedStorage:WaitForChild("Remotes", 10):WaitForChild("OuvrirCaisse", 10) end)
+
+local CASE_IDS = {
+    ["Weapon Case"] = "Legendary",
+    ["Attachment Case"] = "AttElite",
+}
+local CASE_NAMES = { "Weapon Case", "Attachment Case" }
+local MAX_CASES_PER_RUN = 100
+
+local CaseBox = Tabs.Misc:AddLeftGroupbox("Case Opener")
+CaseBox:AddDropdown("CaseType", { Text = "Case", Values = CASE_NAMES, Default = 1, Multi = false })
+CaseBox:AddDropdown("CaseCurrency", { Text = "Pay with", Values = { "Money", "Tags" }, Default = 1, Multi = false })
+CaseBox:AddSlider("CaseAmount", { Text = "Cases to open", Default = 5, Min = 1, Max = MAX_CASES_PER_RUN, Rounding = 0 })
+CaseBox:AddSlider("CaseDelay", { Text = "Delay between cases", Default = 0.4, Min = 0.1, Max = 3, Rounding = 1, Suffix = " s" })
+local CaseStatus = CaseBox:AddLabel("Idle")
+
+local caseRunning, caseStop = false, false
+
+local function caseSay(text)
+    pcall(function() CaseStatus:SetText(text) end)
+end
+
+local function describeReply(reply)
+    if type(reply) ~= "table" then return tostring(reply) end
+    local parts = {}
+    for k, v in pairs(reply) do
+        if k ~= "ok" then parts[#parts + 1] = tostring(k) .. "=" .. tostring(v) end
+    end
+    table.sort(parts)
+    return #parts > 0 and table.concat(parts, ", ") or "ok=false"
+end
+
+local function openCases()
+    if caseRunning then
+        Library:Notify({ Title = "Case Opener", Description = "Already opening cases.", Type = "Warning", Time = 3 })
+        return
+    end
+    if not OuvrirCaisse then
+        Library:Notify({ Title = "Case Opener", Description = "Remotes.OuvrirCaisse not found.", Type = "Error", Time = 4 })
+        return
+    end
+    local caseId = CASE_IDS[Options.CaseType.Value]
+    local currency = Options.CaseCurrency.Value
+    local total = math.clamp(math.floor(Options.CaseAmount.Value), 1, MAX_CASES_PER_RUN)
+    local delay = Options.CaseDelay.Value
+    if not caseId then return end
+    caseRunning, caseStop = true, false
+    task.spawn(function()
+        local opened, tally, order, stopReason = 0, {}, {}, nil
+        for i = 1, total do
+            if not Alive or caseStop then stopReason = "stopped" break end
+            -- The server answers { err = "busy", left = seconds } while the previous case is still on cooldown:
+            -- wait exactly that long and ask again instead of treating it as a failure.
+            local ok, reply
+            for attempt = 1, 6 do
+                ok, reply = pcall(OuvrirCaisse.InvokeServer, OuvrirCaisse, caseId, currency)
+                if ok and type(reply) == "table" and reply.err == "busy" and attempt < 6 then
+                    caseSay(string.format("Cooldown, waiting %.1fs (%d / %d)", tonumber(reply.left) or 1, opened, total))
+                    task.wait(math.clamp((tonumber(reply.left) or 1) + 0.1, 0.1, 5))
+                    if not Alive or caseStop then break end
+                else
+                    break
+                end
+            end
+            if not Alive or caseStop then stopReason = "stopped" break end
+            if not ok or type(reply) ~= "table" or not reply.ok then
+                stopReason = "server refused: " .. describeReply(ok and reply or "request failed")
+                break
+            end
+            opened = opened + 1
+            local item = tostring(reply.weapon)
+            if not tally[item] then tally[item] = 0 order[#order + 1] = item end
+            tally[item] = tally[item] + 1
+            caseSay(string.format("Opened %d / %d", opened, total))
+            if i < total then task.wait(delay) end
+        end
+        caseRunning = false
+        caseSay(stopReason and ("Stopped at " .. opened .. ": " .. stopReason) or ("Done: " .. opened .. " opened"))
+        local lines = {}
+        for _, item in ipairs(order) do lines[#lines + 1] = tally[item] .. "x " .. item end
+        Library:Notify({
+            Title = "Case Opener",
+            Description = string.format("%d opened%s\n%s", opened, stopReason and (" - " .. stopReason) or "", table.concat(lines, ", ")),
+            Type = stopReason and "Warning" or "Success",
+            Time = 8,
+        })
+    end)
+end
+
+CaseBox:AddButton({ Text = "Open Cases", Func = openCases })
+CaseBox:AddButton({ Text = "Stop", Func = function() caseStop = true end })
+
+------------------------------------------------------------
+-- ZOMBIE FARM (Farm Zombies tab)
+-- Farm-zone zombies are client-side puppets (Workspace.QuartierLocal). The game's HoodClient keeps them in a state table
+-- (pnjs[id] = { id, state, position, corps = { model } }) that is reachable as the first upvalue of
+-- ReplicatedStorage.Weapons.EtatLocal.tirQuartier. A hit is reported with PNJQuartier.CanalPnj:FireServer("shot", id, hitPos, isHead);
+-- the server applies the held weapon's damage (measured: 7 AK head shots killed one zombie).
+-- Looting a dead zombie is state.Butin.fouiller(corps): it needs corps.pretFouille and corps.proche (game-side range check,
+-- about 45 studs horizontal / 20 vertical) and sends CanalPnj:FireServer("loot", id, torsoPosition).
+------------------------------------------------------------
+local zombieState, afkConn = nil, nil
+do
+local ZOMBIE_REMOTE_LABEL = "Idle"
+local zombieShots, zombieSession = 0, 0
+
+local function resolveZombieState()
+    if zombieState and zombieState.pnjs and zombieState.remote and zombieState.remote.Parent then return zombieState end
+    zombieState = nil
+    local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+    local module = weapons and weapons:FindFirstChild("EtatLocal")
+    if not module then return nil end
+    local okReq, etat = pcall(require, module)
+    if not okReq or type(etat) ~= "table" or type(etat.tirQuartier) ~= "function" then return nil end
+    local okUp, upvalues = pcall(getupvalues or debug.getupvalues, etat.tirQuartier)
+    if not okUp or type(upvalues) ~= "table" then return nil end
+    local candidate = upvalues[1]
+    if type(candidate) == "table" and type(rawget(candidate, "pnjs")) == "table" and typeof(rawget(candidate, "remote")) == "Instance" then
+        zombieState = candidate
+    end
+    return zombieState
+end
+
+local function zombieTargets(state, origin, maxRange, count)
+    local found = {}
+    for _, npc in pairs(state.pnjs) do
+        local corps = npc.corps
+        local model = corps and corps.model
+        local head = model and model.Parent and model:FindFirstChild("Head")
+        if npc.state ~= "dead" and head and typeof(npc.position) == "Vector3" then
+            local dist = (npc.position - origin).Magnitude
+            if maxRange <= 0 or dist <= maxRange then
+                found[#found + 1] = { npc = npc, head = head, model = model, dist = dist }
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.dist < b.dist end)
+    while #found > count do table.remove(found) end
+    return found
+end
+
+local ZombieBox = Tabs.Zombies:AddLeftGroupbox("Zombie Farm")
+ZombieBox:AddToggle("AutoKillZombies", { Text = "Auto Kill Zombies", Default = false })
+ZombieBox:AddToggle("ZombieHeadshot", { Text = "Head shots", Default = true })
+ZombieBox:AddToggle("AutoLootZombies", { Text = "Auto Loot Bodies", Default = false })
+ZombieBox:AddToggle("ZombieNeedTool", { Text = "Only while holding a weapon", Default = true })
+ZombieBox:AddSlider("ZombieRate", { Text = "Shots per second", Default = 8, Min = 1, Max = 20, Rounding = 0 })
+ZombieBox:AddSlider("ZombieTargets", { Text = "Zombies per shot round", Default = 1, Min = 1, Max = 5, Rounding = 0 })
+ZombieBox:AddSlider("ZombieRange", { Text = "Max distance", Default = 45, Min = 0, Max = 500, Rounding = 0, Suffix = " st" })
+local ZombieStatus = ZombieBox:AddLabel(ZOMBIE_REMOTE_LABEL)
+
+-- Anti-AFK. The game moves a player to AFK mode after 3 minutes without activity (AfkShared.AUTO_IDLE = 180, attribute "AfkAuto"),
+-- and Roblox kicks after 20 minutes (Player.Idled). How the server measures the 3 minutes is not visible from the client,
+-- so this does both: VirtualUser on Idled, plus a jump every N seconds (slider).
+local AntiAfkBox = Tabs.Zombies:AddRightGroupbox("Anti-AFK")
+AntiAfkBox:AddToggle("AntiAfk", { Text = "Anti-AFK", Default = false })
+AntiAfkBox:AddToggle("AntiAfkJump", { Text = "Auto Jump", Default = false })
+AntiAfkBox:AddSlider("AntiAfkJumpEvery", { Text = "Jump every", Default = 45, Min = 5, Max = 150, Rounding = 0, Suffix = " s" })
+AntiAfkBox:AddToggle("AutoVerify", { Text = "Auto Answer Presence Check", Default = true })
+AntiAfkBox:AddSlider("VerifyDelay", { Text = "Answer Delay", Default = 4, Min = 1, Max = 20, Rounding = 0, Suffix = " s" })
+local AntiAfkStatus = AntiAfkBox:AddLabel("Idle")
+
+-- Presence check ("Are you there?" / anti-bot farm check). The server sends VerifHumain:FireClient("demande", token, seconds)
+-- and the "I'm here" button answers with VerifHumain:FireServer("reponse", token); the server then sends "ok".
+-- The answer is sent after a short random delay, always well before the countdown ends.
+do
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local verify = remotes and remotes:FindFirstChild("VerifHumain")
+    if verify then
+        local conn = verify.OnClientEvent:Connect(function(kind, token, seconds)
+            if kind ~= "demande" or type(token) ~= "string" then return end
+            if not (Toggles.AutoVerify and Toggles.AutoVerify.Value) then return end
+            local limit = tonumber(seconds) or 90
+            local delay = Options.VerifyDelay.Value * (0.8 + math.random() * 0.4)
+            delay = math.min(delay, math.max(limit - 15, 1))
+            task.delay(delay, function()
+                if not Alive then return end
+                verify:FireServer("reponse", token)
+                Library:Notify({ Title = "Presence check", Description = "Answered", Type = "Success", Time = 2 })
+            end)
+        end)
+        lightGuard.conns[#lightGuard.conns + 1] = conn
+    end
+end
+afkConn = LocalPlayer.Idled:Connect(function()
+    if Toggles.AntiAfk and Toggles.AntiAfk.Value then
+        pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+task.spawn(function()
+    local nextJump = os.clock() + 45
+    while Alive do
+        task.wait(1)
+        if not Alive then break end
+        local on = Toggles.AntiAfk and Toggles.AntiAfk.Value
+        local jump = Toggles.AntiAfkJump and Toggles.AntiAfkJump.Value
+        local every = Options.AntiAfkJumpEvery and Options.AntiAfkJumpEvery.Value or 45
+        if nextJump - os.clock() > every then nextJump = os.clock() + every end
+        if on and jump and os.clock() >= nextJump then
+            nextJump = os.clock() + every
+            pcall(function()
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (hum and hum.Health > 0) or char:GetAttribute("Downed") == true then return end
+                local st = hum:GetState()
+                if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics or st == Enum.HumanoidStateType.Landed then
+                    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                end
+            end)
+        end
+        local afk = LocalPlayer:GetAttribute("Afk") == true or LocalPlayer:GetAttribute("AfkAuto") == true
+        AntiAfkStatus:SetText(afk and "Game says: AFK mode ON" or "Game AFK mode: off")
+    end
+end)
+local zombieLooted = 0
+
+task.spawn(function()
+    while Alive do
+        task.wait(0.25)
+        if not Alive then break end
+        if Toggles.AutoLootZombies and Toggles.AutoLootZombies.Value then
+            pcall(function()
+                local char = LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (hum and hum.Health > 0) then return end
+                local state = resolveZombieState()
+                local butin = state and state.Butin
+                if not (butin and type(butin.fouiller) == "function") then return end
+                for _, npc in pairs(state.pnjs) do
+                    local corps = npc.corps
+                    if npc.state == "dead" and corps and corps.pretFouille and corps.proche then
+                        if butin.fouiller(corps) then zombieLooted = zombieLooted + 1 end
+                        task.wait(0.12)
+                        break
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+task.spawn(function()
+    local lastLabel = 0
+    while Alive do
+        local rate = math.max(1, Options.ZombieRate and Options.ZombieRate.Value or 8)
+        task.wait(1 / rate)
+        if not Alive then break end
+        if Toggles.AutoKillZombies and Toggles.AutoKillZombies.Value then
+            pcall(function()
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (hrp and hum and hum.Health > 0) or char:GetAttribute("Downed") == true then return end
+                if Toggles.ZombieNeedTool.Value and not char:FindFirstChildOfClass("Tool") then return end
+                local state = resolveZombieState()
+                if not state then
+                    ZombieStatus:SetText("Zombie system not found")
+                    return
+                end
+                local targets = zombieTargets(state, hrp.Position, Options.ZombieRange.Value, Options.ZombieTargets.Value)
+                for _, t in ipairs(targets) do
+                    state.remote:FireServer("shot", t.npc.id, t.head.Position, Toggles.ZombieHeadshot.Value)
+                    zombieShots = zombieShots + 1
+                end
+                if os.clock() - lastLabel > 0.5 then
+                    lastLabel = os.clock()
+                    ZombieStatus:SetText(string.format("Alive: %d | shots: %d | looted: %d", state.vivants or #targets, zombieShots, zombieLooted))
+                end
+            end)
+        end
+    end
+end)
+end
 
 ------------------------------------------------------------
 -- SETTINGS TAB — menu options + managers
@@ -2136,12 +3186,20 @@ SaveManager:LoadAutoloadConfig()
 ------------------------------------------------------------
 Library:OnUnload(function()
     Alive = false
+    caseStop = true
+    zombieState = nil
+    pcall(function() afkConn:Disconnect() end)
     onShotTracer = nil
+    pcall(function() gunConn:Disconnect() end)
+    pcall(restoreGunMods)
     pcall(clearTracers)
     pcall(restoreWorld)
     pcall(restoreSkins)
     pcall(restoreGameSkin)
     pcall(function() renderConn:Disconnect() end)
+    pcall(function() RunService:UnbindFromRenderStep("LunarGWLighting") end)
+    for _, c in ipairs(lightGuard.conns) do pcall(function() c:Disconnect() end) end
+    pcall(clearLoot)
     for plr in pairs(espObjects) do removeEsp(plr) end
     for model in pairs(npcEspObjects) do removeNpcEsp(model) end
     for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
