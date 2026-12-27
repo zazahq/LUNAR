@@ -17,8 +17,6 @@ local CFG = {
     FALL_REMOTE = "RobRunFall",
     -- vehicle: RobRunDrive steps RobRunCarPhysics.step(model); RobRunCarPhysics.state(model).spec is the live spec table
     CAR_FLAG_ATTR = "RobRunCar",
-    -- RobRunCombatClient shoot() upvalue order (decompile header, 2026-12-26): 7 = u42 next-shot time, 27 = u40 recoil object
-    SHOOT_UP_NEXT_SHOT = 7,
     ROLE_ROBBER = "Robber", ROLE_COP = "Cop",   -- RobRunRole attribute values read by RobRunCombatClient
     CAR_SPEC_FIELDS = { "maxFwd", "maxBack", "drive", "reverse", "brake", "startDuration" },
 }
@@ -283,9 +281,6 @@ local WpnBox = Tabs.Combat:AddRightGroupbox("Weapon Mods")
 WpnBox:AddToggle("NoRecoil", { Text = "No Recoil", Default = false, Tooltip = "Blocks the per-shot camera kick of RobRunCombatClient" })
 WpnBox:AddToggle("NoSpread", { Text = "No Spread", Default = false,
     Tooltip = "Every pellet follows the current crosshair ray" })
-WpnBox:AddToggle("RapidFire", { Text = "Rapid Fire", Default = false,
-    Tooltip = "Shortens the client fire interval. The server sees shots arrive faster than the weapon's RPM, keep the multiplier low" })
-WpnBox:AddSlider("RapidMult", { Text = "Fire Rate x", Default = 1.2, Min = 1, Max = 2, Rounding = 2 })
 
 -- Skins
 local SkinBox = Tabs.Skins:AddLeftGroupbox("Avatar Skin")
@@ -751,15 +746,6 @@ local function rewrite_nospread(args)
     return out
 end
 
--- Rapid Fire: shoot() sets u42 = now + 60 / rpm before it calls Fire, so the proxy can shorten the interval afterwards
-local function rapid_fire()
-    local _, cur = debug.getupvalue(shootFn, CFG.SHOOT_UP_NEXT_SHOT)
-    local now = os.clock()
-    if type(cur) == "number" and cur > now then
-        debug.setupvalue(shootFn, CFG.SHOOT_UP_NEXT_SHOT, now + (cur - now) / (Options.RapidMult.Value * (0.95 + math.random() * 0.1)))
-    end
-end
-
 local proxy = {}
 function proxy.FireServer(_, ...)
     stats.calls += 1
@@ -771,8 +757,6 @@ function proxy.FireServer(_, ...)
             local ok, r = pcall(rewrite_nospread, args)
             if ok then out = r else stats.errors += 1 end
         end
-        -- rapid fire shortens u42 past the server's RPM window: disabled, it reads as aimbot/fire-rate cheat
-        -- if Toggles.RapidFire.Value and shootFn then pcall(rapid_fire) end
         if out then return FireRemote:FireServer(table.unpack(out, 1, out.n)) end
     end
     return FireRemote:FireServer(...)
