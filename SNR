@@ -203,9 +203,9 @@ do
     local lastSample = os.clock()
     local currentFps = 60
 
-    local hbConn = RunService.RenderStepped:Connect(function()
+    local hbConn = Library:GiveSignal(RunService.Heartbeat:Connect(function()
         frameCount += 1
-    end)
+    end))
 
     task.spawn(function()
         while not Library.Unloaded do
