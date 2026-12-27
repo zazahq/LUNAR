@@ -1,10 +1,7 @@
---[[
-    LUNAR - Guild Wars
-    UI: LUNAR-UI (zazahq). Tabs: Combat (silent aim), Visuals (ESP without lines), World (map, radar, lighting), Settings.
 
-    Silent aim works at the TirArme remote: the game decides the hit on the client (raycast against the
-    local hit boxes in Workspace.ZonesLocales) and reports origin, direction, character, zone and hit
-    position. This script rewrites those fields toward the chosen zone of the best target.
+local GuildWarsRuntime = {}
+--[[
+
 ]]
 
 local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
@@ -45,7 +42,7 @@ local Window = Library:CreateWindow({
     Title = "LUNAR",
     Subtitle = "Guild Wars",
     Footer = "discord.gg/uQ3KsKdW6r",
-    Icon = 73449116961640,
+    Icon = 73449116961640, -- rbxassetid (number or string)
     NotifySide = "Right",
     ShowCustomCursor = true,
     DisableSearch = false,
@@ -58,10 +55,14 @@ local Window = Library:CreateWindow({
     MobileToggleSize = 52,
     ShowMobileButtons = true,
     Snow = true,
-    SnowCount = 24,
+    SnowCount = 20,
 })
 
+------------------------------------------------------------
+-- TABS  (second arg = Lucide icon name: https://lucide.dev)
+------------------------------------------------------------
 local Tabs = {
+    Home     = Window:AddTab("Home", "user"),
     Combat   = Window:AddTab("Combat", "crosshair"),
     Visuals  = Window:AddTab("Visuals", "eye"),
     World    = Window:AddTab("World", "globe"),
@@ -70,6 +71,142 @@ local Tabs = {
     Zombies  = Window:AddTab("Farm Zombies", "skull"),
     Settings = Window:AddTab("Settings", "settings"),
 }
+
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local HttpService = game:GetService("HttpService")
+    local MarketplaceService = game:GetService("MarketplaceService")
+
+    local LocalPlayer = Players.LocalPlayer
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then
+            ExecutorName = name
+        end
+    end
+
+    local GameName = "Place " .. tostring(game.PlaceId)
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+        if ok and type(info) == "table" and info.Name then
+            GameName = info.Name
+        end
+    end)
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = {
+            "Executor: " .. ExecutorName,
+            "Game: " .. GameName,
+            "FPS: --  |  Ping: -- ms",
+        },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("System & Session")
+    local ExecLabel = InfoBox:AddLabel("Executor: " .. ExecutorName)
+    local GameLabel = InfoBox:AddLabel("Game: " .. GameName, true)
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    local UptimeLabel = InfoBox:AddLabel("Uptime: 00:00")
+
+    local DiscordBoxGroup = Tabs.Home:AddRightGroupbox("Discord")
+    local DiscordCard = DiscordBoxGroup:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    -- Try fetching live Discord member / online counts
+    task.spawn(function()
+        local ok, raw = pcall(function()
+            return game:HttpGet("https://discord.com/api/v9/invites/uQ3KsKdW6r?with_counts=true")
+        end)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk and type(data) == "table" and DiscordCard and not DiscordCard.Destroyed then
+                local guildName = (data.guild and data.guild.name) or "LUNAR"
+                local online = tonumber(data.approximate_presence_count)
+                local total = tonumber(data.approximate_member_count)
+                if DiscordCard.SetTitle then
+                    DiscordCard:SetTitle(guildName)
+                end
+                if online and total and DiscordCard.SetSubtitle then
+                    DiscordCard:SetSubtitle(string.format("%d online · %d members", online, total))
+                end
+            end
+        end
+    end)
+
+    -- Live FPS / Ping / Uptime updater
+    local startTime = os.clock()
+    local frameCount = 0
+    local lastSample = os.clock()
+    local currentFps = 60
+
+    local hbConn = Library:GiveSignal(RunService.Heartbeat:Connect(function()
+        frameCount += 1
+    end))
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local elapsed = now - lastSample
+            if elapsed > 0 then
+                currentFps = math.floor(frameCount / elapsed + 0.5)
+            end
+            frameCount = 0
+            lastSample = now
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+
+            local up = math.floor(now - startTime)
+            local mins = math.floor(up / 60)
+            local secs = up % 60
+
+            if PlayerCard and not PlayerCard.Destroyed and PlayerCard.SetDescription then
+                PlayerCard:SetDescription({
+                    "Executor: " .. ExecutorName,
+                    "Game: " .. GameName,
+                    string.format("FPS: %d  |  Ping: %d ms", currentFps, pingMs),
+                })
+            end
+            if GameLabel and GameLabel.SetText then
+                GameLabel:SetText("Game: " .. GameName)
+            end
+            if FpsLabel and FpsLabel.SetText then
+                FpsLabel:SetText("FPS: " .. tostring(currentFps))
+            end
+            if PingLabel and PingLabel.SetText then
+                PingLabel:SetText(string.format("Ping: %d ms", pingMs))
+            end
+            if UptimeLabel and UptimeLabel.SetText then
+                UptimeLabel:SetText(string.format("Uptime: %02d:%02d", mins, secs))
+            end
+        end
+        if hbConn and hbConn.Connected then
+            hbConn:Disconnect()
+        end
+    end)
+end
+
 
 local Alive = true
 
@@ -125,13 +262,13 @@ local gunOriginal = {}   -- [weapon name] = { Fire, Recoil, Bloom } original sub
 local gunState = ""      -- last applied toggle signature; sheets are only rewritten when it changes
 local originalBloomScale = nil
 
-local function snapshotWeapon(name, sheet)
+function GuildWarsRuntime.snapshotWeapon(name, sheet)
     if gunOriginal[name] or type(sheet) ~= "table" then return false end
     gunOriginal[name] = { Fire = sheet.Fire, Recoil = sheet.Recoil, Bloom = sheet.Bloom }
     return true
 end
 
-local function writeSheet(sheet, o, noRecoil, noSpread, rapid, mult)
+function GuildWarsRuntime.writeSheet(sheet, o, noRecoil, noSpread, rapid, mult)
     if type(o.Fire) == "table" then
         if rapid and type(o.Fire.RPM) == "number" then
             local f = table.clone(o.Fire)
@@ -163,13 +300,13 @@ local function writeSheet(sheet, o, noRecoil, noSpread, rapid, mult)
     end
 end
 
-local function applyGunMods()
+function GuildWarsRuntime.applyGunMods()
     if not WeaponData then return end
     local char = LocalPlayer.Character
     local tool = char and char:FindFirstChildOfClass("Tool")
     local held = tool and tool:GetAttribute("Weapon")
     local fresh = false
-    if type(held) == "string" and WeaponData[held] then fresh = snapshotWeapon(held, WeaponData[held]) end
+    if type(held) == "string" and WeaponData[held] then fresh = GuildWarsRuntime.snapshotWeapon(held, WeaponData[held]) end
 
     local noRecoil, noSpread = Toggles.NoRecoil.Value, Toggles.NoSpread.Value
     local rapid, mult = Toggles.RapidFire.Value, Options.RapidFireMult.Value
@@ -178,7 +315,7 @@ local function applyGunMods()
     gunState = state
     for name, o in pairs(gunOriginal) do
         local sheet = WeaponData[name]
-        if sheet then writeSheet(sheet, o, noRecoil, noSpread, rapid, mult) end
+        if sheet then GuildWarsRuntime.writeSheet(sheet, o, noRecoil, noSpread, rapid, mult) end
     end
     if WeaponConfig and type(WeaponConfig.Global) == "table" then
         if originalBloomScale == nil then originalBloomScale = WeaponConfig.Global.BloomScale or 1 end
@@ -186,11 +323,11 @@ local function applyGunMods()
     end
 end
 
-local function restoreGunMods()
+function GuildWarsRuntime.restoreGunMods()
     if not WeaponData then return end
     for name, o in pairs(gunOriginal) do
         local sheet = WeaponData[name]
-        if sheet then writeSheet(sheet, o, false, false, false, 1) end
+        if sheet then GuildWarsRuntime.writeSheet(sheet, o, false, false, false, 1) end
     end
     if WeaponConfig and type(WeaponConfig.Global) == "table" and originalBloomScale ~= nil then
         WeaponConfig.Global.BloomScale = originalBloomScale
@@ -198,7 +335,7 @@ local function restoreGunMods()
 end
 
 local gunConn = RunService.Heartbeat:Connect(function()
-    if Alive then pcall(applyGunMods) end
+    if Alive then pcall(GuildWarsRuntime.applyGunMods) end
 end)
 
 ------------------------------------------------------------
@@ -221,19 +358,19 @@ local SEATED_ZONES = { Head = true, UpperTorso = true }
 local rng = Random.new()
 local Locked = nil -- last target, for the debug line
 
-local function zonesFolder(plr)
+function GuildWarsRuntime.zonesFolder(plr)
     local root = Workspace:FindFirstChild("ZonesLocales")
     return root and root:FindFirstChild(plr.Name) or nil
 end
 
-local function isAlive(plr)
+function GuildWarsRuntime.isAlive(plr)
     local char = plr.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not hum then return false end
     return hum.Health > 0
 end
 
-local function vehicleOf(inst)
+function GuildWarsRuntime.vehicleOf(inst)
     local cur = inst
     while cur and cur ~= Workspace do
         if cur:IsA("Model") and CollectionService:HasTag(cur, "Vehicle") then return cur end
@@ -242,13 +379,13 @@ local function vehicleOf(inst)
     return nil
 end
 
-local function seatedVehicle(char)
+function GuildWarsRuntime.seatedVehicle(char)
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local seat = hum and hum.SeatPart
-    return seat and vehicleOf(seat) or nil
+    return seat and GuildWarsRuntime.vehicleOf(seat) or nil
 end
 
-local function vehicleBlocks(veh)
+function GuildWarsRuntime.vehicleBlocks(veh)
     if not veh then return false end
     if veh:GetAttribute("PareBalles") == true then return true end
     local ok, cfg = pcall(function()
@@ -262,7 +399,7 @@ rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.IgnoreWater = true
 
 -- Same rule as LigneTir's voitureClient: anything under a model that owns a RacineVoiture is a car body.
-local function carBody(inst)
+function GuildWarsRuntime.carBody(inst)
     local m = inst:FindFirstAncestorOfClass("Model")
     while m do
         if m:FindFirstChild("RacineVoiture") then return true end
@@ -273,7 +410,7 @@ end
 
 -- True when the game would treat something between `from` and `to` as a bullet wall. The whole ZonesLocales
 -- tree is excluded (hitboxes are not walls); the target model is excluded so its own body never blocks it.
-local function wallBetween(from, to, model)
+function GuildWarsRuntime.wallBetween(from, to, model)
     local filter = {}
     if LocalPlayer.Character then filter[#filter + 1] = LocalPlayer.Character end
     if Camera then filter[#filter + 1] = Camera end
@@ -281,7 +418,7 @@ local function wallBetween(from, to, model)
     if zf then filter[#filter + 1] = zf end
     if model then filter[#filter + 1] = model end
     if LigneTir and LigneTir.MurEntre then
-        return LigneTir.MurEntre(from, to, filter, carBody) ~= nil
+        return LigneTir.MurEntre(from, to, filter, GuildWarsRuntime.carBody) ~= nil
     end
     rayParams.FilterDescendantsInstances = filter
     return Workspace:Raycast(from, to - from, rayParams) ~= nil
@@ -296,11 +433,11 @@ local SAMPLE_OFFSETS = {
 }
 
 -- First point of `part` that is clear from both the camera and the muzzle, or nil when fully covered.
-local function clearPoint(camPos, origin, part, model)
+function GuildWarsRuntime.clearPoint(camPos, origin, part, model)
     if not Toggles.VisibleCheck.Value then return part.Position end
     for _, off in ipairs(SAMPLE_OFFSETS) do
         local p = part.CFrame:PointToWorldSpace(off * part.Size)
-        if not wallBetween(camPos, p, model) and not wallBetween(origin, p, model) then
+        if not GuildWarsRuntime.wallBetween(camPos, p, model) and not GuildWarsRuntime.wallBetween(origin, p, model) then
             return p
         end
     end
@@ -311,7 +448,7 @@ end
 -- Anything in ZonesLocales whose name is not a connected player is a bot. Zombies are not
 -- registered in RegistreZones and cannot be hit through TirArme, so they stay out.
 local npcCache = {}
-local function refreshNpcCache()
+function GuildWarsRuntime.refreshNpcCache()
     local list = {}
     local zf = Workspace:FindFirstChild("ZonesLocales")
     if not zf then npcCache = list return end
@@ -327,12 +464,12 @@ local function refreshNpcCache()
 end
 task.spawn(function()
     while Alive do
-        pcall(refreshNpcCache)
+        pcall(GuildWarsRuntime.refreshNpcCache)
         task.wait(2)
     end
 end)
 
-local function zonePart(folder, name)
+function GuildWarsRuntime.zonePart(folder, name)
     local p = folder:FindFirstChild(name)
     return p and p:IsA("BasePart") and p or nil
 end
@@ -340,7 +477,7 @@ end
 -- Ordered zone candidates for one target. A fixed zone returns only that zone (a Head setting never silently
 -- becomes a chest shot); the rest are appended only when Body Fallback is on. Inside a vehicle `allowed`
 -- limits the list to the zones the game registers for seated occupants.
-local function zoneCandidates(folder, camPos, mode, allowed)
+function GuildWarsRuntime.zoneCandidates(folder, camPos, mode, allowed)
     local names = {}
     for _, name in ipairs(ZONE_ORDER) do
         if not allowed or allowed[name] then names[#names + 1] = name end
@@ -358,7 +495,7 @@ local function zoneCandidates(folder, camPos, mode, allowed)
     elseif mode == "Closest" then
         local sorted = table.clone(names)
         table.sort(sorted, function(x, y)
-            local px, py = zonePart(folder, x), zonePart(folder, y)
+            local px, py = GuildWarsRuntime.zonePart(folder, x), GuildWarsRuntime.zonePart(folder, y)
             if not px then return false end
             if not py then return true end
             return (px.Position - camPos).Magnitude < (py.Position - camPos).Magnitude
@@ -369,7 +506,7 @@ local function zoneCandidates(folder, camPos, mode, allowed)
     end
     local out = {}
     local function add(name)
-        local p = name and zonePart(folder, name)
+        local p = name and GuildWarsRuntime.zonePart(folder, name)
         if p then
             for _, e in ipairs(out) do if e == p then return end end
             out[#out + 1] = p
@@ -386,7 +523,7 @@ local function zoneCandidates(folder, camPos, mode, allowed)
 end
 
 -- Best target for a shot leaving `origin` with camera direction `camDir`.
-local function bestTarget(origin, camDir)
+function GuildWarsRuntime.bestTarget(origin, camDir)
     if not Camera then return nil end
     local vp = Camera.ViewportSize
     local center = Vector2.new(vp.X / 2, vp.Y / 2)
@@ -420,13 +557,13 @@ local function bestTarget(origin, camDir)
         end
     end
     for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and (not Toggles.IgnoreDead.Value or isAlive(plr)) then
-            local folder = zonesFolder(plr)
+        if plr ~= LocalPlayer and (not Toggles.IgnoreDead.Value or GuildWarsRuntime.isAlive(plr)) then
+            local folder = GuildWarsRuntime.zonesFolder(plr)
             local char = plr.Character
             if folder and char then
-                local veh = seatedVehicle(char)
-                if not (veh and vehicleBlocks(veh)) then
-                    local zones = zoneCandidates(folder, camPos, mode, veh and SEATED_ZONES or nil)
+                local veh = GuildWarsRuntime.seatedVehicle(char)
+                if not (veh and GuildWarsRuntime.vehicleBlocks(veh)) then
+                    local zones = GuildWarsRuntime.zoneCandidates(folder, camPos, mode, veh and SEATED_ZONES or nil)
                     consider(zones, char, { plr = plr, seated = veh ~= nil })
                 end
             end
@@ -434,13 +571,13 @@ local function bestTarget(origin, camDir)
     end
     if Toggles.TargetNpcs and Toggles.TargetNpcs.Value then
         for _, entry in ipairs(npcCache) do
-            consider(zoneCandidates(entry.model, camPos, mode), entry.visual, { npc = true })
+            consider(GuildWarsRuntime.zoneCandidates(entry.model, camPos, mode), entry.visual, { npc = true })
         end
     end
     table.sort(pool, function(x, y) return x.sd < y.sd end)
     for i = 1, math.min(#pool, 4) do
         local c = pool[i]
-        local point = clearPoint(camPos, origin, c.part, c.model)
+        local point = GuildWarsRuntime.clearPoint(camPos, origin, c.part, c.model)
         if point then
             best, bestScore = c.target, c.sd
             best.part, best.point = c.part, point
@@ -469,7 +606,7 @@ if TirArme and hookfunction then
                 local ok = pcall(function()
                     local origin, camOrigin, camDir = args[1], args[11], args[12]
                     if typeof(origin) ~= "Vector3" or typeof(camOrigin) ~= "Vector3" or typeof(camDir) ~= "Vector3" then return end
-                    local t = bestTarget(origin, camDir.Unit)
+                    local t = GuildWarsRuntime.bestTarget(origin, camDir.Unit)
                     if not t then Locked = nil return end
                     local info = RegistreZones and RegistreZones.pieces and RegistreZones.pieces[t.part]
                     if not info then
@@ -522,7 +659,7 @@ end
 -- FOV CIRCLE
 ------------------------------------------------------------
 local drawings = {}
-local function newDrawing(kind, props)
+function GuildWarsRuntime.newDrawing(kind, props)
     if not Drawing then return nil end
     local d = Drawing.new(kind)
     for k, v in pairs(props or {}) do d[k] = v end
@@ -530,8 +667,8 @@ local function newDrawing(kind, props)
     return d
 end
 
-local fovLine = newDrawing("Circle", { Thickness = 1.5, NumSides = 64, Filled = false, Visible = false })
-local fovFill = newDrawing("Circle", { Thickness = 0, NumSides = 64, Filled = true, Visible = false })
+local fovLine = GuildWarsRuntime.newDrawing("Circle", { Thickness = 1.5, NumSides = 64, Filled = false, Visible = false })
+local fovFill = GuildWarsRuntime.newDrawing("Circle", { Thickness = 0, NumSides = 64, Filled = true, Visible = false })
 
 ------------------------------------------------------------
 -- VISUALS TAB (no tracers / lines)
@@ -566,7 +703,7 @@ EspCfg:AddToggle("EspHideDead", { Text = "Hide Dead", Default = true })
 -- the paid shop tracers (Prix in Robux: 99 / 149) and Weapons holds the event tracer modules.
 local GAME_TRACERS = {}
 local GAME_TRACER_BY_LABEL = {}
-local function buildGameTracers()
+function GuildWarsRuntime.buildGameTracers()
     local list = {}
     local okC, C = pcall(require, ReplicatedStorage:FindFirstChild("Cosmetiques"))
     if okC and type(C) == "table" and type(C.objets) == "table" and type(C.objets.Tracer) == "table" then
@@ -601,7 +738,7 @@ local function buildGameTracers()
     end
     return list
 end
-GAME_TRACERS = buildGameTracers()
+GAME_TRACERS = GuildWarsRuntime.buildGameTracers()
 local gameTracerLabels = {}
 for _, e in ipairs(GAME_TRACERS) do gameTracerLabels[#gameTracerLabels + 1] = e.label end
 if #gameTracerLabels == 0 then gameTracerLabels[1] = "LUNAR" end   -- only if the game's tracer modules cannot be read
@@ -656,7 +793,7 @@ local prevFb, prevPost, prevShadow, prevTime = false, false, false, false
 local worldErrLogged = false
 local skinErrLogged = false
 
-local function wDraw(kind, props)
+function GuildWarsRuntime.wDraw(kind, props)
     if not Drawing then return nil end
     local d = Drawing.new(kind)
     for k, v in pairs(props or {}) do d[k] = v end
@@ -666,7 +803,7 @@ end
 
 -- Model pivot when it has one, otherwise the first part inside (Folders such as AtelierPerso
 -- only expose their children).
-local function pivotOf(inst)
+function GuildWarsRuntime.pivotOf(inst)
     if inst:IsA("Model") then
         local ok, cf = pcall(function() return inst:GetPivot() end)
         if ok and cf then return cf.Position end
@@ -677,7 +814,7 @@ local function pivotOf(inst)
     return part and part.Position or nil
 end
 
-local function teleportTo(pos)
+function GuildWarsRuntime.teleportTo(pos)
     local ch = LocalPlayer.Character
     local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
     if not hrp or typeof(pos) ~= "Vector3" then return false end
@@ -687,21 +824,21 @@ local function teleportTo(pos)
     return true
 end
 
-local function scanPois(now, force)
+function GuildWarsRuntime.scanPois(now, force)
     if not force and now - lastPoiScan < 5 and #poiCache > 0 then return end
     lastPoiScan = now
     local list = {}
     for _, def in ipairs(WORLD_POIS) do
         local inst = Workspace:FindFirstChild(def.name)
         if inst then
-            local pos = pivotOf(inst)
+            local pos = GuildWarsRuntime.pivotOf(inst)
             if pos then list[#list + 1] = { name = def.name, label = def.label, pos = pos } end
         end
     end
     poiCache = list
 end
 
-local function saveLighting()
+function GuildWarsRuntime.saveLighting()
     if lightingSaved then return end
     local saved = {
         ambient = Lighting.Ambient,
@@ -718,7 +855,7 @@ local function saveLighting()
     lightingSaved = saved
 end
 
-local function restoreBase()
+function GuildWarsRuntime.restoreBase()
     if not lightingSaved then return end
     Lighting.Ambient = lightingSaved.ambient
     Lighting.OutdoorAmbient = lightingSaved.outdoor
@@ -726,14 +863,14 @@ local function restoreBase()
     Lighting.ExposureCompensation = lightingSaved.exposure
 end
 
-local function restorePost()
+function GuildWarsRuntime.restorePost()
     if not lightingSaved then return end
     for c, en in pairs(lightingSaved.post) do
         if c.Parent then pcall(function() c.Enabled = en end) end
     end
 end
 
-local function saveFog()
+function GuildWarsRuntime.saveFog()
     if fogSaved then return end
     local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
     fogSaved = {
@@ -745,7 +882,7 @@ local function saveFog()
     }
 end
 
-local function restoreFog()
+function GuildWarsRuntime.restoreFog()
     if not fogSaved then return end
     Lighting.FogStart = fogSaved.start
     Lighting.FogEnd = fogSaved.finish
@@ -758,14 +895,14 @@ local function restoreFog()
     fogSaved = nil
 end
 
-local function restoreParticles()
+function GuildWarsRuntime.restoreParticles()
     for d in pairs(hiddenEmitters) do
         if d.Parent then pcall(function() d.Enabled = true end) end
     end
     hiddenEmitters = {}
 end
 
-local function applyParticles(now)
+function GuildWarsRuntime.applyParticles(now)
     if Toggles.WorldNoParticles.Value then
         if now - lastEmitterScan > 4 then
             lastEmitterScan = now
@@ -777,11 +914,11 @@ local function applyParticles(now)
             end
         end
     elseif next(hiddenEmitters) then
-        restoreParticles()
+        GuildWarsRuntime.restoreParticles()
     end
 end
 
-local function applyCamera()
+function GuildWarsRuntime.applyCamera()
     local cam = Workspace.CurrentCamera
     if not cam then return end
     local fovOn = Toggles.WorldFov.Value
@@ -805,13 +942,13 @@ end
 
 -- Fullbright / no post fx / no shadows / custom time. Everything is saved once and restored
 -- when the last of these toggles goes back off, so the game's own ambience returns intact.
-local function applyLighting(now)
+function GuildWarsRuntime.applyLighting(now)
     local fb = Toggles.WorldFullbright.Value
     local nopost = Toggles.WorldNoPostFx.Value
     local shadow = Toggles.WorldNoShadows.Value
     local time = Toggles.WorldCustomTime.Value
 
-    if fb or nopost or shadow or time then saveLighting() end
+    if fb or nopost or shadow or time then GuildWarsRuntime.saveLighting() end
 
     if fb then
         Lighting.Ambient = Color3.fromRGB(190, 190, 190)
@@ -819,7 +956,7 @@ local function applyLighting(now)
         Lighting.Brightness = 2.8 * (Options.WorldBrightness.Value / 100)
         Lighting.ExposureCompensation = 0.25
     elseif prevFb and lightingSaved then
-        restoreBase()
+        GuildWarsRuntime.restoreBase()
     end
 
     if fb or nopost then
@@ -827,7 +964,7 @@ local function applyLighting(now)
             if c:IsA("PostEffect") then c.Enabled = false end
         end
     elseif prevPost and lightingSaved then
-        restorePost()
+        GuildWarsRuntime.restorePost()
     end
 
     if shadow then
@@ -845,7 +982,7 @@ local function applyLighting(now)
     prevFb, prevPost, prevShadow, prevTime = fb, (fb or nopost), shadow, time
 
     if Toggles.WorldNoFog.Value then
-        saveFog()
+        GuildWarsRuntime.saveFog()
         Lighting.FogStart = 0
         Lighting.FogEnd = 1e7
         local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
@@ -854,23 +991,23 @@ local function applyLighting(now)
             atmo.Haze = 0
         end
     elseif fogSaved then
-        restoreFog()
+        GuildWarsRuntime.restoreFog()
     end
 
-    applyParticles(now)
-    applyCamera()
+    GuildWarsRuntime.applyParticles(now)
+    GuildWarsRuntime.applyCamera()
 end
 
-local function getMarker(key)
+function GuildWarsRuntime.getMarker(key)
     local o = worldMarkers[key]
     if not o then
-        o = wDraw("Text", { Center = true, Outline = true, Font = 2, Visible = false })
+        o = GuildWarsRuntime.wDraw("Text", { Center = true, Outline = true, Font = 2, Visible = false })
         worldMarkers[key] = o
     end
     return o
 end
 
-local function updateMarkers()
+function GuildWarsRuntime.updateMarkers()
     local cam = Workspace.CurrentCamera
     if not cam then return end
     if not Toggles.WorldMarkers.Value then
@@ -923,7 +1060,7 @@ local function updateMarkers()
     end
     if Toggles.WorldMarkerVehicles.Value then
         for _, veh in ipairs(CollectionService:GetTagged("Vehicle")) do
-            local pos = pivotOf(veh)
+            local pos = GuildWarsRuntime.pivotOf(veh)
             if pos then
                 entries[#entries + 1] = {
                     key = "veh_" .. veh.Name,
@@ -941,7 +1078,7 @@ local function updateMarkers()
         if dist <= maxD then
             local sp, on = cam:WorldToViewportPoint(e.pos)
             if on and sp.Z > 0 and sp.X >= 0 and sp.Y >= 0 and sp.X <= vp.X and sp.Y <= vp.Y then
-                local o = getMarker(e.key)
+                local o = GuildWarsRuntime.getMarker(e.key)
                 if o then
                     o.Text = string.format("%s  %dst", e.label, math.floor(dist))
                     o.Color = e.color
@@ -958,48 +1095,48 @@ local function updateMarkers()
     end
 end
 
-local function ensureRadarBg()
+function GuildWarsRuntime.ensureRadarBg()
     if radarBg then return radarBg end
     radarBg = {
-        bg = wDraw("Circle", { Filled = true, NumSides = 64, Thickness = 0, Color = Color3.fromRGB(10, 10, 14), Transparency = 0.45, Visible = false }),
-        ring = wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1.5, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.35, Visible = false }),
-        inner = wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.65, Visible = false }),
-        h = wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
-        v = wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
+        bg = GuildWarsRuntime.wDraw("Circle", { Filled = true, NumSides = 64, Thickness = 0, Color = Color3.fromRGB(10, 10, 14), Transparency = 0.45, Visible = false }),
+        ring = GuildWarsRuntime.wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1.5, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.35, Visible = false }),
+        inner = GuildWarsRuntime.wDraw("Circle", { Filled = false, NumSides = 64, Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.65, Visible = false }),
+        h = GuildWarsRuntime.wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
+        v = GuildWarsRuntime.wDraw("Line", { Thickness = 1, Color = Color3.fromRGB(142, 98, 255), Transparency = 0.8, Visible = false }),
     }
     return radarBg
 end
 
-local function getRadarDot(key, kind)
+function GuildWarsRuntime.getRadarDot(key, kind)
     local d = radarDots[key]
     if d then return d end
     if kind == "poi" then
-        d = wDraw("Square", { Filled = true, Visible = false })
+        d = GuildWarsRuntime.wDraw("Square", { Filled = true, Visible = false })
     else
-        d = wDraw("Circle", { Filled = true, NumSides = 24, Thickness = 1, Visible = false })
+        d = GuildWarsRuntime.wDraw("Circle", { Filled = true, NumSides = 24, Thickness = 1, Visible = false })
     end
     radarDots[key] = { obj = d, kind = kind }
     return radarDots[key]
 end
 
-local function hideRadar()
+function GuildWarsRuntime.hideRadar()
     if radarBg then
         for _, o in pairs(radarBg) do o.Visible = false end
     end
     for _, d in pairs(radarDots) do d.obj.Visible = false end
 end
 
-local function updateRadar(now)
+function GuildWarsRuntime.updateRadar(now)
     local cam = Workspace.CurrentCamera
     if not cam then return end
     if not Toggles.WorldRadar.Value then
-        hideRadar()
+        GuildWarsRuntime.hideRadar()
         return
     end
     if now - lastRadar < 0.05 then return end
     lastRadar = now
 
-    local bg = ensureRadarBg()
+    local bg = GuildWarsRuntime.ensureRadarBg()
     local vp = cam.ViewportSize
     local size = Options.WorldRadarSize.Value
     local radius = size / 2
@@ -1072,7 +1209,7 @@ local function updateRadar(now)
     end
     if Toggles.WorldRadarVehicles.Value then
         for _, veh in ipairs(CollectionService:GetTagged("Vehicle")) do
-            local pos = pivotOf(veh)
+            local pos = GuildWarsRuntime.pivotOf(veh)
             if pos then entries[#entries + 1] = { key = "veh_" .. veh.Name, kind = "vehicle", pos = pos } end
         end
     end
@@ -1085,7 +1222,7 @@ local function updateRadar(now)
         if dist <= range then
             local px = flat:Dot(r) / range * radius
             local py = flat:Dot(f) / range * radius
-            local dot = getRadarDot(e.key, e.kind)
+            local dot = GuildWarsRuntime.getRadarDot(e.key, e.kind)
             local screen = center + Vector2.new(px, -py)
             if e.kind == "poi" then
                 dot.obj.Position = screen - Vector2.new(dotSize, dotSize)
@@ -1117,7 +1254,7 @@ local lastExtras = nil
 local fpsAcc, fpsFrames, fpsValue = 0, 0, 60
 local infoText = nil
 
-local function ensureFx(class, name)
+function GuildWarsRuntime.ensureFx(class, name)
     local inst = worldFx[name]
     if inst and inst.Parent then return inst end
     inst = Instance.new(class)
@@ -1127,14 +1264,14 @@ local function ensureFx(class, name)
     return inst
 end
 
-local function dropFx(name)
+function GuildWarsRuntime.dropFx(name)
     local inst = worldFx[name]
     if inst then pcall(function() inst:Destroy() end) end
     worldFx[name] = nil
 end
 
-local function dropAllFx()
-    for name in pairs(worldFx) do dropFx(name) end
+function GuildWarsRuntime.dropAllFx()
+    for name in pairs(worldFx) do GuildWarsRuntime.dropFx(name) end
 end
 
 function applyExtras(now)
@@ -1142,39 +1279,39 @@ function applyExtras(now)
     lastExtras = now
 
     if Toggles.WorldGrade.Value then
-        local fx = ensureFx("ColorCorrectionEffect", "LunarGWGrade")
+        local fx = GuildWarsRuntime.ensureFx("ColorCorrectionEffect", "LunarGWGrade")
         fx.Saturation = Options.WorldSaturation.Value
         fx.Contrast = Options.WorldContrast.Value
         fx.TintColor = Options.WorldTint.Value
         fx.Enabled = true
     else
-        dropFx("LunarGWGrade")
+        GuildWarsRuntime.dropFx("LunarGWGrade")
     end
 
     if Toggles.WorldBloom.Value then
-        local fx = ensureFx("BloomEffect", "LunarGWBloom")
+        local fx = GuildWarsRuntime.ensureFx("BloomEffect", "LunarGWBloom")
         fx.Intensity = Options.WorldBloomIntensity.Value
         fx.Size = 28
         fx.Threshold = 0.85
     else
-        dropFx("LunarGWBloom")
+        GuildWarsRuntime.dropFx("LunarGWBloom")
     end
 
     if Toggles.WorldSunRays.Value then
-        local fx = ensureFx("SunRaysEffect", "LunarGWRays")
+        local fx = GuildWarsRuntime.ensureFx("SunRaysEffect", "LunarGWRays")
         fx.Intensity = Options.WorldSunRaysIntensity.Value
         fx.Spread = 0.8
     else
-        dropFx("LunarGWRays")
+        GuildWarsRuntime.dropFx("LunarGWRays")
     end
 
     local ambientOn = Toggles.WorldAmbient.Value and not Toggles.WorldFullbright.Value
     if ambientOn then
-        saveLighting()
+        GuildWarsRuntime.saveLighting()
         Lighting.Ambient = Options.WorldAmbientColor.Value
         Lighting.OutdoorAmbient = Options.WorldAmbientColor.Value
     elseif prevAmbient and lightingSaved and not Toggles.WorldFullbright.Value then
-        restoreBase()
+        GuildWarsRuntime.restoreBase()
     end
     prevAmbient = ambientOn
 
@@ -1192,7 +1329,7 @@ function applyExtras(now)
 
     local lapse = Toggles.WorldTimeLapse.Value and not Toggles.WorldCustomTime.Value
     if lapse then
-        saveLighting()
+        GuildWarsRuntime.saveLighting()
         Lighting.ClockTime = (Lighting.ClockTime + dt * Options.WorldTimeSpeed.Value) % 24
     elseif prevLapse and lightingSaved and not Toggles.WorldCustomTime.Value then
         Lighting.ClockTime = lightingSaved.clock
@@ -1207,7 +1344,7 @@ function applyExtras(now)
             fpsAcc, fpsFrames = 0, 0
         end
         if not infoText then
-            infoText = wDraw("Text", { Size = 14, Outline = true, Center = false, Color = Color3.new(1, 1, 1), Visible = true })
+            infoText = GuildWarsRuntime.wDraw("Text", { Size = 14, Outline = true, Center = false, Color = Color3.new(1, 1, 1), Visible = true })
         end
         if infoText then
             local ping = 0
@@ -1224,7 +1361,7 @@ function applyExtras(now)
 end
 
 function restoreExtras()
-    dropAllFx()
+    GuildWarsRuntime.dropAllFx()
     if cloudsRef and cloudsRef.Parent then cloudsRef.Enabled = true end
     cloudsRef = nil
     prevAmbient, prevLapse = false, false
@@ -1232,23 +1369,23 @@ function restoreExtras()
 end
 end
 
-local function updateWorld(now)
-    scanPois(now)
-    updateMarkers()
-    updateRadar(now)
+function GuildWarsRuntime.updateWorld(now)
+    GuildWarsRuntime.scanPois(now)
+    GuildWarsRuntime.updateMarkers()
+    GuildWarsRuntime.updateRadar(now)
 end
 
-local function restoreWorld()
+function GuildWarsRuntime.restoreWorld()
     pcall(restoreExtras)
     if lightingSaved then
-        restoreBase()
-        restorePost()
+        GuildWarsRuntime.restoreBase()
+        GuildWarsRuntime.restorePost()
         pcall(function() Lighting.GlobalShadows = lightingSaved.shadows end)
         Lighting.ClockTime = lightingSaved.clock
         lightingSaved = nil
     end
-    restoreFog()
-    restoreParticles()
+    GuildWarsRuntime.restoreFog()
+    GuildWarsRuntime.restoreParticles()
     local cam = Workspace.CurrentCamera
     if prevFov and cam and camBaseFov then cam.FieldOfView = camBaseFov end
     if prevZoom and camBaseZoom then LocalPlayer.CameraMaxZoomDistance = camBaseZoom end
@@ -1306,7 +1443,7 @@ TravelBox:AddDropdown("WorldPoiPick", { Text = "Destination", Values = poiLabels
 TravelBox:AddButton({
     Text = "Teleport To Destination",
     Func = function()
-        scanPois(os.clock(), true)
+        GuildWarsRuntime.scanPois(os.clock(), true)
         local label = Options.WorldPoiPick.Value
         local target
         for _, poi in ipairs(poiCache) do
@@ -1319,7 +1456,7 @@ TravelBox:AddButton({
             Library:Notify({ Title = "World", Description = "Destination not found in this server.", Type = "Warning", Time = 3 })
             return
         end
-        if teleportTo(target + Vector3.new(0, 6, 0)) then
+        if GuildWarsRuntime.teleportTo(target + Vector3.new(0, 6, 0)) then
             Library:Notify({ Title = "World", Description = "Moved to " .. tostring(label), Type = "Success", Time = 2 })
         end
     end,
@@ -1341,7 +1478,7 @@ TravelBox:AddButton({
             Library:Notify({ Title = "World", Description = "No saved position yet.", Type = "Warning", Time = 2 })
             return
         end
-        teleportTo(savedPosition + Vector3.new(0, 3, 0))
+        GuildWarsRuntime.teleportTo(savedPosition + Vector3.new(0, 3, 0))
     end,
 })
 
@@ -1370,7 +1507,7 @@ HudBox:AddToggle("WorldInfo", { Text = "Show FPS / Ping / Players", Default = fa
 -- animated mythicals). CatalogueMods.peindreOutil(model, { Skin = id }) paints the live FX
 -- viewmodel with the real SurfaceAppearances; peindreOutil(model, {}) restores the stock look.
 local catalogueMods = nil
-local function getCatalogueMods()
+function GuildWarsRuntime.getCatalogueMods()
     if catalogueMods ~= nil then return catalogueMods or nil end
     local weapons = ReplicatedStorage:FindFirstChild("Weapons")
     local mod = weapons and weapons:FindFirstChild("CatalogueMods")
@@ -1391,8 +1528,8 @@ local GAME_SKIN_LABELS = { "None" }
 local GAME_SKIN_BY_LABEL = {}
 local GAME_SKIN_ORDER = {}
 
-local function buildGameSkins()
-    local cat = getCatalogueMods()
+function GuildWarsRuntime.buildGameSkins()
+    local cat = GuildWarsRuntime.getCatalogueMods()
     local camos = cat and cat.camos
     if type(camos) ~= "table" then return end
     local list = {}
@@ -1413,7 +1550,7 @@ local function buildGameSkins()
         GAME_SKIN_ORDER[#GAME_SKIN_ORDER + 1] = e.id
     end
 end
-pcall(buildGameSkins)
+pcall(GuildWarsRuntime.buildGameSkins)
 
 local rainbow = {
     model = nil,
@@ -1435,9 +1572,9 @@ local gameSkin = {
     errLogged = false,
 }
 
-local function restoreGameSkin()
+function GuildWarsRuntime.restoreGameSkin()
     if gameSkin.model and gameSkin.model.Parent then
-        local cat = getCatalogueMods()
+        local cat = GuildWarsRuntime.getCatalogueMods()
         if cat and type(cat.peindreOutil) == "function" then
             pcall(cat.peindreOutil, gameSkin.model, {})
         end
@@ -1446,7 +1583,7 @@ local function restoreGameSkin()
     gameSkin.id = nil
 end
 
-local function restoreSkins()
+function GuildWarsRuntime.restoreSkins()
     for part, info in pairs(rainbow.parts) do
         if part and part.Parent then
             pcall(function() part.Color = info.color end)
@@ -1476,7 +1613,7 @@ end
 
 -- The visible weapon model lives under Workspace.FX (the Tool only has a Handle). Pick the
 -- FX model that owns a visible part closest to the local right hand.
-local function findWeaponModel()
+function GuildWarsRuntime.findWeaponModel()
     local ch = LocalPlayer.Character
     if not ch then return nil end
     local hand = ch:FindFirstChild("RightHand") or ch:FindFirstChild("Right Arm")
@@ -1500,8 +1637,8 @@ local function findWeaponModel()
     return best
 end
 
-local function bindRainbowModel(model)
-    restoreSkins()
+function GuildWarsRuntime.bindRainbowModel(model)
+    GuildWarsRuntime.restoreSkins()
     if not model then return end
     rainbow.model = model
     local pivotCF = model:GetPivot()
@@ -1526,16 +1663,16 @@ local function bindRainbowModel(model)
     rainbow.minZ, rainbow.maxZ = minZ, maxZ
 end
 
-local function updateSkins(now)
+function GuildWarsRuntime.updateSkins(now)
     local skinLabel = Options.GameSkin and Options.GameSkin.Value
     local skinId = skinLabel and GAME_SKIN_BY_LABEL[skinLabel]
     if skinId then
         -- Game camo mode: release the rainbow tint first so peindreOutil paints clean parts.
-        if rainbow.model or next(rainbow.parts) or rainbow.light then restoreSkins() end
+        if rainbow.model or next(rainbow.parts) or rainbow.light then GuildWarsRuntime.restoreSkins() end
         rainbow.lastNow = nil
         if not gameSkin.model or not gameSkin.model.Parent or now - gameSkin.lastScan > 0.3 then
             gameSkin.lastScan = now
-            local found = findWeaponModel()
+            local found = GuildWarsRuntime.findWeaponModel()
             if found ~= gameSkin.model then
                 gameSkin.model = found
                 gameSkin.id = nil
@@ -1544,7 +1681,7 @@ local function updateSkins(now)
         if not gameSkin.model then return end
         if gameSkin.id ~= skinId then
             gameSkin.id = skinId
-            local cat = getCatalogueMods()
+            local cat = GuildWarsRuntime.getCatalogueMods()
             if cat and type(cat.peindreOutil) == "function" then
                 local ok, err = pcall(cat.peindreOutil, gameSkin.model, { Skin = skinId })
                 if not ok and not gameSkin.errLogged then
@@ -1555,9 +1692,9 @@ local function updateSkins(now)
         end
         return
     end
-    if gameSkin.model or gameSkin.id then restoreGameSkin() end
+    if gameSkin.model or gameSkin.id then GuildWarsRuntime.restoreGameSkin() end
     if not (Toggles.RainbowWeapon and Toggles.RainbowWeapon.Value) then
-        if rainbow.model or next(rainbow.parts) then restoreSkins() end
+        if rainbow.model or next(rainbow.parts) then GuildWarsRuntime.restoreSkins() end
         return
     end
     local dt = rainbow.lastNow and math.min(now - rainbow.lastNow, 0.1) or 0
@@ -1566,9 +1703,9 @@ local function updateSkins(now)
 
     if not rainbow.model or not rainbow.model.Parent or now - rainbow.lastScan > 0.3 then
         rainbow.lastScan = now
-        local found = findWeaponModel()
+        local found = GuildWarsRuntime.findWeaponModel()
         if found ~= rainbow.model then
-            bindRainbowModel(found)
+            GuildWarsRuntime.bindRainbowModel(found)
         end
     end
     if not rainbow.model then return end
@@ -1679,28 +1816,28 @@ local TRACER_MAX = 48
 local tracerList = {}
 local tracerRng = Random.new(7331)
 
-local function lerpVec(a, b, t)
+function GuildWarsRuntime.lerpVec(a, b, t)
     return a + (b - a) * t
 end
 
-local function clamp01(x)
+function GuildWarsRuntime.clamp01(x)
     if x < 0 then return 0 end
     if x > 1 then return 1 end
     return x
 end
 
-local function removeTracer(tr)
+function GuildWarsRuntime.removeTracer(tr)
     for _, o in ipairs(tr.objects or {}) do pcall(function() o:Remove() end) end
 end
 
-local function clearTracers()
-    for _, tr in ipairs(tracerList) do removeTracer(tr) end
+function GuildWarsRuntime.clearTracers()
+    for _, tr in ipairs(tracerList) do GuildWarsRuntime.removeTracer(tr) end
     tracerList = {}
 end
 
 -- The equipped weapon's real barrel tip lives in Workspace.FX.<weapon>.Muzzle (the Tool itself
 -- only carries a Handle). Pick the Muzzle part closest to the local right hand.
-local function findMuzzle()
+function GuildWarsRuntime.findMuzzle()
     local ch = LocalPlayer.Character
     if not ch then return nil end
     local hand = ch:FindFirstChild("RightHand") or ch:FindFirstChild("Right Arm") or ch:FindFirstChild("HumanoidRootPart")
@@ -1725,7 +1862,7 @@ local function findMuzzle()
     return hp
 end
 
-local function trLine(tr, thickness, color, transp)
+function GuildWarsRuntime.trLine(tr, thickness, color, transp)
     local l = Drawing.new("Line")
     l.Thickness = thickness
     l.Color = color
@@ -1735,7 +1872,7 @@ local function trLine(tr, thickness, color, transp)
     return l
 end
 
-local function trCircle(tr, filled, radius, thickness, color, transp)
+function GuildWarsRuntime.trCircle(tr, filled, radius, thickness, color, transp)
     local c = Drawing.new("Circle")
     c.Filled = filled
     c.Radius = radius
@@ -1753,7 +1890,7 @@ local gameTracerEffets = nil
 
 -- Emits one of the game's own tracers locally. Paid shop tracers go through
 -- EffetsTir.tracanteCosmetique(id, from, to); event tracers are ModuleScripts with Emettre(from, to, _).
-local function emitGameTracer(label, fromPos, toPos)
+function GuildWarsRuntime.emitGameTracer(label, fromPos, toPos)
     local entry = GAME_TRACER_BY_LABEL[label]
     if not entry then return false end
     if entry.kind == "cosmetic" then
@@ -1784,7 +1921,7 @@ local function emitGameTracer(label, fromPos, toPos)
     return pcall(mod.Emettre, fromPos, toPos, nil)
 end
 
-local function spawnTracer(args)
+function GuildWarsRuntime.spawnTracer(args)
     if not Drawing then return end
     if not (Toggles.Tracers and Toggles.Tracers.Value) then return end
     local cam = Workspace.CurrentCamera
@@ -1804,11 +1941,11 @@ local function spawnTracer(args)
     elseif mode == "Gun Offset" or mode == "Gun" then
         startWorld = cam.CFrame:PointToWorldSpace(Vector3.new(0.75, -0.55, -1.8))
     else
-        startWorld = findMuzzle() or cam.CFrame:PointToWorldSpace(Vector3.new(0.75, -0.55, -1.8))
+        startWorld = GuildWarsRuntime.findMuzzle() or cam.CFrame:PointToWorldSpace(Vector3.new(0.75, -0.55, -1.8))
     end
     local gameLabel = Options.TracerGame and Options.TracerGame.Value
     if gameLabel and gameLabel ~= "LUNAR" then
-        emitGameTracer(gameLabel, startWorld, hit)
+        GuildWarsRuntime.emitGameTracer(gameLabel, startWorld, hit)
         return
     end
     if not Options.TracerColor then return end   -- the overlay tracer has no controls any more
@@ -1823,7 +1960,7 @@ local function spawnTracer(args)
     local dir2 = delta / len
     if #tracerList >= TRACER_MAX then
         local oldest = table.remove(tracerList, 1)
-        removeTracer(oldest)
+        GuildWarsRuntime.removeTracer(oldest)
     end
     local colA = Options.TracerColor.Value
     local gradient = Toggles.TracerGradient and Toggles.TracerGradient.Value
@@ -1853,21 +1990,21 @@ local function spawnTracer(args)
 
     for j = 1, TRAIL_SEGMENTS do
         local f = (j - 0.5) / TRAIL_SEGMENTS
-        tr.beam[j] = trLine(tr, thickness * (0.35 + f), colA:Lerp(colB, f), 0.2)
+        tr.beam[j] = GuildWarsRuntime.trLine(tr, thickness * (0.35 + f), colA:Lerp(colB, f), 0.2)
     end
-    tr.head.halo = trCircle(tr, true, thickness * 4.2, 1, colB, 0.68)
-    tr.head.mid = trCircle(tr, true, thickness * 2.2, 1, colB, 0.35)
-    tr.head.core = trCircle(tr, true, math.max(1.5, thickness * 0.85), 1, colB:Lerp(white, 0.8), 0.05)
+    tr.head.halo = GuildWarsRuntime.trCircle(tr, true, thickness * 4.2, 1, colB, 0.68)
+    tr.head.mid = GuildWarsRuntime.trCircle(tr, true, thickness * 2.2, 1, colB, 0.35)
+    tr.head.core = GuildWarsRuntime.trCircle(tr, true, math.max(1.5, thickness * 0.85), 1, colB:Lerp(white, 0.8), 0.05)
 
     if glowOn then
-        tr.glow[1] = trLine(tr, thickness * glowWidth, colA, 0.88)
-        tr.glow[2] = trLine(tr, thickness * glowWidth * 0.55, colB, 0.72)
+        tr.glow[1] = GuildWarsRuntime.trLine(tr, thickness * glowWidth, colA, 0.88)
+        tr.glow[2] = GuildWarsRuntime.trLine(tr, thickness * glowWidth * 0.55, colB, 0.72)
     end
 
     if Toggles.TracerMuzzleFlash and Toggles.TracerMuzzleFlash.Value then
         local m = {
-            core = trCircle(tr, true, 4, 1, white, 0.05),
-            halo = trCircle(tr, true, 10, 1, colA, 0.5),
+            core = GuildWarsRuntime.trCircle(tr, true, 4, 1, white, 0.05),
+            halo = GuildWarsRuntime.trCircle(tr, true, 10, 1, colA, 0.5),
             rays = {},
             dirs = {},
         }
@@ -1876,7 +2013,7 @@ local function spawnTracer(args)
             local off = (k - 3) * 0.38 + (tracerRng:NextNumber() - 0.5) * 0.3
             local ang = baseAng + off
             m.dirs[k] = Vector2.new(math.cos(ang), math.sin(ang))
-            m.rays[k] = trLine(tr, math.max(1, thickness * 0.6), colB:Lerp(white, 0.5), 0.15)
+            m.rays[k] = GuildWarsRuntime.trLine(tr, math.max(1, thickness * 0.6), colB:Lerp(white, 0.5), 0.15)
         end
         tr.muzzle = m
     end
@@ -1885,8 +2022,8 @@ local function spawnTracer(args)
         local imp = {
             point = to,
             life = math.max(0.12, math.min(0.18, life)),
-            flash = trCircle(tr, true, 2.5, 1, colB:Lerp(white, 0.35), 0.45),
-            ring = trCircle(tr, false, 3, 1.1, colB, 0.45),
+            flash = GuildWarsRuntime.trCircle(tr, true, 2.5, 1, colB:Lerp(white, 0.35), 0.45),
+            ring = GuildWarsRuntime.trCircle(tr, false, 3, 1.1, colB, 0.45),
             sparks = {},
         }
         for k = 1, SPARK_COUNT do
@@ -1895,7 +2032,7 @@ local function spawnTracer(args)
                 dir = Vector2.new(math.cos(ang), math.sin(ang)),
                 speed = 65 + tracerRng:NextNumber() * 75,
                 len = 4 + tracerRng:NextNumber() * 6,
-                line = trLine(tr, math.max(0.8, thickness * 0.4), colB:Lerp(white, tracerRng:NextNumber() * 0.25), 0.3),
+                line = GuildWarsRuntime.trLine(tr, math.max(0.8, thickness * 0.4), colB:Lerp(white, tracerRng:NextNumber() * 0.25), 0.3),
             }
             imp.sparks[k] = sp
         end
@@ -1905,39 +2042,39 @@ local function spawnTracer(args)
     tracerList[#tracerList + 1] = tr
 end
 
-local function updateTracers(now)
+function GuildWarsRuntime.updateTracers(now)
     for idx = #tracerList, 1, -1 do
         local tr = tracerList[idx]
         local age = now - tr.birth
         local t = age / tr.life
         if t >= 1 then
-            removeTracer(tr)
+            GuildWarsRuntime.removeTracer(tr)
             table.remove(tracerList, idx)
         else
-            local fade = clamp01(t)
+            local fade = GuildWarsRuntime.clamp01(t)
             local wave = tr.shimmer and math.sin(now * 44 + tr.seed) or 0
             local wave2 = tr.shimmer and math.sin(now * 27 + tr.seed * 1.7) or 0
 
             -- Dissipation curve: the beam retracts into the impact while the glow halo expands and
             -- fades, the hot core lingers then snaps out, and a final vanish pass kills any residue.
-            local vanish = clamp01((t - 0.72) / 0.28)
+            local vanish = GuildWarsRuntime.clamp01((t - 0.72) / 0.28)
             local flick = tr.shimmer and (0.035 * math.sin(now * 68 + tr.seed * 2.3) * fade) or 0
 
-            local headFrac = clamp01(t / 0.4)
-                local tailRaw = clamp01((t - 0.28) / 0.72)
+            local headFrac = GuildWarsRuntime.clamp01(t / 0.4)
+                local tailRaw = GuildWarsRuntime.clamp01((t - 0.28) / 0.72)
                 local tailFrac = tailRaw ^ 1.9
-                local settle = clamp01((t - 0.4) / 0.6)
+                local settle = GuildWarsRuntime.clamp01((t - 0.4) / 0.6)
                 local shrink = 1 - 0.55 * settle
-                local pTail = lerpVec(tr.from, tr.to, tailFrac)
-                local pHead = lerpVec(tr.from, tr.to, headFrac)
+                local pTail = GuildWarsRuntime.lerpVec(tr.from, tr.to, tailFrac)
+                local pHead = GuildWarsRuntime.lerpVec(tr.from, tr.to, headFrac)
                 for j, l in ipairs(tr.beam) do
                     local f0 = (j - 1) / TRAIL_SEGMENTS
                     local f1 = j / TRAIL_SEGMENTS
                     local taper = 0.35 + 1.15 * (f1 ^ 1.25)
-                    l.From = lerpVec(pTail, pHead, f0)
-                    l.To = lerpVec(pTail, pHead, f1)
+                    l.From = GuildWarsRuntime.lerpVec(pTail, pHead, f0)
+                    l.To = GuildWarsRuntime.lerpVec(pTail, pHead, f1)
                     l.Thickness = math.max(0.5, tr.thickness * taper * shrink * (1 + 0.14 * wave))
-                    l.Transparency = clamp01(0.16 + (1 - f1) * 0.62 + (fade ^ 1.6) * 0.45 + 0.03 * wave2 + flick + vanish * 0.3)
+                    l.Transparency = GuildWarsRuntime.clamp01(0.16 + (1 - f1) * 0.62 + (fade ^ 1.6) * 0.45 + 0.03 * wave2 + flick + vanish * 0.3)
                     l.Visible = true
                 end
                 for gi, g in ipairs(tr.glow) do
@@ -1945,22 +2082,22 @@ local function updateTracers(now)
                     g.To = pHead
                     g.Thickness = (gi == 1 and tr.thickness * tr.glowWidth or tr.thickness * tr.glowWidth * 0.55)
                         * (1 + 0.55 * settle) * (1 + 0.1 * wave)
-                    g.Transparency = clamp01(0.6 + 0.4 * (fade ^ 0.85) + 0.04 * wave2 + (gi == 2 and 0.08 or 0) + flick)
+                    g.Transparency = GuildWarsRuntime.clamp01(0.6 + 0.4 * (fade ^ 0.85) + 0.04 * wave2 + (gi == 2 and 0.08 or 0) + flick)
                     g.Visible = true
                 end
                 if tr.head.core then
                     local pulse = (1 + 0.14 * wave) * (1 - 0.5 * settle)
                     tr.head.core.Position = pHead
                     tr.head.core.Radius = math.max(1.2, tr.thickness * 0.85 * pulse)
-                    tr.head.core.Transparency = clamp01(0.04 + (fade ^ 2.2) * 0.86 + flick * 0.5 + vanish * 0.14)
+                    tr.head.core.Transparency = GuildWarsRuntime.clamp01(0.04 + (fade ^ 2.2) * 0.86 + flick * 0.5 + vanish * 0.14)
                     tr.head.core.Visible = true
                     tr.head.mid.Position = pHead
                     tr.head.mid.Radius = tr.thickness * 2.2 * pulse
-                    tr.head.mid.Transparency = clamp01(0.3 + (fade ^ 1.3) * 0.62 + flick + vanish * 0.15)
+                    tr.head.mid.Transparency = GuildWarsRuntime.clamp01(0.3 + (fade ^ 1.3) * 0.62 + flick + vanish * 0.15)
                     tr.head.mid.Visible = true
                     tr.head.halo.Position = pHead
                     tr.head.halo.Radius = tr.thickness * 4.2 * (1 + 0.35 * settle) * pulse
-                    tr.head.halo.Transparency = clamp01(0.62 + 0.38 * (fade ^ 0.9) + flick)
+                    tr.head.halo.Transparency = GuildWarsRuntime.clamp01(0.62 + 0.38 * (fade ^ 0.9) + flick)
                     tr.head.halo.Visible = true
                 end
             if tr.muzzle then
@@ -1977,18 +2114,18 @@ local function updateTracers(now)
                     local e = 1 - (1 - mu) * (1 - mu)
                     tr.muzzle.core.Position = pos
                     tr.muzzle.core.Radius = 3 + 7 * e
-                    tr.muzzle.core.Transparency = clamp01(0.05 + 0.8 * mu)
+                    tr.muzzle.core.Transparency = GuildWarsRuntime.clamp01(0.05 + 0.8 * mu)
                     tr.muzzle.core.Visible = true
                     tr.muzzle.halo.Position = pos
                     tr.muzzle.halo.Radius = 8 + 22 * e
-                    tr.muzzle.halo.Transparency = clamp01(0.42 + 0.5 * mu)
+                    tr.muzzle.halo.Transparency = GuildWarsRuntime.clamp01(0.42 + 0.5 * mu)
                     tr.muzzle.halo.Visible = true
                     for k, ray in ipairs(tr.muzzle.rays) do
                         local d = tr.muzzle.dirs[k]
                         local rl = (10 + 28 * e) * (1 - mu * 0.5)
                         ray.From = pos + d * 3
                         ray.To = pos + d * rl
-                        ray.Transparency = clamp01(0.1 + 0.85 * mu)
+                        ray.Transparency = GuildWarsRuntime.clamp01(0.1 + 0.85 * mu)
                         ray.Visible = true
                     end
                 end
@@ -2008,18 +2145,18 @@ local function updateTracers(now)
                     local p = tr.impact.point
                     tr.impact.flash.Position = p
                     tr.impact.flash.Radius = 2.5 + 4 * e
-                    tr.impact.flash.Transparency = clamp01(0.45 + 0.55 * iu)
+                    tr.impact.flash.Transparency = GuildWarsRuntime.clamp01(0.45 + 0.55 * iu)
                     tr.impact.flash.Visible = true
                     tr.impact.ring.Position = p
                     tr.impact.ring.Radius = 3 + 12 * e
-                    tr.impact.ring.Transparency = clamp01(0.45 + 0.5 * iu)
+                    tr.impact.ring.Transparency = GuildWarsRuntime.clamp01(0.45 + 0.5 * iu)
                     tr.impact.ring.Visible = true
                     for _, s in ipairs(tr.impact.sparks) do
                         local dist = s.speed * (iu * tr.impact.life) * (0.6 + 0.4 * e)
                         local pos = p + s.dir * dist
                         s.line.From = pos - s.dir * s.len * (1 - iu * 0.7)
                         s.line.To = pos
-                        s.line.Transparency = clamp01(0.3 + 0.68 * iu)
+                        s.line.Transparency = GuildWarsRuntime.clamp01(0.3 + 0.68 * iu)
                         s.line.Visible = true
                     end
                 end
@@ -2028,14 +2165,14 @@ local function updateTracers(now)
     end
 end
 
-onShotTracer = spawnTracer
+onShotTracer = GuildWarsRuntime.spawnTracer
 
 local espObjects = {}
 local npcEspObjects = {}
 local npcModels = {}
 local lastNpcScan = 0
 
-local function buildEsp()
+function GuildWarsRuntime.buildEsp()
     if not Drawing then return nil end
     local skeleton = {}
     for i = 1, SKELETON_LINE_COUNT do
@@ -2098,7 +2235,7 @@ end
 
 local function makeEsp(plr)
     if espObjects[plr] then return end
-    espObjects[plr] = buildEsp()
+    espObjects[plr] = GuildWarsRuntime.buildEsp()
 end
 
 local function hideEsp(o)
@@ -2295,7 +2432,7 @@ local function updateEsp()
             active[model] = true
             local o = npcEspObjects[model]
             if not o then
-                o = buildEsp()
+                o = GuildWarsRuntime.buildEsp()
                 npcEspObjects[model] = o
             end
             if o then
@@ -2350,7 +2487,7 @@ local function lootPosition(inst)
     local collision = inst:FindFirstChild("Collision")
     if collision and collision:IsA("BasePart") then return collision.Position end
     if inst:IsA("BasePart") then return inst.Position end
-    return pivotOf(inst)
+    return GuildWarsRuntime.pivotOf(inst)
 end
 
 local function scanLoot(now)
@@ -2458,13 +2595,13 @@ local renderConn = RunService.RenderStepped:Connect(function()
     end
     pcall(updateEsp)
     pcall(updateLoot)
-    pcall(updateTracers, os.clock())
-    local wok, werr = pcall(updateWorld, os.clock())
+    pcall(GuildWarsRuntime.updateTracers, os.clock())
+    local wok, werr = pcall(GuildWarsRuntime.updateWorld, os.clock())
     if not wok and not worldErrLogged then
         worldErrLogged = true
         warn("[LUNAR World] " .. tostring(werr))
     end
-    local sok, serr = pcall(updateSkins, os.clock())
+    local sok, serr = pcall(GuildWarsRuntime.updateSkins, os.clock())
     if not sok and not skinErrLogged then
         skinErrLogged = true
         warn("[LUNAR Skins] " .. tostring(serr))
@@ -2482,7 +2619,7 @@ do
         if inPass or not Alive then return end
         inPass = true
         local now = os.clock()
-        pcall(applyLighting, now)
+        pcall(GuildWarsRuntime.applyLighting, now)
         pcall(applyExtras, now)
         inPass = false
     end
@@ -3090,10 +3227,21 @@ MenuGroup:AddToggle("AlwaysOnTop", {
     end,
 })
 
+MenuGroup:AddToggle("FloatingButton", {
+    Text = "Floating Toggle Button",
+    Default = Window.IsFloatingButtonVisible and Window:IsFloatingButtonVisible() or false,
+    Tooltip = "Show draggable floating menu button (default on mobile, off on PC)",
+    Callback = function(Value)
+        if Window.SetFloatingButtonVisible then
+            Window:SetFloatingButtonVisible(Value)
+        end
+    end,
+})
+
 MenuGroup:AddToggle("SnowEffect", {
-    Text = "Snow Background",
+    Text = "Background Animation",
     Default = true,
-    Tooltip = "Falling snowflakes behind the UI",
+    Tooltip = "Subtle rising lunar dust particles behind the UI",
     Callback = function(Value)
         if Window.SetSnowEnabled then
             Window:SetSnowEnabled(Value)
@@ -3165,8 +3313,8 @@ end
 SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
 
 -- Folder layout:
---   LUNAR/              <- themes live here
---   LUNAR/guild-wars/   <- configs for this script
+--   LUNAR/            <- themes live here
+--   LUNAR/guild-wars/    <- configs for this script
 ThemeManager:SetFolder("LUNAR")
 SaveManager:SetFolder("LUNAR/guild-wars")
 -- Optional per-place subfolder:
@@ -3174,6 +3322,18 @@ SaveManager:SetFolder("LUNAR/guild-wars")
 
 -- Config UI on the Settings tab (usually right side)
 SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Default theme: Hot Pink Void + Fantasy font
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
 
 -- Theme UI on the Settings tab
 ThemeManager:ApplyToTab(Tabs.Settings)
@@ -3191,11 +3351,11 @@ Library:OnUnload(function()
     pcall(function() afkConn:Disconnect() end)
     onShotTracer = nil
     pcall(function() gunConn:Disconnect() end)
-    pcall(restoreGunMods)
-    pcall(clearTracers)
-    pcall(restoreWorld)
-    pcall(restoreSkins)
-    pcall(restoreGameSkin)
+    pcall(GuildWarsRuntime.restoreGunMods)
+    pcall(GuildWarsRuntime.clearTracers)
+    pcall(GuildWarsRuntime.restoreWorld)
+    pcall(GuildWarsRuntime.restoreSkins)
+    pcall(GuildWarsRuntime.restoreGameSkin)
     pcall(function() renderConn:Disconnect() end)
     pcall(function() RunService:UnbindFromRenderStep("LunarGWLighting") end)
     for _, c in ipairs(lightGuard.conns) do pcall(function() c:Disconnect() end) end
