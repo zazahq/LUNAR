@@ -1,0 +1,2019 @@
+-- Luau | ANP2.lua | Roblox executor (Potassium) + LUNAR-UI | Anime Power 2 (PlaceId 139459810995572)
+--[[
+    Anime Power 2 - LUNAR hub
+    Tabs: Home, Farm, Gamemodes, Automation, Settings
+    Every remote path, module path and config field used below was read from the
+    live game on 2026-12-27 (see GAME block). Nothing is guessed at runtime: if a
+    module cannot be loaded the Farm / Gamemodes / Automation tabs show an error.
+]]
+
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+-- Optional: load Lucide icons so tab icons render immediately
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+------------------------------------------------------------
+-- WINDOW
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Anime Power 2",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640, -- rbxassetid (number or string)
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    Snow = true,
+    SnowCount = 20,
+})
+
+------------------------------------------------------------
+-- TABS  (second arg = Lucide icon name: https://lucide.dev)
+------------------------------------------------------------
+local Tabs = {
+    Home       = Window:AddTab("Home", "user"),
+    Farm       = Window:AddTab("Farm", "swords"),
+    Quests     = Window:AddTab("Quests", "scroll-text"),
+    Progress   = Window:AddTab("Progress", "sparkles"),
+    Gamemodes  = Window:AddTab("Gamemodes", "door-open"),
+    Automation = Window:AddTab("Automation", "zap"),
+    Settings   = Window:AddTab("Settings", "settings"),
+}
+
+------------------------------------------------------------
+-- HOME TAB — player card, live stats, Discord community
+------------------------------------------------------------
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local HttpService = game:GetService("HttpService")
+    local MarketplaceService = game:GetService("MarketplaceService")
+
+    local LocalPlayer = Players.LocalPlayer
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then
+            ExecutorName = name
+        end
+    end
+
+    local GameName = "Place " .. tostring(game.PlaceId)
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+        if ok and type(info) == "table" and info.Name then
+            GameName = info.Name
+        end
+    end)
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = {
+            "Executor: " .. ExecutorName,
+            "Game: " .. GameName,
+            "FPS: --  |  Ping: -- ms",
+        },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("System & Session")
+    local ExecLabel = InfoBox:AddLabel("Executor: " .. ExecutorName)
+    local GameLabel = InfoBox:AddLabel("Game: " .. GameName, true)
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    local UptimeLabel = InfoBox:AddLabel("Uptime: 00:00")
+
+    local DiscordBoxGroup = Tabs.Home:AddRightGroupbox("Discord")
+    local DiscordCard = DiscordBoxGroup:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    -- Try fetching live Discord member / online counts
+    task.spawn(function()
+        local ok, raw = pcall(function()
+            return game:HttpGet("https://discord.com/api/v9/invites/uQ3KsKdW6r?with_counts=true")
+        end)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk and type(data) == "table" and DiscordCard and not DiscordCard.Destroyed then
+                local guildName = (data.guild and data.guild.name) or "LUNAR"
+                local online = tonumber(data.approximate_presence_count)
+                local total = tonumber(data.approximate_member_count)
+                if DiscordCard.SetTitle then
+                    DiscordCard:SetTitle(guildName)
+                end
+                if online and total and DiscordCard.SetSubtitle then
+                    DiscordCard:SetSubtitle(string.format("%d online · %d members", online, total))
+                end
+            end
+        end
+    end)
+
+    -- Live FPS / Ping / Uptime updater
+    local startTime = os.clock()
+    local frameCount = 0
+    local lastSample = os.clock()
+    local currentFps = 60
+
+    local hbConn = RunService.RenderStepped:Connect(function()
+        frameCount += 1
+    end)
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local elapsed = now - lastSample
+            if elapsed > 0 then
+                currentFps = math.floor(frameCount / elapsed + 0.5)
+            end
+            frameCount = 0
+            lastSample = now
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+
+            local up = math.floor(now - startTime)
+            local mins = math.floor(up / 60)
+            local secs = up % 60
+
+            if PlayerCard and not PlayerCard.Destroyed and PlayerCard.SetDescription then
+                PlayerCard:SetDescription({
+                    "Executor: " .. ExecutorName,
+                    "Game: " .. GameName,
+                    string.format("FPS: %d  |  Ping: %d ms", currentFps, pingMs),
+                })
+            end
+            if GameLabel and GameLabel.SetText then
+                GameLabel:SetText("Game: " .. GameName)
+            end
+            if FpsLabel and FpsLabel.SetText then
+                FpsLabel:SetText("FPS: " .. tostring(currentFps))
+            end
+            if PingLabel and PingLabel.SetText then
+                PingLabel:SetText(string.format("Ping: %d ms", pingMs))
+            end
+            if UptimeLabel and UptimeLabel.SetText then
+                UptimeLabel:SetText(string.format("Uptime: %02d:%02d", mins, secs))
+            end
+        end
+        if hbConn and hbConn.Connected then
+            hbConn:Disconnect()
+        end
+    end)
+end
+
+
+------------------------------------------------------------
+-- GAME BRIDGE - Anime Power 2
+-- Provenance: decompiled client modules + runtime inspection, 2026-12-27,
+-- PlaceId 139459810995572. Paths are relative to ReplicatedStorage.
+------------------------------------------------------------
+local GAME = {
+    PlaceId = 139459810995572,
+    Remotes = {
+        Teleport    = "zones/teleport",              -- (zoneId)
+        Attack      = "combat/m1",                   -- (comboIndex)
+        SettingsSet = "settings/set",                -- (key, value)
+        GmJoin      = "gamemodes/join",              -- (entryId)
+        GmOpen      = "gamemodes/open",              -- (gamemodeName, phaseIndex)
+        GmLeave     = "gamemodes/leave",
+        AutoMode    = "autoGamemodes/setMode",       -- (entryId, "" | "join" | "start")
+        AutoLeave   = "autoGamemodes/setLeave",      -- (entryId, number, 0 = off)
+        AutoMove    = "autoGamemodes/move",          -- (entryId, -1 up | 1 down)
+        ClaimQuest  = "missions/claim",              -- (lineId, tostring(index), true)  [QuestTrackerManager]
+        StatAdd     = "level/addPoint",              -- (statId)                         [LevelUpManager]
+        GachaSpin   = "gacha/spin",                  -- (gachaId, "single" | "auto")     [GachaUIManager]
+        ChampSpin   = "champions/spin",              -- ("single" | "auto", zoneId)      [ChampionsSummon]
+        SpinStop    = "spins/stop",                  -- (spinKey) key = gachaId | "Champions:<zone>"
+        SwordEquip  = "swords/equipBest",
+        SwordFuse   = "swords/fuseAll",
+    },
+    Modules = {
+        Events              = { "Shared", "Packages", "Events" },
+        ProfileManager      = { "Client", "General", "ProfileManager" },
+        EnemiesManager      = { "Client", "Zones", "EnemiesManager" },
+        GamemodesController = { "Client", "Gamemode", "GamemodesController" },
+        Zones               = { "Shared", "Configs", "Zones" },
+        Enemies             = { "Shared", "Configs", "Enemies" },
+        ZoneProgression     = { "Shared", "Configs", "ZoneProgression" },
+        AutoGamemodesConfig = { "Shared", "Configs", "AutoGamemodesConfig" },
+        AutoConfig          = { "Shared", "Configs", "AutoConfig" },
+        Combat              = { "Shared", "Configs", "Combat" },
+    },
+    -- Loaded one by one: a missing module only disables the feature that needs it.
+    OptionalModules = {
+        Quests              = { "Shared", "Configs", "Quests" },
+        AuraProgress        = { "Shared", "Configs", "Quests", "AuraProgress" },
+        LevelConfig         = { "Shared", "Configs", "Player", "LevelConfig" },
+        AbilitiesConfig     = { "Shared", "Configs", "Player", "AbilitiesConfig" },
+        AbilitiesManager    = { "Client", "General", "AbilitiesManager" },
+        GachaConfig         = { "Shared", "Configs", "GachaConfig" },
+        ChampionsGachaConfig = { "Shared", "Configs", "Player", "ChampionsGachaConfig" },
+        ChampionsManager    = { "Client", "UI", "ChampionsManager" },
+        SpinManagerConfig   = { "Shared", "Configs", "SpinManagerConfig" }, -- GetSlots() = auto-roll gachas at once
+    },
+    -- Enemy difficulty order (LevelConfig.DIFFICULTY_XP_MULTIPLIER); quests use it for "Hard+" style goals.
+    DifficultyRank = { Easy = 1, Medium = 2, Hard = 3, ["Ultra Hard"] = 4, Insane = 5, Boss = 6 },
+    QuestCategoryOrder = { Missions = 1, SideQuests = 2, Trainer = 3, Secret = 4, Daily = 5 },
+    StatsPerTick = 10,
+    DungeonLobbyZone = "dungeonlobby",
+    DefaultComboLength = 2, -- Fist style; real value is read from Combat.GetCombo
+    BlacklistSeconds = 60,
+    TeleportRetrySeconds = 3,
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local LocalPlayer = Players.LocalPlayer
+
+local Bridge
+do
+    local ok, result = pcall(function()
+        local loaded = {}
+        for name, path in pairs(GAME.Modules) do
+            local inst = ReplicatedStorage
+            for _, part in ipairs(path) do
+                inst = inst:WaitForChild(part, 15)
+                assert(inst, "missing " .. table.concat(path, "."))
+            end
+            loaded[name] = require(inst)
+        end
+        return loaded
+    end)
+    if ok then
+        Bridge = result
+    else
+        warn("[ANP2] game bridge failed: " .. tostring(result))
+    end
+end
+
+local Optional = {}
+if Bridge then
+    for name, path in pairs(GAME.OptionalModules) do
+        local ok, result = pcall(function()
+            local inst = ReplicatedStorage
+            for _, part in ipairs(path) do
+                inst = inst:WaitForChild(part, 10)
+                assert(inst, "missing " .. table.concat(path, "."))
+            end
+            return require(inst)
+        end)
+        if ok then
+            Optional[name] = result
+        else
+            warn("[ANP2] optional module " .. name .. " unavailable: " .. tostring(result))
+        end
+    end
+end
+
+local function notify(title, description, kind)
+    Library:Notify({
+        Title = title,
+        Description = description,
+        Type = kind or "Info",
+        Time = 4,
+    })
+end
+
+local function fire(path, ...)
+    Bridge.Events:Fire(path, ...)
+end
+
+------------------------------------------------------------
+-- PURE HELPERS
+------------------------------------------------------------
+local SUFFIXES = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+
+local function trim_number(text)
+    if text:find("%.") then
+        text = text:gsub("0+$", "")
+        text = text:gsub("%.$", "")
+    end
+    return text
+end
+
+local function format_number(value)
+    if type(value) ~= "number" or value ~= value then
+        return "?"
+    end
+    if value < 1000 then
+        return trim_number(string.format("%.1f", value))
+    end
+    local index = math.min(#SUFFIXES, math.floor(math.log10(value) / 3) + 1)
+    return trim_number(string.format("%.2f", value / 10 ^ ((index - 1) * 3))) .. SUFFIXES[index]
+end
+
+local function safe_id(text)
+    return (tostring(text):gsub("%W", "_"))
+end
+
+-- Standing spot: `distance` studs behind the enemy (opposite its look vector),
+-- facing it. Combat hitbox is 10x16x12 centred 5 studs in front of the player.
+local function stand_cframe(anchor, distance)
+    local anchor_pos = anchor.Position
+    local look = anchor.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    flat = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, 1)
+    local pos = anchor_pos - flat * distance
+    return CFrame.lookAt(pos, Vector3.new(anchor_pos.X, pos.Y, anchor_pos.Z))
+end
+
+------------------------------------------------------------
+-- WORLD / ENEMY DATA (from Shared.Configs.Zones + Shared.Configs.Enemies)
+------------------------------------------------------------
+local function get_farm_zones()
+    local list = {}
+    for _, zone in pairs(Bridge.Zones.Directory) do
+        if not zone.Hidden and zone.Order then
+            list[#list + 1] = zone
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.Order < b.Order
+    end)
+    return list
+end
+
+local function is_zone_unlocked(zone_id)
+    local finished = Bridge.ProfileManager:get("Missions.Finished", false) or {}
+    local ok, unlocked = pcall(function()
+        return Bridge.ZoneProgression:IsUnlocked(zone_id, finished)
+    end)
+    return ok and unlocked == true
+end
+
+-- Enemies spawned in a world, weakest first (config MaxHealth).
+local function get_zone_enemies(zone_id)
+    local zone = Bridge.Zones.Directory[zone_id]
+    local list, seen = {}, {}
+    if not zone then
+        return list
+    end
+    for _, spawner in pairs(zone.Spawners) do
+        local config = Bridge.Enemies.Directory[spawner.EnemyId]
+        if config and not seen[config._id] then
+            seen[config._id] = true
+            local name = config.DisplayName or config._id
+            list[#list + 1] = {
+                id = config._id,
+                hp = config.MaxHealth or 0,
+                difficulty = config.Difficulty,
+                label = string.format("%s - %s HP - %s", name, format_number(config.MaxHealth or 0), config.Difficulty or "?"),
+            }
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.hp ~= b.hp then
+            return a.hp < b.hp
+        end
+        return a.id < b.id
+    end)
+    return list
+end
+
+------------------------------------------------------------
+-- QUEST PLAN  (decides what the farm engine must kill to progress the quests in Missions.OnGoing)
+-- Quest id = "<lineId>_<index>"; goals come from Shared.Configs.Quests, progress from the profile.
+------------------------------------------------------------
+local QuestPlan = {}
+
+function QuestPlan.parse_id(quest_id)
+    local line_id, index = tostring(quest_id):match("^(.*)_(%d+)$")
+    return line_id, tonumber(index)
+end
+
+-- Ongoing quests that are not finished yet, each with its config.
+function QuestPlan.ongoing()
+    local list = {}
+    local Quests = Optional.Quests
+    if not Quests then
+        return list
+    end
+    local ongoing = Bridge.ProfileManager:get("Missions.OnGoing", false) or {}
+    for quest_id, entry in pairs(ongoing) do
+        local line_id, index = QuestPlan.parse_id(quest_id)
+        local line = line_id and Quests.Get(line_id)
+        local quest = line and line.Quests[index]
+        if type(entry) == "table" and quest and quest.Objective then
+            list[#list + 1] = {
+                id = quest_id,
+                line_id = line_id,
+                index = index,
+                line = line,
+                quest = quest,
+                entry = entry,
+                completed = entry.Completed == true,
+                order = GAME.QuestCategoryOrder[line.Category] or 99,
+            }
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.order ~= b.order then
+            return a.order < b.order
+        end
+        if a.line_id ~= b.line_id then
+            return a.line_id < b.line_id
+        end
+        return a.index < b.index
+    end)
+    return list
+end
+
+-- Which enemies satisfy a quest right now. Returns nil, reason when the quest is not farmable.
+-- Slayer: Target = exact difficulty or "any". All: kills count toward every goal they meet, so the
+-- weakest unfinished row decides the minimum difficulty.
+function QuestPlan.requirement(item)
+    local objective = item.quest.Objective
+    local zone = objective.TargetZone or item.line.ZoneRestriction
+    if zone == nil or zone == "all" then
+        zone = Bridge.ProfileManager:get("zone")
+    end
+    if objective.Type == "Slayer" then
+        local target = objective.Target
+        local any = target == nil or tostring(target):lower() == "any"
+        return {
+            zone = zone,
+            accept = function(difficulty)
+                return any or difficulty == target
+            end,
+            text = any and "any enemy" or tostring(target),
+        }
+    end
+    if objective.Type == "All" and item.quest.Objectives and Optional.AuraProgress then
+        local ok, rows = pcall(Optional.AuraProgress.GetRows, item.quest, item.entry)
+        if not ok or type(rows) ~= "table" then
+            return nil, "progress unreadable"
+        end
+        local goals = {}
+        for _, goal in ipairs(item.quest.Objectives) do
+            goals[goal.Id] = goal
+        end
+        local min_rank
+        for _, row in ipairs(rows) do
+            local goal = goals[row.Id]
+            local rank = goal and GAME.DifficultyRank[goal.MinDifficulty]
+            if rank and row.Value < row.Goal and (not min_rank or rank < min_rank) then
+                min_rank = rank
+            end
+        end
+        if not min_rank then
+            return nil, "waiting for completion"
+        end
+        return {
+            zone = zone,
+            accept = function(difficulty)
+                return (GAME.DifficultyRank[difficulty] or 0) >= min_rank
+            end,
+            text = "difficulty rank >= " .. tostring(min_rank),
+        }
+    end
+    return nil, "needs " .. tostring(objective.Type)
+end
+
+-- First farmable quest: category order (Missions first), then line, then index.
+-- Cached for a moment because the farm loop asks every frame.
+function QuestPlan.current(force)
+    local now = os.clock()
+    if not force and QuestPlan.cache and now - QuestPlan.cache_time < 0.5 then
+        return QuestPlan.cache, QuestPlan.cache_skipped
+    end
+    local chosen, skipped = nil, {}
+    for _, item in ipairs(QuestPlan.ongoing()) do
+        if not item.completed then
+            local req, reason = QuestPlan.requirement(item)
+            if req then
+                if not req.zone or not Bridge.Zones.Directory[req.zone] or Bridge.Zones.Directory[req.zone].Hidden then
+                    reason = "no farm world"
+                elseif not is_zone_unlocked(req.zone) then
+                    reason = "world locked"
+                else
+                    local allowed = {}
+                    for _, enemy in ipairs(get_zone_enemies(req.zone)) do
+                        if req.accept(enemy.difficulty) then
+                            allowed[enemy.id] = true
+                        end
+                    end
+                    if next(allowed) then
+                        chosen = chosen or { item = item, zone = req.zone, allowed = allowed, text = req.text }
+                    else
+                        reason = "no matching enemies"
+                    end
+                end
+            end
+            if not (chosen and chosen.item == item) then
+                skipped[#skipped + 1] = string.format("%s (%s)", item.quest.Name or item.id, reason or "queued")
+            end
+        end
+    end
+    QuestPlan.cache, QuestPlan.cache_skipped, QuestPlan.cache_time = chosen, skipped, now
+    return chosen, skipped
+end
+
+-- The game adds the next Missions quest to Missions.OnGoing when you enter its world.
+-- Returns the first unlocked world (by world order) whose next Missions quest is available but not
+-- active yet, so Auto Quest can travel there. Verified live: entering holykingdom after finishing
+-- MissionsShinobiVillage_6 added MissionsHolyKingdom_1.
+function QuestPlan.pending_zone()
+    local Quests = Optional.Quests
+    if not Quests then
+        return nil
+    end
+    local PM = Bridge.ProfileManager
+    local finished = PM:get("Missions.Finished", false) or {}
+    local ongoing = PM:get("Missions.OnGoing", false) or {}
+    local best, best_order
+    for line_id, line in pairs(Quests.Directory) do
+        local zone = line.ZoneRestriction
+        local zone_config = zone and Bridge.Zones.Directory[zone]
+        if line.Category == "Missions" and zone_config and not zone_config.Hidden and zone_config.Order then
+            local next_index
+            for index = 1, #line.Quests do
+                if finished[line_id .. "_" .. index] == nil then
+                    next_index = index
+                    break
+                end
+            end
+            if next_index and ongoing[line_id .. "_" .. next_index] == nil and is_zone_unlocked(zone) then
+                local ready = true
+                for _, requirement in ipairs(line.Quests[next_index].Requirements or {}) do
+                    if finished[requirement] == nil then
+                        ready = false
+                    end
+                end
+                if ready and (not best_order or zone_config.Order < best_order) then
+                    best, best_order = zone, zone_config.Order
+                end
+            end
+        end
+    end
+    return best
+end
+
+------------------------------------------------------------
+-- FARM TAB
+------------------------------------------------------------
+local Farm = {
+    token = 0,
+    target = nil,
+    kills = 0,
+    status = "Idle",
+    blacklist = {},
+    last_teleport = 0,
+    last_attack = 0,
+    combo = 0,
+    hp_mark = nil,
+    hp_time = 0,
+    warned_locked = nil,
+}
+
+local State = {
+    zone_by_label = {},
+    enemy_by_label = {},
+}
+
+local function build_farm_tab(Tab)
+    local PM = Bridge.ProfileManager
+    local zones = get_farm_zones()
+
+    local zone_labels, default_zone_label = {}, nil
+    local current_zone = PM:get("zone")
+    for _, zone in ipairs(zones) do
+        local label = zone.DisplayName or zone._id
+        zone_labels[#zone_labels + 1] = label
+        State.zone_by_label[label] = zone._id
+        if zone._id == current_zone then
+            default_zone_label = label
+        end
+    end
+    default_zone_label = default_zone_label or zone_labels[1]
+
+    ---------------- UI ----------------
+    local FarmBox = Tab:AddLeftGroupbox("Auto Farm")
+
+    FarmBox:AddToggle("AutoFarm", {
+        Text = "Auto Farm",
+        Default = false,
+        Tooltip = "Teleports next to the selected enemies and attacks them",
+    })
+
+    FarmBox:AddDropdown("WorldDropdown", {
+        Text = "World",
+        Values = zone_labels,
+        Default = default_zone_label,
+        Multi = false,
+    })
+
+    FarmBox:AddToggle("AutoTeleportWorld", {
+        Text = "Auto Teleport to World",
+        Default = true,
+        Tooltip = "Travels to the selected world when you are somewhere else",
+    })
+
+    FarmBox:AddDropdown("EnemyDropdown", {
+        Text = "Enemies (weakest first)",
+        Values = {},
+        Default = {},
+        Multi = true,
+        Searchable = false,
+        Tooltip = "Pick one or more enemies. Sorted by max health, lowest first",
+    })
+
+    local select_buttons = FarmBox:AddButton({
+        Text = "Select All",
+        Func = function()
+            local labels = {}
+            for label in pairs(State.enemy_by_label) do
+                labels[#labels + 1] = label
+            end
+            Options.EnemyDropdown:SetValue(labels)
+        end,
+    })
+    select_buttons:AddButton({
+        Text = "Clear",
+        Func = function()
+            Options.EnemyDropdown:SetValue({})
+        end,
+    })
+
+    FarmBox:AddDropdown("PriorityDropdown", {
+        Text = "Target Priority",
+        Values = { "Lowest HP", "Highest HP", "Nearest" },
+        Default = 1,
+        Multi = false,
+    })
+
+    FarmBox:AddToggle("FarmInGamemodes", {
+        Text = "Keep Farming Inside Gamemodes",
+        Default = true,
+        Tooltip = "Inside a dungeon / raid every living enemy is a target (enemy filter is ignored)",
+    })
+
+    local TuneBox = Tab:AddRightGroupbox("Tuning")
+
+    TuneBox:AddSlider("FarmDistance", {
+        Text = "Distance To Enemy",
+        Default = 4,
+        Min = 1,
+        Max = 10,
+        Rounding = 1,
+        Suffix = " studs",
+        Tooltip = "Hitbox is centred 5 studs in front of you; 4 is safe",
+    })
+
+    TuneBox:AddSlider("AttackDelay", {
+        Text = "Attack Delay",
+        Default = 0.3,
+        Min = 0.2,
+        Max = 1,
+        Rounding = 2,
+        Suffix = " s",
+        Tooltip = "Game minimum is 0.2s; the server ignores faster hits",
+    })
+
+    TuneBox:AddSlider("StuckTimeout", {
+        Text = "Skip Enemy After",
+        Default = 12,
+        Min = 5,
+        Max = 60,
+        Rounding = 0,
+        Suffix = " s",
+        Tooltip = "Skips (and blacklists for 60s) an enemy whose health does not drop",
+    })
+
+    TuneBox:AddButton({
+        Text = "Clear Skip List",
+        Func = function()
+            table.clear(Farm.blacklist)
+            notify("Farm", "Skip list cleared", "Success")
+        end,
+    })
+
+    local StatusBox = Tab:AddRightGroupbox("Status")
+    local StatusLabel = StatusBox:AddLabel("Status: Idle", true)
+    local TargetLabel = StatusBox:AddLabel("Target: -", true)
+    local KillsLabel = StatusBox:AddLabel("Kills: 0")
+    local WorldLabel = StatusBox:AddLabel("World: -", true)
+    local QuestFarmLabel = StatusBox:AddLabel("Quest focus: -", true)
+
+    local AbilityBox = Tab:AddRightGroupbox("Abilities")
+    AbilityBox:AddToggle("FarmAbilities", {
+        Text = "Auto Abilities",
+        Default = false,
+        Tooltip = "Casts every equipped ability that is off cooldown while an enemy is inside its range",
+    })
+    local AbilityLabel = AbilityBox:AddLabel("Abilities: -", true)
+
+    ---------------- DATA ----------------
+    local function refresh_enemy_list(select_default)
+        local zone_id = State.zone_by_label[Options.WorldDropdown.Value]
+        local list = zone_id and get_zone_enemies(zone_id) or {}
+
+        local labels = {}
+        State.enemy_by_label = {}
+        for _, enemy in ipairs(list) do
+            labels[#labels + 1] = enemy.label
+            State.enemy_by_label[enemy.label] = enemy
+        end
+
+        local keep = {}
+        for label in pairs(Options.EnemyDropdown.Value) do
+            if State.enemy_by_label[label] then
+                keep[#keep + 1] = label
+            end
+        end
+
+        Options.EnemyDropdown:SetValues(labels)
+        if #keep == 0 and select_default and #labels > 0 then
+            keep = { labels[1] }
+        end
+        Options.EnemyDropdown:SetValue(keep)
+    end
+
+    local function selected_enemy_ids()
+        local ids = {}
+        for label in pairs(Options.EnemyDropdown.Value) do
+            local enemy = State.enemy_by_label[label]
+            if enemy then
+                ids[enemy.id] = true
+            end
+        end
+        return ids
+    end
+
+    Options.WorldDropdown:OnChanged(function()
+        refresh_enemy_list(true)
+    end)
+    refresh_enemy_list(true)
+
+    ---------------- ENGINE ----------------
+    local function enemy_is_valid(enemy)
+        if not enemy or enemy._destroyed then
+            return false
+        end
+        local ok, alive = pcall(enemy.IsAlive, enemy)
+        return ok and alive == true and enemy:GetAnchor() ~= nil
+    end
+
+    local function pick_target(hrp, allowed, priority)
+        local now = os.clock()
+        local best, best_key
+        for uid, enemy in pairs(Bridge.EnemiesManager:GetAllEnemies()) do
+            local config = enemy._config
+            local banned_until = Farm.blacklist[uid]
+            if banned_until and banned_until <= now then
+                Farm.blacklist[uid] = nil
+                banned_until = nil
+            end
+            if config and not banned_until and (not allowed or allowed[config._id]) and enemy_is_valid(enemy) then
+                local distance = (enemy:GetAnchor().Position - hrp.Position).Magnitude
+                local health = config.MaxHealth or 0
+                local first, second
+                if priority == "Nearest" then
+                    first, second = distance, health
+                elseif priority == "Highest HP" then
+                    first, second = -health, distance
+                else
+                    first, second = health, distance
+                end
+                if not best or first < best_key[1] or (first == best_key[1] and second < best_key[2]) then
+                    best, best_key = enemy, { first, second }
+                end
+            end
+        end
+        return best
+    end
+
+    local function combo_length()
+        local ok, combo = pcall(Bridge.Combat.GetCombo, LocalPlayer:GetAttribute("CombatStyle"))
+        if ok and type(combo) == "table" and #combo > 0 then
+            return #combo
+        end
+        return GAME.DefaultComboLength
+    end
+
+    local function quest_mode()
+        return Toggles.AutoQuest ~= nil and Toggles.AutoQuest.Value == true
+    end
+
+    local function farm_step()
+        if Library.Unloaded then
+            return
+        end
+        local character = LocalPlayer.Character
+        local hrp = character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not (hrp and humanoid) or humanoid.Health <= 0 then
+            Farm.target = nil
+            Farm.status = "Waiting for character"
+            task.wait(0.5)
+            return
+        end
+
+        local allowed
+        if Bridge.GamemodesController:GetRunningGamemode() then
+            if not Toggles.FarmInGamemodes.Value then
+                Farm.target = nil
+                Farm.status = "Paused (inside gamemode)"
+                return
+            end
+        else
+            local zone_id = State.zone_by_label[Options.WorldDropdown.Value]
+            local plan
+            Farm.quest_text = nil
+            if quest_mode() then
+                plan = QuestPlan.current()
+                if plan then
+                    zone_id = plan.zone
+                    Farm.quest_text = string.format("%s: %s", plan.item.quest.Name or plan.item.id, plan.text)
+                else
+                    local visit = QuestPlan.pending_zone()
+                    if visit and PM:get("zone") ~= visit then
+                        Farm.target = nil
+                        if os.clock() - Farm.last_teleport >= GAME.TeleportRetrySeconds then
+                            Farm.last_teleport = os.clock()
+                            fire(GAME.Remotes.Teleport, visit)
+                        end
+                        Farm.status = "Auto Quest: travelling to " .. tostring(visit) .. " for the next quest"
+                        return
+                    end
+                    if not Toggles.AutoFarm.Value then
+                        Farm.target = nil
+                        Farm.status = "Auto Quest: no farmable quest"
+                        return
+                    end
+                end
+            end
+            if (plan or Toggles.AutoTeleportWorld.Value) and zone_id and PM:get("zone") ~= zone_id then
+                Farm.target = nil
+                if not is_zone_unlocked(zone_id) then
+                    Farm.status = "World locked: " .. tostring(Options.WorldDropdown.Value)
+                    if Farm.warned_locked ~= zone_id then
+                        Farm.warned_locked = zone_id
+                        notify("Farm", Farm.status, "Warning")
+                    end
+                    return
+                end
+                Farm.warned_locked = nil
+                if os.clock() - Farm.last_teleport >= GAME.TeleportRetrySeconds then
+                    Farm.last_teleport = os.clock()
+                    fire(GAME.Remotes.Teleport, zone_id)
+                end
+                Farm.status = "Teleporting to world"
+                return
+            end
+            allowed = plan and plan.allowed or selected_enemy_ids()
+            if next(allowed) == nil then
+                Farm.target = nil
+                Farm.status = "Select at least one enemy"
+                return
+            end
+        end
+
+        local target = Farm.target
+        if target and not enemy_is_valid(target) then
+            if not target._destroyed then
+                Farm.kills += 1
+            end
+            target = nil
+        end
+        if target and allowed and not allowed[target._config._id] then
+            target = nil
+        end
+
+        if not target then
+            target = pick_target(hrp, allowed, Options.PriorityDropdown.Value)
+            if not target then
+                Farm.target = nil
+                Farm.status = "Waiting for enemies to spawn"
+                return
+            end
+            Farm.target = target
+            Farm.hp_mark = target._health
+            Farm.hp_time = os.clock()
+            Farm.combo = 0
+        end
+
+        hrp.CFrame = stand_cframe(target:GetAnchor(), Options.FarmDistance.Value)
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+
+        local now = os.clock()
+        if target._health < (Farm.hp_mark or math.huge) then
+            Farm.hp_mark = target._health
+            Farm.hp_time = now
+        elseif now - Farm.hp_time >= Options.StuckTimeout.Value then
+            Farm.blacklist[target._uid] = now + GAME.BlacklistSeconds
+            Farm.target = nil
+            Farm.status = "Skipped an enemy (health not dropping)"
+            return
+        end
+
+        if now - Farm.last_attack >= Options.AttackDelay.Value then
+            Farm.last_attack = now
+            Farm.combo = Farm.combo % combo_length() + 1
+            fire(GAME.Remotes.Attack, Farm.combo)
+        end
+        Farm.status = "Farming"
+    end
+
+    local function farm_loop(token)
+        while Farm.token == token and not Library.Unloaded do
+            RunService.Heartbeat:Wait()
+            local ok, err = pcall(farm_step)
+            if not ok then
+                Farm.status = "Error: " .. tostring(err)
+                warn("[ANP2] farm error: " .. tostring(err))
+                task.wait(1)
+            end
+        end
+        Farm.target = nil
+        Farm.status = "Idle"
+    end
+
+    -- The loop runs while Auto Farm or Auto Quest is on (the Quests tab calls Farm.restart too).
+    function Farm.restart()
+        Farm.token += 1
+        if Toggles.AutoFarm.Value or quest_mode() then
+            Farm.last_attack = 0
+            task.spawn(farm_loop, Farm.token)
+        end
+    end
+    Toggles.AutoFarm:OnChanged(Farm.restart)
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(0.25)
+            local target = Farm.target
+            local zone_id = PM:get("zone")
+            local zone = zone_id and Bridge.Zones.Directory[zone_id]
+            StatusLabel:SetText("Status: " .. Farm.status)
+            KillsLabel:SetText("Kills: " .. tostring(Farm.kills))
+            WorldLabel:SetText("World: " .. tostring(zone and zone.DisplayName or zone_id or "?"))
+            QuestFarmLabel:SetText("Quest focus: " .. tostring(quest_mode() and Farm.quest_text or "-"))
+            if target and target._config then
+                TargetLabel:SetText(string.format(
+                    "Target: %s (%s / %s HP)",
+                    target._config.DisplayName or target._config._id,
+                    format_number(target._health),
+                    format_number(target._maxHealth)
+                ))
+            else
+                TargetLabel:SetText("Target: -")
+            end
+        end
+    end)
+
+    ---------------- ABILITIES ----------------
+    -- Same rule as the game's own auto-cast: an equipped, owned, ready ability fires when a living
+    -- enemy is inside its range (AbilitiesConfig.GetStats(...).Range). Direction = flat look vector,
+    -- which the farm loop already points at the enemy.
+    local Abilities = { text = "idle", casts = 0 }
+
+    local function enemy_within(position, range)
+        for _, enemy in pairs(Bridge.EnemiesManager:GetAllEnemies()) do
+            local root = enemy._root
+            if enemy._alive and root and (root.Position - position).Magnitude <= range then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function ability_step()
+        local AM, AC = Optional.AbilitiesManager, Optional.AbilitiesConfig
+        if not (AM and AC) then
+            Abilities.text = "module unavailable"
+            return
+        end
+        local character = LocalPlayer.Character
+        local hrp = character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not (hrp and humanoid) or humanoid.Health <= 0 then
+            Abilities.text = "waiting for character"
+            return
+        end
+        local equipped = PM:get("Abilities.Equipped", false) or {}
+        local owned = PM:get("Abilities.Owned", false) or {}
+        local slots = AC.GetSlotCount(PM:get("Abilities", false))
+        if AM:IsLocked() then
+            return
+        end
+        local ready, waiting = 0, 0
+        for slot = 1, slots do
+            local ability_id = equipped[tostring(slot)]
+            local info = ability_id and owned[ability_id]
+            local config = ability_id and AC.Get(ability_id)
+            if type(info) == "table" and config then
+                if AM:IsOnCooldown(slot) then
+                    waiting += 1
+                else
+                    ready += 1
+                    local range = AC.GetStats(config, info.Level).Range
+                    if enemy_within(hrp.Position, range) then
+                        AM:Cast(slot)
+                        Abilities.casts += 1
+                        Abilities.text = string.format("cast %s (slot %d)", ability_id, slot)
+                        return
+                    end
+                end
+            end
+        end
+        if ready + waiting == 0 then
+            Abilities.text = "no ability equipped"
+        elseif ready > 0 then
+            Abilities.text = "ready, no enemy in range"
+        else
+            Abilities.text = "on cooldown"
+        end
+    end
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(0.15)
+            if Library.Unloaded then break end
+            if Toggles.FarmAbilities.Value then
+                local ok, err = pcall(ability_step)
+                if not ok then
+                    Abilities.text = "error: " .. tostring(err)
+                    warn("[ANP2] ability error: " .. tostring(err))
+                    task.wait(1)
+                end
+            else
+                Abilities.text = "off"
+            end
+            AbilityLabel:SetText(string.format("Abilities: %s | casts: %d", Abilities.text, Abilities.casts))
+        end
+    end)
+
+    Library:OnUnload(function()
+        Farm.token += 1
+    end)
+end
+
+------------------------------------------------------------
+-- GAMEMODES TAB  (drives the game's own Auto Gamemodes system)
+------------------------------------------------------------
+local function build_gamemodes_tab(Tab)
+    local PM = Bridge.ProfileManager
+    local GC = Bridge.GamemodesController
+    local AGC = Bridge.AutoGamemodesConfig
+    local R = GAME.Remotes
+
+    local function auto_store()
+        return PM:get("AutoGamemodes", false) or {}
+    end
+
+    local entries = AGC:GetOrdered(nil)
+    local MODE_TEXT = { [""] = "Off", join = "Join", start = "Start (uses key)" }
+
+    local AutoBox = Tab:AddLeftGroupbox("Auto Join")
+    AutoBox:AddLabel(
+        "Set a mode per gamemode. The game joins the open window by itself, and leaves once the progress passes your limit.",
+        true
+    )
+
+    for _, entry in ipairs(entries) do
+        local safe = safe_id(entry.Id)
+
+        local values, text_to_mode = {}, {}
+        for _, mode in ipairs(entry.Modes) do
+            local text = MODE_TEXT[mode] or mode
+            values[#values + 1] = text
+            text_to_mode[text] = mode
+        end
+        local saved_mode = (auto_store().Mode or {})[entry.Id] or ""
+
+        AutoBox:AddDropdown("AGMode_" .. safe, {
+            Text = entry.Title .. " - mode",
+            Values = values,
+            Default = MODE_TEXT[saved_mode] or values[1],
+            Multi = false,
+            Callback = function(text)
+                local mode = text_to_mode[text]
+                if mode == nil or not AGC:IsModeAllowed(entry.Id, mode) then
+                    return
+                end
+                if ((auto_store().Mode or {})[entry.Id] or "") ~= mode then
+                    fire(R.AutoMode, entry.Id, mode)
+                end
+            end,
+        })
+
+        local saved_leave = (auto_store().Leave or {})[entry.Id]
+        local applying = false
+        AutoBox:AddInput("AGLeave_" .. safe, {
+            Text = string.format("%s - leave when %s > N (max %d)", entry.Title, entry.ProgressField, entry.MaxProgress),
+            Default = saved_leave and tostring(saved_leave) or "",
+            Placeholder = "blank = never leave",
+            Numeric = true,
+            Finished = true,
+            Callback = function(text)
+                if applying then
+                    return
+                end
+                local normalized = AGC:NormalizeLeave(entry.Id, tonumber(text))
+                fire(R.AutoLeave, entry.Id, normalized or 0)
+                applying = true
+                Options["AGLeave_" .. safe]:SetValue(normalized and tostring(normalized) or "")
+                applying = false
+            end,
+        })
+        AutoBox:AddDivider()
+    end
+
+    local PriorityBox = Tab:AddLeftGroupbox("Priority")
+    local order_label = PriorityBox:AddLabel("Order: -", true)
+    for _, entry in ipairs(entries) do
+        local row = PriorityBox:AddButton({
+            Text = "Up: " .. entry.Title,
+            Func = function()
+                fire(R.AutoMove, entry.Id, -1)
+            end,
+        })
+        row:AddButton({
+            Text = "Down",
+            Func = function()
+                fire(R.AutoMove, entry.Id, 1)
+            end,
+        })
+    end
+
+    local StatusBox = Tab:AddRightGroupbox("Status")
+    local running_label = StatusBox:AddLabel("Running: none", true)
+    local window_labels, key_labels = {}, {}
+    for _, entry in ipairs(entries) do
+        window_labels[entry.Id] = StatusBox:AddLabel(entry.Title .. ": -", true)
+        if entry.Key and not key_labels[entry.Key] then
+            key_labels[entry.Key] = StatusBox:AddLabel(entry.Key .. ": -")
+        end
+    end
+
+    local ManualBox = Tab:AddRightGroupbox("Manual")
+    local titles, entry_by_title = {}, {}
+    for _, entry in ipairs(entries) do
+        titles[#titles + 1] = entry.Title
+        entry_by_title[entry.Title] = entry
+    end
+    ManualBox:AddDropdown("ManualGamemode", {
+        Text = "Gamemode",
+        Values = titles,
+        Default = 1,
+        Multi = false,
+    })
+
+    ManualBox:AddButton({
+        Text = "Join / Start Selected",
+        Func = function()
+            local entry = entry_by_title[Options.ManualGamemode.Value]
+            if not entry then
+                return
+            end
+            local joinable = GC:IsJoinable(entry.Id)
+            if joinable then
+                fire(R.GmJoin, entry.Id)
+                return
+            end
+            local has_start = table.find(entry.Modes, "start") ~= nil
+            local keys = entry.Key and (PM:get("Inventory.Items." .. entry.Key, false) or 0) or 0
+            if has_start and keys >= 1 then
+                fire(R.GmOpen, entry.GamemodeName, entry.PhaseIndex)
+                return
+            end
+            notify("Gamemodes", entry.Title .. " is not joinable right now", "Warning")
+        end,
+    })
+
+    ManualBox:AddButton({
+        Text = "Leave Current Gamemode",
+        Func = function()
+            if GC:GetRunningGamemode() then
+                fire(R.GmLeave)
+            else
+                notify("Gamemodes", "You are not inside a gamemode", "Warning")
+            end
+        end,
+        DoubleClick = true,
+    })
+
+    ManualBox:AddButton({
+        Text = "Teleport: Dungeon Lobby",
+        Func = function()
+            fire(R.Teleport, GAME.DungeonLobbyZone)
+        end,
+    })
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            local running = GC:GetRunningGamemode()
+            running_label:SetText("Running: " .. tostring(running or "none"))
+            for _, entry in ipairs(entries) do
+                local open, seconds = GC:IsJoinable(entry.Id)
+                window_labels[entry.Id]:SetText(string.format(
+                    "%s: %s",
+                    entry.Title,
+                    open and ("OPEN - " .. tostring(seconds) .. "s left") or "closed"
+                ))
+            end
+            for key, label in pairs(key_labels) do
+                label:SetText(key .. ": " .. tostring(PM:get("Inventory.Items." .. key, false) or 0))
+            end
+            local names = {}
+            for _, entry in ipairs(AGC:GetOrdered(auto_store().Order)) do
+                names[#names + 1] = entry.Title
+            end
+            order_label:SetText("Order: " .. table.concat(names, " > "))
+            task.wait(0.5)
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- AUTOMATION TAB  (the game's own auto settings + Anti-AFK)
+------------------------------------------------------------
+local function build_automation_tab(Tab)
+    local PM = Bridge.ProfileManager
+    local AutoConfig = Bridge.AutoConfig
+    local R = GAME.Remotes
+
+    local categories = {}
+    for _, category in ipairs(AutoConfig.Categories) do
+        categories[#categories + 1] = category
+    end
+    table.sort(categories, function(a, b)
+        return a.Order < b.Order
+    end)
+
+    local synced = {} -- toggle index -> { key, pending_until }
+    local use_left = true
+    for _, category in ipairs(categories) do
+        local group = AutoConfig.Settings[category.Name]
+        local toggles = {}
+        for key, setting in pairs(group or {}) do
+            if setting.Type == "toggle" then
+                toggles[#toggles + 1] = { key = key, setting = setting }
+            end
+        end
+        table.sort(toggles, function(a, b)
+            return a.setting.Order < b.setting.Order
+        end)
+
+        if #toggles > 0 then
+            local box = use_left and Tab:AddLeftGroupbox(category.Title) or Tab:AddRightGroupbox(category.Title)
+            use_left = not use_left
+            for _, item in ipairs(toggles) do
+                local index = "Auto_" .. item.key
+                local record = { key = item.key, pending_until = 0 }
+                synced[index] = record
+                box:AddToggle(index, {
+                    Text = item.setting.Title,
+                    Tooltip = item.setting.Description,
+                    Default = PM:get("Settings." .. item.key) == true,
+                    Callback = function(value)
+                        if (PM:get("Settings." .. item.key) == true) ~= value then
+                            record.pending_until = os.clock() + 2
+                            fire(R.SettingsSet, item.key, value)
+                        end
+                    end,
+                })
+            end
+        end
+    end
+
+    local MiscBox = Tab:AddLeftGroupbox("Misc")
+    MiscBox:AddToggle("AntiAFK", {
+        Text = "Anti AFK",
+        Default = true,
+        Tooltip = "Sends a click when Roblox flags you idle",
+    })
+
+    local idle_connection = LocalPlayer.Idled:Connect(function()
+        if Toggles.AntiAFK.Value then
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end
+    end)
+    Library:OnUnload(function()
+        idle_connection:Disconnect()
+    end)
+
+    -- Keep the toggles in step with the game's profile (settings can change elsewhere).
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            for index, record in pairs(synced) do
+                local toggle = Toggles[index]
+                if toggle and os.clock() >= record.pending_until then
+                    local current = PM:get("Settings." .. record.key) == true
+                    if toggle.Value ~= current then
+                        toggle:SetValue(current)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- QUESTS TAB  (claims finished quests, drives the farm engine toward the active ones)
+------------------------------------------------------------
+local Quest = { claimed = 0, claim_sent = {}, last_error = nil }
+
+local function build_quests_tab(Tab)
+    local PM = Bridge.ProfileManager
+    local R = GAME.Remotes
+    if not Optional.Quests then
+        Tab:AddLeftGroupbox("Unavailable"):AddLabel("Shared.Configs.Quests could not be loaded.", true)
+        return
+    end
+
+    local ControlBox = Tab:AddLeftGroupbox("Auto Quest")
+    ControlBox:AddToggle("AutoQuest", {
+        Text = "Auto Quest",
+        Default = false,
+        Tooltip = "Farms the enemies the active quests ask for (teleporting to the right world) and claims rewards",
+        Callback = function()
+            if Farm.restart then
+                Farm.restart()
+            end
+        end,
+    })
+    ControlBox:AddToggle("AutoClaimQuests", {
+        Text = "Auto Claim Rewards",
+        Default = true,
+        Tooltip = "Claims every completed quest. Also active while Auto Quest is on",
+    })
+    ControlBox:AddLabel(
+        "Order: Missions, Side Quests, Trainer, Secret, Daily. Quests that need dungeons, raids or play time are listed but not farmed.",
+        true
+    )
+
+    local StatusBox = Tab:AddRightGroupbox("Status")
+    local FocusLabel = StatusBox:AddLabel("Focus: -", true)
+    local ClaimLabel = StatusBox:AddLabel("Claimed this session: 0")
+
+    local ListBox = Tab:AddRightGroupbox("Active Quests")
+    local ListLabel = ListBox:AddLabel("-", true)
+
+    local function claim_ready()
+        local now = os.clock()
+        for _, item in ipairs(QuestPlan.ongoing()) do
+            if item.completed and now - (Quest.claim_sent[item.id] or 0) >= 3 then
+                Quest.claim_sent[item.id] = now
+                Quest.claimed += 1
+                fire(R.ClaimQuest, item.line_id, tostring(item.index), true)
+                notify("Quests", "Claimed: " .. tostring(item.quest.Name or item.id), "Success")
+            end
+        end
+    end
+
+    local function describe(item)
+        local objective = item.quest.Objective
+        local progress = item.entry.Progress or 0
+        local goal = objective.Goal or "?"
+        local state = item.completed and "READY TO CLAIM" or string.format("%s/%s", tostring(progress), tostring(goal))
+        return string.format("%s [%s] %s - %s", item.quest.Name or item.id, item.line.Category or "?", objective.Type or "?", state)
+    end
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local ok, err = pcall(function()
+                if Toggles.AutoClaimQuests.Value or Toggles.AutoQuest.Value then
+                    claim_ready()
+                end
+                local plan, skipped = QuestPlan.current(true)
+                local lines = {}
+                for _, item in ipairs(QuestPlan.ongoing()) do
+                    lines[#lines + 1] = describe(item)
+                end
+                ListLabel:SetText(#lines > 0 and table.concat(lines, "\n") or "No active quests")
+                if plan then
+                    local zone = Bridge.Zones.Directory[plan.zone]
+                    FocusLabel:SetText(string.format(
+                        "Focus: %s in %s (%s)",
+                        plan.item.quest.Name or plan.item.id,
+                        zone and zone.DisplayName or plan.zone,
+                        plan.text
+                    ))
+                else
+                    FocusLabel:SetText("Focus: none" .. (#skipped > 0 and (" | " .. table.concat(skipped, ", ")) or ""))
+                end
+                ClaimLabel:SetText("Claimed this session: " .. tostring(Quest.claimed))
+            end)
+            if not ok then
+                warn("[ANP2] quest loop error: " .. tostring(err))
+            end
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- PROGRESS TAB  (stats points, gacha, champions, swords)
+------------------------------------------------------------
+local function can_afford(cost)
+    if type(cost) ~= "table" then
+        return false
+    end
+    local PM = Bridge.ProfileManager
+    local have
+    if cost.Type == "Items" then
+        have = PM:get("Inventory.Items." .. tostring(cost.SubType), false)
+    else
+        have = PM:get(tostring(cost.Type), false)
+    end
+    return type(have) == "number" and have >= (cost.Amount or math.huge)
+end
+
+local function spin_active(key)
+    local spins = Bridge.ProfileManager:get("Spins", false)
+    return spins ~= nil and spins.Active ~= nil and spins.Active[key] ~= nil
+end
+
+local function build_progress_tab(Tab)
+    local PM = Bridge.ProfileManager
+    local R = GAME.Remotes
+
+    ---------------- STATS ----------------
+    local LC = Optional.LevelConfig
+    local StatsBox = Tab:AddLeftGroupbox("Auto Stats")
+    local stats_status = StatsBox:AddLabel("Stats: -", true)
+    if LC then
+        local stat_by_label, stat_labels = {}, {}
+        for _, stat in ipairs(LC.STATS) do
+            stat_labels[#stat_labels + 1] = stat.DisplayName
+            stat_by_label[stat.DisplayName] = stat
+        end
+        StatsBox:AddToggle("AutoStats", {
+            Text = "Auto Spend Stat Points",
+            Default = false,
+            Tooltip = "Spends every available point, split evenly across the selected stats",
+        })
+        StatsBox:AddDropdown("StatsDropdown", {
+            Text = "Stats",
+            Values = stat_labels,
+            Default = {},
+            Multi = true,
+        })
+        Options.StatsDropdown:SetValue({ stat_labels[1] })
+
+        local rotation = 0
+        task.spawn(function()
+            while not Library.Unloaded do
+                task.wait(1.5)
+                if Library.Unloaded then break end
+                local ok, err = pcall(function()
+                    local level = PM:get("LevelUp", false)
+                    if not level then
+                        stats_status:SetText("Stats: profile not ready")
+                        return
+                    end
+                    local available = LC.GetAvailablePoints(level)
+                    stats_status:SetText(string.format("Level %d | free points: %d", level.Level, available))
+                    if not Toggles.AutoStats.Value or available <= 0 then
+                        return
+                    end
+                    local chosen = {}
+                    for _, stat in ipairs(LC.STATS) do
+                        if Options.StatsDropdown.Value[stat.DisplayName] then
+                            chosen[#chosen + 1] = stat
+                        end
+                    end
+                    if #chosen == 0 then
+                        stats_status:SetText("Stats: select at least one stat")
+                        return
+                    end
+                    for _ = 1, math.min(available, GAME.StatsPerTick) do
+                        rotation = rotation % #chosen + 1
+                        fire(R.StatAdd, chosen[rotation].Id)
+                    end
+                end)
+                if not ok then
+                    warn("[ANP2] stats loop error: " .. tostring(err))
+                end
+            end
+        end)
+    else
+        StatsBox:AddLabel("LevelConfig could not be loaded.", true)
+    end
+
+    ---------------- GACHA ----------------
+    local GC = Optional.GachaConfig
+    local GachaBox = Tab:AddLeftGroupbox("Auto Gacha")
+    local want = {} -- gacha id -> bool
+    local last_spin = {}
+    local last_start
+    if GC then
+        local list = {}
+        for id, config in pairs(GC.Directory) do
+            if config.Cost and config.RequireZone then
+                list[#list + 1] = { id = id, config = config }
+            end
+        end
+        table.sort(list, function(a, b)
+            local za, zb = Bridge.Zones.Directory[a.config.RequireZone], Bridge.Zones.Directory[b.config.RequireZone]
+            local oa, ob = za and za.Order or 99, zb and zb.Order or 99
+            if oa ~= ob then
+                return oa < ob
+            end
+            return a.id < b.id
+        end)
+        GachaBox:AddLabel(
+            "The game allows 1 auto-rolling gacha at a time. Turn on several and they take turns: the next one starts when the current one stops (cost spent or best drop).",
+            true
+        )
+        for _, item in ipairs(list) do
+            local zone = Bridge.Zones.Directory[item.config.RequireZone]
+            local index = "AutoGacha_" .. safe_id(item.id)
+            want[item.id] = spin_active(item.id)
+            GachaBox:AddToggle(index, {
+                Text = string.format("%s (%s)", item.config.DisplayName or item.id, zone and zone.DisplayName or item.config.RequireZone),
+                Default = want[item.id],
+                Callback = function(value)
+                    want[item.id] = value
+                    if not value and spin_active(item.id) then
+                        fire(R.SpinStop, item.id)
+                    end
+                end,
+            })
+        end
+        local gacha_status = GachaBox:AddLabel("Gacha: -", true)
+        task.spawn(function()
+            while not Library.Unloaded do
+                task.wait(2)
+                if Library.Unloaded then break end
+                local ok, err = pcall(function()
+                    -- The game allows `slots` auto-rolling gachas at once (1 by default) and asks for a
+                    -- swap when a second one is started. So only start one when a slot is free and take
+                    -- turns: the rollable gacha that waited longest goes next.
+                    local slots = Optional.SpinManagerConfig and Optional.SpinManagerConfig.GetSlots() or 1
+                    local active_ids, used = {}, 0
+                    for _, item in ipairs(list) do
+                        if spin_active(item.id) then
+                            active_ids[item.id] = true
+                            used += 1
+                        end
+                    end
+
+                    local states, candidate = {}, nil
+                    for _, item in ipairs(list) do
+                        if want[item.id] then
+                            local state
+                            if active_ids[item.id] then
+                                state = "rolling"
+                            elseif not is_zone_unlocked(item.config.RequireZone) then
+                                state = "world locked"
+                            elseif not can_afford(item.config.Cost) then
+                                state = "cannot afford"
+                            else
+                                state = "queued"
+                                if not candidate or (last_spin[item.id] or 0) < (last_spin[candidate.id] or 0) then
+                                    candidate = item
+                                end
+                            end
+                            states[item.id] = state
+                        end
+                    end
+
+                    if candidate and used < slots and os.clock() - (last_start or 0) >= 6 then
+                        last_start = os.clock()
+                        last_spin[candidate.id] = os.clock()
+                        fire(R.GachaSpin, candidate.id, "auto")
+                        states[candidate.id] = "starting"
+                    end
+
+                    local parts = {}
+                    for _, item in ipairs(list) do
+                        if states[item.id] then
+                            parts[#parts + 1] = string.format("%s: %s", item.config.DisplayName or item.id, states[item.id])
+                        end
+                    end
+                    gacha_status:SetText(string.format(
+                        "Gacha (%d/%d slot): %s",
+                        used,
+                        slots,
+                        #parts > 0 and table.concat(parts, " | ") or "off"
+                    ))
+                end)
+                if not ok then
+                    warn("[ANP2] gacha loop error: " .. tostring(err))
+                end
+            end
+        end)
+    else
+        GachaBox:AddLabel("GachaConfig could not be loaded.", true)
+    end
+
+    ---------------- CHAMPIONS ----------------
+    local CGC, CM = Optional.ChampionsGachaConfig, Optional.ChampionsManager
+    local ChampBox = Tab:AddRightGroupbox("Champions")
+    if CGC then
+        local zone_labels, zone_by_label = {}, {}
+        for _, zone in ipairs(get_farm_zones()) do
+            if CGC.Zones[zone._id] then
+                local label = zone.DisplayName or zone._id
+                zone_labels[#zone_labels + 1] = label
+                zone_by_label[label] = zone._id
+            end
+        end
+        local champion_state = { wanted = false, key = nil, last = 0 }
+        ChampBox:AddDropdown("ChampionsZone", {
+            Text = "Summon World",
+            Values = zone_labels,
+            Default = 1,
+            Multi = false,
+        })
+        ChampBox:AddToggle("AutoChampionsSpin", {
+            Text = "Auto Summon Champions",
+            Default = false,
+            Callback = function(value)
+                champion_state.wanted = value
+                if not value and champion_state.key and spin_active(champion_state.key) then
+                    fire(R.SpinStop, champion_state.key)
+                end
+                if not value then
+                    champion_state.key = nil
+                end
+            end,
+        })
+        local champion_status = ChampBox:AddLabel("Summon: off", true)
+        task.spawn(function()
+            while not Library.Unloaded do
+                task.wait(2)
+                if Library.Unloaded then break end
+                local ok, err = pcall(function()
+                    if not champion_state.wanted then
+                        champion_status:SetText("Summon: off")
+                        return
+                    end
+                    local zone_id = zone_by_label[Options.ChampionsZone.Value]
+                    if not zone_id then
+                        champion_status:SetText("Summon: choose a world")
+                        return
+                    end
+                    local key = "Champions:" .. zone_id
+                    if champion_state.key and champion_state.key ~= key and spin_active(champion_state.key) then
+                        fire(R.SpinStop, champion_state.key)
+                    end
+                    champion_state.key = key
+                    local cost = CGC.Zones[zone_id].Cost
+                    if spin_active(key) then
+                        champion_status:SetText("Summon: rolling")
+                    elseif not is_zone_unlocked(zone_id) then
+                        champion_status:SetText("Summon: world locked")
+                    elseif not can_afford(cost) then
+                        champion_status:SetText(string.format("Summon: need %s %s", format_number(cost.Amount), tostring(cost.Type)))
+                    elseif os.clock() - champion_state.last < 6 then
+                        champion_status:SetText("Summon: starting")
+                    else
+                        champion_state.last = os.clock()
+                        fire(R.ChampSpin, "auto", zone_id)
+                        champion_status:SetText("Summon: started")
+                    end
+                end)
+                if not ok then
+                    warn("[ANP2] champions loop error: " .. tostring(err))
+                end
+            end
+        end)
+    else
+        ChampBox:AddLabel("ChampionsGachaConfig could not be loaded.", true)
+    end
+
+    if CM then
+        ChampBox:AddDivider()
+        ChampBox:AddToggle("AutoEquipChampions", {
+            Text = "Auto Equip Best Champions",
+            Default = false,
+            Tooltip = "Equips the highest multipliers whenever a better set is available",
+        })
+        ChampBox:AddButton({
+            Text = "Equip Best Now",
+            Func = function()
+                local ok, changed = pcall(CM.EquipBest, CM)
+                notify("Champions", ok and (changed and "Equipping the best champions" or "Best champions already equipped") or "Could not equip", ok and "Success" or "Error")
+            end,
+        })
+        task.spawn(function()
+            while not Library.Unloaded do
+                task.wait(5)
+                if Library.Unloaded then break end
+                if Toggles.AutoEquipChampions.Value then
+                    local ok, err = pcall(CM.EquipBest, CM)
+                    if not ok then
+                        warn("[ANP2] equip champions error: " .. tostring(err))
+                    end
+                end
+            end
+        end)
+    end
+
+    ---------------- SWORDS ----------------
+    local SwordBox = Tab:AddRightGroupbox("Swords")
+    local function sword_count()
+        local swords = PM:get("Swords.List", false)
+        local count = 0
+        for _ in pairs(swords or {}) do
+            count += 1
+        end
+        return count
+    end
+    SwordBox:AddToggle("AutoEquipSwords", {
+        Text = "Auto Equip Best Sword",
+        Default = false,
+    })
+    SwordBox:AddToggle("AutoFuseSwords", {
+        Text = "Auto Fuse All",
+        Default = false,
+        Tooltip = "Fuses duplicate swords into stronger ones. Locked swords are kept",
+    })
+    local sword_status = SwordBox:AddLabel("Swords: -")
+    SwordBox:AddButton({
+        Text = "Equip Best Now",
+        Func = function()
+            fire(R.SwordEquip)
+        end,
+    })
+    SwordBox:AddButton({
+        Text = "Fuse All Now",
+        Func = function()
+            fire(R.SwordFuse)
+        end,
+        DoubleClick = true,
+    })
+    task.spawn(function()
+        local last_equip, last_fuse = 0, 0
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local ok, err = pcall(function()
+                local count = sword_count()
+                sword_status:SetText("Swords owned: " .. tostring(count))
+                if count == 0 then
+                    return
+                end
+                local now = os.clock()
+                if Toggles.AutoEquipSwords.Value and now - last_equip >= 5 then
+                    last_equip = now
+                    fire(R.SwordEquip)
+                end
+                if Toggles.AutoFuseSwords.Value and now - last_fuse >= 10 then
+                    last_fuse = now
+                    fire(R.SwordFuse)
+                end
+            end)
+            if not ok then
+                warn("[ANP2] swords loop error: " .. tostring(err))
+            end
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- BUILD TABS
+------------------------------------------------------------
+local function build_error_tab(Tab, message)
+    local box = Tab:AddLeftGroupbox("Unavailable")
+    box:AddLabel(message, true)
+end
+
+if game.PlaceId ~= GAME.PlaceId then
+    warn(string.format("[ANP2] PlaceId %d does not match the inspected place %d", game.PlaceId, GAME.PlaceId))
+end
+
+if Bridge then
+    for _, entry in ipairs({
+        { "Farm", build_farm_tab },
+        { "Quests", build_quests_tab },
+        { "Progress", build_progress_tab },
+        { "Gamemodes", build_gamemodes_tab },
+        { "Automation", build_automation_tab },
+    }) do
+        local name, build = entry[1], entry[2]
+        local ok, err = pcall(build, Tabs[name])
+        if not ok then
+            warn("[ANP2] " .. name .. " tab failed: " .. tostring(err))
+            build_error_tab(Tabs[name], "This tab failed to build: " .. tostring(err))
+        end
+    end
+else
+    for _, name in ipairs({ "Farm", "Quests", "Progress", "Gamemodes", "Automation" }) do
+        build_error_tab(Tabs[name], "Game modules could not be loaded. Rejoin and run the script again (see console).")
+    end
+end
+
+------------------------------------------------------------
+-- SETTINGS TAB — menu options + managers
+------------------------------------------------------------
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = Value
+        end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then
+            Window:SetAlwaysOnTop(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("FloatingButton", {
+    Text = "Floating Toggle Button",
+    Default = Window.IsFloatingButtonVisible and Window:IsFloatingButtonVisible() or false,
+    Tooltip = "Show draggable floating menu button (default on mobile, off on PC)",
+    Callback = function(Value)
+        if Window.SetFloatingButtonVisible then
+            Window:SetFloatingButtonVisible(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Background Animation",
+    Default = true,
+    Tooltip = "Subtle rising lunar dust particles behind the UI",
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then
+            Window:SetCornerRadius(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+-- Bind menu toggle key to the keypicker
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+-- Don't save theme colors into game configs
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+-- Not persisted: AutoFarm (never auto-start), EnemyDropdown (depends on the world list),
+-- Auto_* toggles (mirror the game's own saved settings)
+-- Everything that spends resources or starts a loop (AutoQuest, AutoStats, AutoGacha_*, ...) never auto-starts.
+local IgnoredIndexes = { "MenuKeybind", "AutoFarm", "EnemyDropdown", "FarmAbilities", "StatsDropdown" }
+for index in pairs(Toggles) do
+    local name = tostring(index)
+    if name:find("^Auto") and name ~= "AutoTeleportWorld" then
+        IgnoredIndexes[#IgnoredIndexes + 1] = index
+    end
+end
+SaveManager:SetIgnoreIndexes(IgnoredIndexes)
+
+-- Folder layout:
+--   LUNAR/                 <- themes live here
+--   LUNAR/AnimePower2/     <- configs for this script
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/AnimePower2")
+-- Optional per-place subfolder:
+-- SaveManager:SetSubFolder("place-name")
+
+-- Config UI on the Settings tab (usually right side)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Default theme: Hot Pink Void + Fantasy font
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
+
+-- Theme UI on the Settings tab
+ThemeManager:ApplyToTab(Tabs.Settings)
+
+-- Load the config marked as autoload (if any)
+SaveManager:LoadAutoloadConfig()
+
+------------------------------------------------------------
+-- UNLOAD HOOK
+------------------------------------------------------------
+Library:OnUnload(function()
+    print("[LUNAR] Anime Power 2 unloaded")
+end)
+
+Library:Notify({
+    Title = "LUNAR",
+    Description = "Anime Power 2 loaded",
+    Type = "Success",
+    Time = 4,
+})
+
+print("[LUNAR] Anime Power 2 loaded")
