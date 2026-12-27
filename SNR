@@ -270,6 +270,11 @@ FovBox:AddLabel("FOV Color"):AddColorPicker("AimFovColor", { Default = Color3.fr
 FovBox:AddToggle("AimShowTarget", { Text = "Mark Current Target", Default = true })
 
 local FilterBox = Tabs.Combat:AddRightGroupbox("Targeting")
+FilterBox:AddDropdown("AimTargetRoles", {
+    Text = "Target Roles", Values = { "Police", "Criminals", "Civilians" },
+    Default = { "Police", "Criminals", "Civilians" }, Multi = true, AllowNull = true,
+    Tooltip = "Only acquire and retain targets from the selected roles",
+})
 FilterBox:AddToggle("AimVisible", { Text = "Visible Check", Default = true })
 FilterBox:AddToggle("AimSkipTeam", { Text = "Skip Teammates", Default = false })
 FilterBox:AddToggle("AimSkipDown", { Text = "Skip Knocked Out", Default = true })
@@ -603,6 +608,36 @@ local PART_ORDER = {
     Head = { "Head" }, Body = { "Body" }, Legs = { "Legs" }, Closest = { "Head", "Body", "Legs" },
 }
 local lockedTarget
+Options.AimTargetRoles:OnChanged(function() lockedTarget = nil end)
+local TARGET_ROLE_NAMES = {
+    cop = "Police", police = "Police", policia = "Police",
+    robber = "Criminals", robbers = "Criminals", criminal = "Criminals", criminals = "Criminals",
+    civilian = "Civilians", civilians = "Civilians", civil = "Civilians",
+    citizen = "Civilians", citizens = "Civilians",
+}
+local function classify_target_role(value)
+    if type(value) ~= "string" then return nil end
+    return TARGET_ROLE_NAMES[value:lower():gsub("[%s_%-]", "")]
+end
+local function target_role(player, char)
+    local value = player and player:GetAttribute("RobRunRole")
+    if value == nil and char then value = char:GetAttribute("RobRunRole") end
+    local role = classify_target_role(value)
+    local team = player and player.Team
+    local teamRole = team and classify_target_role(team.Name)
+    if role or teamRole then return role or teamRole end
+    -- The game uses no RobRunRole value for ordinary civilians.
+    if player and value == nil and team == nil then return "Civilians" end
+    return nil
+end
+local function target_role_allowed(player, char)
+    local selected = Options.AimTargetRoles.Value
+    if type(selected) ~= "table" then return false end
+    local role = target_role(player, char)
+    return role ~= nil and selected[role] == true
+end
+
+
 local function camera_visible(cam, char, point)
     local offset = point - cam.CFrame.Position
     if offset.Magnitude < 0.001 then return false end
@@ -638,6 +673,7 @@ local function pick(origin, lockedOnly)
         local plr = Players:GetPlayerFromCharacter(char)
         local hum = char:FindFirstChildOfClass("Humanoid")
         local allowed = hum and hum.Health > 0 and char.Parent ~= nil
+        if not target_role_allowed(plr, char) then allowed = false end
         if lockedOnly and char ~= lockedTarget then allowed = false end
         if plr and Toggles.AimSkipFriends.Value and friendCache[plr] then allowed = false end
         if plr and Toggles.AimSkipDown.Value and is_down(plr) then allowed = false end
@@ -1535,6 +1571,6 @@ end
 getgenv().StealRunUnload = unload
 Library:OnUnload(unload)
 
-getgenv().StealRunDbg = { aim = aimState, esp = ESPObjects, drawing = drawingStats, pick = pick, stats = stats, points = aim_points, activation = aim_active, library = Library, window = Window, tabs = Tabs }
+getgenv().StealRunDbg = { aim = aimState, esp = ESPObjects, drawing = drawingStats, pick = pick, stats = stats, points = aim_points, targetRole = target_role, roleAllowed = target_role_allowed, activation = aim_active, library = Library, window = Window, tabs = Tabs }
 
 pcall(function() Library:Notify({ Title = "Steal And Run", Description = "Aimbot + ESP loaded | Activation key: Toggle / Hold", Type = "Success", Time = 4 }) end)
