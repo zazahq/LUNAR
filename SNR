@@ -1,0 +1,1556 @@
+
+local CFG = {
+    -- RobRunCombat.Fire:FireServer(origin, dirs[], camOrigin, camDir, chars[], zones[])   (RobRunCombatClient shoot(), line ~1761)
+    FIRE_REMOTE_PATH = { "RobRunCombat", "Fire" },
+    -- RobRunBodyShots zone ids
+    ZONE_HEAD = 1, ZONE_BODY = 2, ZONE_LEGS = 3,
+    -- skeleton joints read by RobRunBodyShots.bonesOf
+    BONE_HEAD = "M_head_1_jnt", BONE_NECK = "M_neck_jnt", BONE_SPINE3 = "M_spine_3_jnt", BONE_SPINE1 = "M_spine_1_jnt",
+    BONE_ARM_FMT = "_arm_%d_jnt",   -- L_arm_0..3_jnt / R_arm_0..3_jnt (clavicle, shoulder, elbow, wrist)
+    BONE_LEG1 = "_leg_1_jnt", BONE_LEG2 = "_leg_2_jnt", BONE_FOOT = "_foot_1_jnt",
+    HEAD_SIDE_OFFSET = 0.16,          -- head sphere centre = bone + XVector * 0.16 (hitOne)
+    PLAIN_HEAD_Y = 1.73,              -- fallback head height above HumanoidRootPart (plain())
+    FALLBACK_RANGE = 350,             -- used only if Combat.get(id).Range is missing
+    WEAPON_ATTR = "RobRunWeapon",     -- character attribute holding the equipped weapon id
+    DOWN_ATTRS = { "RobRunKO", "RobRunKnockdown", "RobRunGettingUp" },
+    -- RobRunFall:FireServer(fallDistance) is sent by RobRunFallClient when a landing passes DamageMinDistance
+    FALL_REMOTE = "RobRunFall",
+    -- vehicle: RobRunDrive steps RobRunCarPhysics.step(model); RobRunCarPhysics.state(model).spec is the live spec table
+    CAR_FLAG_ATTR = "RobRunCar",
+    -- RobRunCombatClient shoot() upvalue order (decompile header, 2026-12-26): 7 = u42 next-shot time, 27 = u40 recoil object
+    SHOOT_UP_NEXT_SHOT = 7,
+    ROLE_ROBBER = "Robber", ROLE_COP = "Cop",   -- RobRunRole attribute values read by RobRunCombatClient
+    CAR_SPEC_FIELDS = { "maxFwd", "maxBack", "drive", "reverse", "brake", "startDuration" },
+}
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
+local LocalPlayer = Players.LocalPlayer
+
+if getgenv().StealRunLib then pcall(function() getgenv().StealRunLib:Unload() end) elseif getgenv().StealRunUnload then pcall(getgenv().StealRunUnload) end
+
+-------------------------------------------------
+-- game modules (all pcall: a missing module must not raise, errors are forwarded to the server by RobRunErrorWatch)
+-------------------------------------------------
+local function safe_require(parent, name)
+    local ok, mod = pcall(function()
+        local inst = parent:WaitForChild(name, 10)
+        return inst and require(inst)
+    end)
+    return ok and mod or nil
+end
+
+local Shared = ReplicatedFirst:WaitForChild("RobRunShared", 15)
+local BodyShots = Shared and safe_require(Shared, "RobRunBodyShots")
+local Bushes = Shared and safe_require(Shared, "RobRunBushes")
+local CarShots = Shared and safe_require(Shared, "RobRunCarShots")
+local CombatCfg = Shared and safe_require(Shared, "Combat")
+local CarPhysics = Shared and safe_require(Shared, "RobRunCarPhysics")
+local ShotFx = Shared and safe_require(Shared, "ShotFx")
+local IconAtlas = Shared and safe_require(Shared, "RobRunIconAtlas")
+local FireRemote = ReplicatedStorage:WaitForChild(CFG.FIRE_REMOTE_PATH[1], 15)
+FireRemote = FireRemote and FireRemote:WaitForChild(CFG.FIRE_REMOTE_PATH[2], 15)
+local FallRemote = ReplicatedStorage:FindFirstChild(CFG.FALL_REMOTE)
+
+if not (BodyShots and Bushes and FireRemote and type(hookfunction) == "function") then
+    return "Steal And Run: missing module, remote or hookfunction"
+end
+
+-------------------------------------------------
+-- UI
+-------------------------------------------------
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+-- Optional: load Lucide icons so tab icons render immediately
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+------------------------------------------------------------
+-- WINDOW
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Steal And Run",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640, -- rbxassetid (number or string)
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    Snow = true,
+    SnowCount = 20,
+})
+
+------------------------------------------------------------
+-- TABS  (second arg = Lucide icon name: https://lucide.dev)
+------------------------------------------------------------
+local Tabs = {
+    Home = Window:AddTab("Home", "user"),
+    Combat = Window:AddTab("Combat", "crosshair"),
+    ESP = Window:AddTab("ESP", "eye"),
+    Vehicle = Window:AddTab("Vehicle", "car"),
+    Skins = Window:AddTab("Skins", "shirt"),
+    Settings = Window:AddTab("Settings", "settings"),
+}
+getgenv().StealRunLib = Library
+
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local HttpService = game:GetService("HttpService")
+    local MarketplaceService = game:GetService("MarketplaceService")
+
+    local LocalPlayer = Players.LocalPlayer
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then
+            ExecutorName = name
+        end
+    end
+
+    local GameName = "Place " .. tostring(game.PlaceId)
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+        if ok and type(info) == "table" and info.Name then
+            GameName = info.Name
+        end
+    end)
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = {
+            "Executor: " .. ExecutorName,
+            "Game: " .. GameName,
+            "FPS: --  |  Ping: -- ms",
+        },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("System & Session")
+    local ExecLabel = InfoBox:AddLabel("Executor: " .. ExecutorName)
+    local GameLabel = InfoBox:AddLabel("Game: " .. GameName, true)
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    local UptimeLabel = InfoBox:AddLabel("Uptime: 00:00")
+
+    local DiscordBoxGroup = Tabs.Home:AddRightGroupbox("Discord")
+    local DiscordCard = DiscordBoxGroup:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    -- Try fetching live Discord member / online counts
+    task.spawn(function()
+        local ok, raw = pcall(function()
+            return game:HttpGet("https://discord.com/api/v9/invites/uQ3KsKdW6r?with_counts=true")
+        end)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk and type(data) == "table" and DiscordCard and not DiscordCard.Destroyed then
+                local guildName = (data.guild and data.guild.name) or "LUNAR"
+                local online = tonumber(data.approximate_presence_count)
+                local total = tonumber(data.approximate_member_count)
+                if DiscordCard.SetTitle then
+                    DiscordCard:SetTitle(guildName)
+                end
+                if online and total and DiscordCard.SetSubtitle then
+                    DiscordCard:SetSubtitle(string.format("%d online · %d members", online, total))
+                end
+            end
+        end
+    end)
+
+    -- Live FPS / Ping / Uptime updater
+    local startTime = os.clock()
+    local frameCount = 0
+    local lastSample = os.clock()
+    local currentFps = 60
+
+    local hbConn = RunService.RenderStepped:Connect(function()
+        frameCount += 1
+    end)
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local elapsed = now - lastSample
+            if elapsed > 0 then
+                currentFps = math.floor(frameCount / elapsed + 0.5)
+            end
+            frameCount = 0
+            lastSample = now
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+
+            local up = math.floor(now - startTime)
+            local mins = math.floor(up / 60)
+            local secs = up % 60
+
+            if PlayerCard and not PlayerCard.Destroyed and PlayerCard.SetDescription then
+                PlayerCard:SetDescription({
+                    "Executor: " .. ExecutorName,
+                    "Game: " .. GameName,
+                    string.format("FPS: %d  |  Ping: %d ms", currentFps, pingMs),
+                })
+            end
+            if GameLabel and GameLabel.SetText then
+                GameLabel:SetText("Game: " .. GameName)
+            end
+            if FpsLabel and FpsLabel.SetText then
+                FpsLabel:SetText("FPS: " .. tostring(currentFps))
+            end
+            if PingLabel and PingLabel.SetText then
+                PingLabel:SetText(string.format("Ping: %d ms", pingMs))
+            end
+            if UptimeLabel and UptimeLabel.SetText then
+                UptimeLabel:SetText(string.format("Uptime: %02d:%02d", mins, secs))
+            end
+        end
+        if hbConn and hbConn.Connected then
+            hbConn:Disconnect()
+        end
+    end)
+end
+
+
+local AimBox = Tabs.Combat:AddLeftGroupbox("Aimbot")
+AimBox:AddToggle("AimEnabled", { Text = "Enable Aimbot", Default = false })
+    :AddKeyPicker("AimToggleKey", { Default = "F", Mode = "Toggle", SyncToggleState = true, Text = "Aimbot" })
+AimBox:AddDropdown("AimPart", { Values = { "Head", "Body", "Legs", "Closest" }, Default = 1, Text = "Target Part" })
+AimBox:AddSlider("AimSmoothness", { Text = "Smoothness", Default = 8, Min = 0, Max = 30, Rounding = 1,
+    Tooltip = "0 = instant; higher values move the camera more gradually" })
+AimBox:AddSlider("AimMaxDist", { Text = "Max Distance (studs)", Default = 350, Min = 10, Max = 2000, Rounding = 0 })
+AimBox:AddToggle("AimStickyTarget", { Text = "Sticky Target", Default = true, Tooltip = "Keeps the same valid target in Toggle and Hold; another player cannot steal the lock" })
+
+local FovBox = Tabs.Combat:AddLeftGroupbox("FOV")
+FovBox:AddSlider("AimFov", { Text = "FOV Radius (pixels)", Default = 160, Min = 20, Max = 600, Rounding = 0 })
+FovBox:AddToggle("AimShowFov", { Text = "Show FOV Circle", Default = true })
+FovBox:AddSlider("AimFovThickness", { Text = "FOV Thickness", Default = 1, Min = 1, Max = 4, Rounding = 0 })
+FovBox:AddLabel("FOV Color"):AddColorPicker("AimFovColor", { Default = Color3.fromRGB(255, 0, 220), Title = "FOV Circle" })
+FovBox:AddToggle("AimShowTarget", { Text = "Mark Current Target", Default = true })
+
+local FilterBox = Tabs.Combat:AddRightGroupbox("Targeting")
+FilterBox:AddToggle("AimVisible", { Text = "Visible Check", Default = true })
+FilterBox:AddToggle("AimSkipTeam", { Text = "Skip Teammates", Default = false })
+FilterBox:AddToggle("AimSkipDown", { Text = "Skip Knocked Out", Default = true })
+FilterBox:AddToggle("AimSkipFriends", { Text = "Skip Roblox Friends", Default = true })
+FilterBox:AddToggle("AimDummies", { Text = "Target Dummies", Default = false })
+
+
+local WpnBox = Tabs.Combat:AddRightGroupbox("Weapon Mods")
+WpnBox:AddToggle("NoRecoil", { Text = "No Recoil", Default = false, Tooltip = "Blocks the per-shot camera kick of RobRunCombatClient" })
+WpnBox:AddToggle("NoSpread", { Text = "No Spread", Default = false,
+    Tooltip = "Every pellet follows the current crosshair ray" })
+WpnBox:AddToggle("RapidFire", { Text = "Rapid Fire", Default = false,
+    Tooltip = "Shortens the client fire interval. The server sees shots arrive faster than the weapon's RPM, keep the multiplier low" })
+WpnBox:AddSlider("RapidMult", { Text = "Fire Rate x", Default = 1.2, Min = 1, Max = 2, Rounding = 2 })
+
+-- Skins
+local SkinBox = Tabs.Skins:AddLeftGroupbox("Avatar Skin")
+SkinBox:AddDropdown("SkinPick", { Values = { "Tung Tung Tung Sahur", "Peely", "Fat Santa Claus" }, Default = 1, Text = "Skin" })
+SkinBox:AddToggle("SkinOn", { Text = "Use Skin", Default = false, Tooltip = "Local only: other players keep seeing your normal avatar" })
+SkinBox:AddButton({ Text = "Rebuild Skin", Func = function() if getgenv().StealRunSkin then getgenv().StealRunSkin.rebuild() end end })
+SkinBox:AddLabel("The skin follows the hidden R15 rig, so held-weapon arm poses are not mirrored.", true)
+
+-- Vehicle
+local VehSpeedBox = Tabs.Vehicle:AddLeftGroupbox("Speed")
+VehSpeedBox:AddToggle("VehSpeed", { Text = "Acceleration Boost", Default = false, Tooltip = "Scales the live car spec drive force while you drive; top speed is left untouched" })
+VehSpeedBox:AddSlider("VehAccel", { Text = "Acceleration x", Default = 1.3, Min = 1, Max = 2, Rounding = 2 })
+VehSpeedBox:AddToggle("VehNoStart", { Text = "No Start Delay", Default = false })
+VehSpeedBox:AddToggle("VehBrake", { Text = "Strong Brakes", Default = false })
+VehSpeedBox:AddSlider("VehBrakeMult", { Text = "Brake x", Default = 1.5, Min = 1, Max = 3, Rounding = 1 })
+
+local VehRevBox = Tabs.Vehicle:AddLeftGroupbox("Reverse")
+VehRevBox:AddToggle("VehReverse", { Text = "Fast Reverse", Default = false })
+VehRevBox:AddSlider("VehRevAccel", { Text = "Reverse Acceleration x", Default = 1.5, Min = 1, Max = 2.5, Rounding = 1 })
+
+local VehSafeBox = Tabs.Vehicle:AddRightGroupbox("Safety")
+VehSafeBox:AddToggle("VehSafeExit", { Text = "Safe Exit", Default = false, Tooltip = "Zeroes your velocity for 1 s after leaving a car" })
+VehSafeBox:AddToggle("NoFallDamage", { Text = "No Fall Damage", Default = false, Tooltip = "Drops the RobRunFall report the client sends on hard landings" })
+VehSafeBox:AddToggle("VehAutoFlip", { Text = "Auto Flip", Default = false, Tooltip = "Rights the car when it stays upside down" })
+
+-- ESP
+local ESPBox = Tabs.ESP:AddLeftGroupbox("ESP")
+ESPBox:AddToggle("ESPEnabled", { Text = "Enable ESP", Default = false })
+ESPBox:AddSlider("ESPMaxDistance", { Text = "Max Distance (0 = infinite)", Default = 0, Min = 0, Max = 5000, Rounding = 0 })
+ESPBox:AddSlider("ESPTextSize", { Text = "Text Size", Default = 13, Min = 10, Max = 20, Rounding = 0 })
+ESPBox:AddToggle("ESPSkipFriends", { Text = "Hide Roblox Friends", Default = false })
+ESPBox:AddToggle("ESPShowRobber", { Text = "Show Criminals", Default = true })
+ESPBox:AddToggle("ESPShowCop", { Text = "Show Police", Default = true })
+ESPBox:AddToggle("ESPShowCivilian", { Text = "Show Civilians", Default = true })
+
+local ESPEl = Tabs.ESP:AddLeftGroupbox("Elements")
+ESPEl:AddToggle("ESPBox", { Text = "Box", Default = true })
+ESPEl:AddDropdown("ESPBoxStyle", { Values = { "Full", "Corner" }, Default = 1, Text = "Box Style" })
+ESPEl:AddToggle("ESPFill", { Text = "Box Fill", Default = false })
+ESPEl:AddToggle("ESPName", { Text = "Name", Default = true })
+ESPEl:AddToggle("ESPHealth", { Text = "Health Bar", Default = true })
+ESPEl:AddToggle("ESPHealthGradient", { Text = "Health Gradient", Default = true, Tooltip = "Blends from the Low color to the High color; off = solid High color" })
+ESPEl:AddToggle("ESPArmor", { Text = "Armor Bar", Default = false, Tooltip = "Uses the player's RobRunArmor / RobRunArmorMax attributes" })
+ESPEl:AddToggle("ESPRoleTag", { Text = "Role Tag", Default = false })
+ESPEl:AddSlider("ESPBoxThickness", { Text = "Box Thickness", Default = 1, Min = 1, Max = 4, Rounding = 0 })
+ESPEl:AddToggle("ESPHealthText", { Text = "Health Number", Default = false })
+ESPEl:AddToggle("ESPDistance", { Text = "Distance", Default = true })
+ESPEl:AddToggle("ESPWeapon", { Text = "Held Weapon (text)", Default = true })
+ESPEl:AddToggle("ESPWeaponIcon", { Text = "Weapon Icon", Default = true, Tooltip = "Draws the held weapon's own inventory icon above the player" })
+ESPEl:AddToggle("ESPIconReplaces", { Text = "Icon Replaces Name", Default = true })
+ESPEl:AddSlider("ESPIconSize", { Text = "Icon Height (px)", Default = 30, Min = 16, Max = 80, Rounding = 0 })
+ESPEl:AddToggle("ESPSkeleton", { Text = "Skeleton + Head Ring", Default = true })
+ESPEl:AddSlider("ESPSkeletonThickness", { Text = "Skeleton Thickness", Default = 1, Min = 1, Max = 4, Rounding = 0 })
+ESPEl:AddSlider("ESPHeadRadius", { Text = "Head Ring Radius (studs)", Default = 0.42, Min = 0.15, Max = 0.8, Rounding = 2 })
+ESPEl:AddToggle("ESPHeadDot", { Text = "Head Circle", Default = false })
+ESPEl:AddToggle("ESPTracer", { Text = "Tracer", Default = false })
+ESPEl:AddDropdown("ESPTracerOrigin", { Values = { "Bottom", "Center", "Top" }, Default = 1, Text = "Tracer Origin" })
+ESPEl:AddToggle("ESPArrows", { Text = "Off-screen Arrows", Default = true })
+ESPEl:AddSlider("ESPArrowRadius", { Text = "Arrow Radius", Default = 220, Min = 80, Max = 600, Rounding = 0 })
+ESPEl:AddToggle("ESPVisibleColors", { Text = "Visibility Colors", Default = false,
+    Tooltip = "Green when the shot cast reaches the player, red behind cover" })
+
+local ESPColors = Tabs.ESP:AddRightGroupbox("Colors")
+ESPColors:AddLabel("Criminals"):AddColorPicker("RobberColor", { Default = Color3.fromRGB(255, 60, 60), Title = "Criminals" })
+ESPColors:AddLabel("Police"):AddColorPicker("CopColor", { Default = Color3.fromRGB(70, 130, 255), Title = "Police" })
+ESPColors:AddLabel("Civilians"):AddColorPicker("CivilianColor", { Default = Color3.fromRGB(235, 235, 235), Title = "Civilians" })
+ESPColors:AddLabel("Health High"):AddColorPicker("ESPHealthHigh", { Default = Color3.fromRGB(60, 255, 90), Title = "Health High" })
+ESPColors:AddLabel("Health Low"):AddColorPicker("ESPHealthLow", { Default = Color3.fromRGB(255, 50, 50), Title = "Health Low" })
+ESPColors:AddLabel("Armor"):AddColorPicker("ESPArmorColor", { Default = Color3.fromRGB(70, 160, 255), Title = "Armor" })
+ESPColors:AddLabel("Name"):AddColorPicker("NameColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Name" })
+ESPColors:AddLabel("Weapon"):AddColorPicker("ESPWeaponColor", { Default = Color3.fromRGB(255, 220, 120), Title = "Weapon" })
+ESPColors:AddLabel("Skeleton"):AddColorPicker("ESPSkeletonColor", { Default = Color3.fromRGB(255, 0, 220), Title = "Skeleton" })
+ESPColors:AddLabel("Visible"):AddColorPicker("ESPVisibleColor", { Default = Color3.fromRGB(80, 255, 120), Title = "Visible" })
+ESPColors:AddLabel("Behind cover"):AddColorPicker("ESPHiddenColor", { Default = Color3.fromRGB(255, 70, 70), Title = "Hidden" })
+
+
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = Value
+        end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then
+            Window:SetAlwaysOnTop(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("FloatingButton", {
+    Text = "Floating Toggle Button",
+    Default = Window.IsFloatingButtonVisible and Window:IsFloatingButtonVisible() or false,
+    Tooltip = "Show draggable floating menu button (default on mobile, off on PC)",
+    Callback = function(Value)
+        if Window.SetFloatingButtonVisible then
+            Window:SetFloatingButtonVisible(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Background Animation",
+    Default = true,
+    Tooltip = "Subtle rising lunar dust particles behind the UI",
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then
+            Window:SetCornerRadius(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+-- Bind menu toggle key to the keypicker
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+-- Don't save theme colors into game configs
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+-- Folder layout:
+--   MyHub/            <- themes live here
+--   MyHub/example/    <- configs for this script
+ThemeManager:SetFolder("MyHub")
+SaveManager:SetFolder("MyHub/example")
+-- Optional per-place subfolder:
+-- SaveManager:SetSubFolder("place-name")
+
+-- Config UI on the Settings tab (usually right side)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Default theme: Hot Pink Void + Fantasy font
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
+
+-- Theme UI on the Settings tab
+ThemeManager:ApplyToTab(Tabs.Settings)
+
+-- Load the config marked as autoload (if any)
+SaveManager:LoadAutoloadConfig()
+
+
+-------------------------------------------------
+-- helpers
+-------------------------------------------------
+local friendCache = {}
+local function refresh_friend(plr)
+    task.spawn(function()
+        local ok, v = pcall(function() return LocalPlayer:IsFriendsWith(plr.UserId) end)
+        friendCache[plr] = ok and v or false
+    end)
+end
+for _, p in ipairs(Players:GetPlayers()) do if p ~= LocalPlayer then refresh_friend(p) end end
+local friendConn = Players.PlayerAdded:Connect(refresh_friend)
+
+local boneCache = setmetatable({}, { __mode = "k" })
+local function bones_of(char)
+    local body = char:FindFirstChild("RobRunBody")
+    if not body then return nil end
+    local c = boneCache[body]
+    if c and c.head and c.head.Parent then return c end
+    c = {
+        head = body:FindFirstChild(CFG.BONE_HEAD, true), neck = body:FindFirstChild(CFG.BONE_NECK, true),
+        s3 = body:FindFirstChild(CFG.BONE_SPINE3, true), s1 = body:FindFirstChild(CFG.BONE_SPINE1, true),
+    }
+    for _, side in ipairs({ "L", "R" }) do
+        c[side] = {
+            leg1 = body:FindFirstChild(side .. CFG.BONE_LEG1, true),
+            leg2 = body:FindFirstChild(side .. CFG.BONE_LEG2, true),
+            foot = body:FindFirstChild(side .. CFG.BONE_FOOT, true),
+            arm0 = body:FindFirstChild(side .. CFG.BONE_ARM_FMT:format(0), true),
+            arm1 = body:FindFirstChild(side .. CFG.BONE_ARM_FMT:format(1), true),
+            arm2 = body:FindFirstChild(side .. CFG.BONE_ARM_FMT:format(2), true),
+            arm3 = body:FindFirstChild(side .. CFG.BONE_ARM_FMT:format(3), true),
+        }
+    end
+    if not (c.head and c.neck and c.s3 and c.s1) then return nil end
+    boneCache[body] = c
+    return c
+end
+
+local function bone_pos(b)
+    return b.TransformedWorldCFrame.Position
+end
+
+-- returns { Head = Vector3, Body = Vector3 } or nil
+local function aim_points(char)
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+    local ok, pts = pcall(function()
+        local b = bones_of(char)
+        if b then
+            local hcf = b.head.TransformedWorldCFrame
+            local top = bone_pos(b.s3):Lerp(bone_pos(b.neck), 0.25)
+            local legs
+            if b.L.leg2 and b.R.leg2 then legs = (bone_pos(b.L.leg2) + bone_pos(b.R.leg2)) * 0.5 end
+            return { Head = hcf.Position + hcf.XVector * CFG.HEAD_SIDE_OFFSET, Body = (bone_pos(b.s1) + top) * 0.5, Legs = legs }
+        end
+        return nil
+    end)
+    if ok and pts then return pts end
+    local cf = root.CFrame
+    return { Head = cf * Vector3.new(0, CFG.PLAIN_HEAD_Y, 0), Body = cf * Vector3.new(0, 0.2, 0), Legs = cf * Vector3.new(0, -1.8, 0) }
+end
+
+local function weapon_range(char)
+    local id = char:GetAttribute(CFG.WEAPON_ATTR)
+    local cfg = id and CombatCfg and CombatCfg.get and CombatCfg.get(id)
+    return cfg and tonumber(cfg.Range) or CFG.FALLBACK_RANGE
+end
+
+local function is_down(plr)
+    if not plr then return false end
+    for _, a in ipairs(CFG.DOWN_ATTRS) do
+        if plr:GetAttribute(a) then return true end
+    end
+    return false
+end
+
+-- Mirrors shoot(): bush cast -> car cast -> body cast, no spread. Returns { char, at, zone } or nil.
+local function shot_result(origin, dir, range, use_world)
+    local me = LocalPlayer.Character
+    local list = BodyShots.list(me)
+    if not use_world then
+        return BodyShots.cast(list, origin, dir, range)
+    end
+    local fx = workspace:FindFirstChild("RobRunFx")
+    local cars = (CarShots and CarShots.list and CarShots.list()) or {}
+    local filter = { me, fx, table.unpack(cars) }
+    table.move(list, 1, #list, #filter + 1, filter)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = filter
+    local bush = Bushes.cast(origin, dir * range, rp)
+    local limit = bush and bush.Distance or range
+    local car = CarShots and CarShots.cast and CarShots.cast(cars, origin, dir, limit)
+    return BodyShots.cast(list, origin, dir, car or limit)
+end
+
+local PART_ORDER = {
+    Head = { "Head" }, Body = { "Body" }, Legs = { "Legs" }, Closest = { "Head", "Body", "Legs" },
+}
+local lockedTarget
+local function camera_visible(cam, char, point)
+    local offset = point - cam.CFrame.Position
+    if offset.Magnitude < 0.001 then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = { LocalPlayer.Character, cam }
+    local fx = workspace:FindFirstChild("RobRunFx")
+    if fx then ignore[#ignore + 1] = fx end
+    params.FilterDescendantsInstances = ignore
+    local hit = workspace:Raycast(cam.CFrame.Position, offset, params)
+    return hit == nil or hit.Instance:IsDescendantOf(char)
+end
+
+-- The same viewport centre/radius drives candidate selection and the circle.
+local function pick(origin, lockedOnly)
+    local me, cam = LocalPlayer.Character, workspace.CurrentCamera
+    if not (me and cam) then return nil end
+    origin = typeof(origin) == "Vector3" and origin or cam.CFrame.Position
+    local centre = cam.ViewportSize * 0.5
+    local radius, maxDistance = Options.AimFov.Value, Options.AimMaxDist.Value
+    local order = PART_ORDER[Options.AimPart.Value] or PART_ORDER.Head
+    local candidates = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then candidates[#candidates + 1] = player.Character end
+    end
+    if Toggles.AimDummies.Value and BodyShots and BodyShots.list then
+        for _, char in ipairs(BodyShots.list(me)) do
+            if not Players:GetPlayerFromCharacter(char) then candidates[#candidates + 1] = char end
+        end
+    end
+    local best, bestScore
+    for _, char in ipairs(candidates) do
+        local plr = Players:GetPlayerFromCharacter(char)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local allowed = hum and hum.Health > 0 and char.Parent ~= nil
+        if lockedOnly and char ~= lockedTarget then allowed = false end
+        if plr and Toggles.AimSkipFriends.Value and friendCache[plr] then allowed = false end
+        if plr and Toggles.AimSkipDown.Value and is_down(plr) then allowed = false end
+        if plr and Toggles.AimSkipTeam.Value and LocalPlayer.Team ~= nil
+            and not LocalPlayer.Neutral and not plr.Neutral and plr.Team == LocalPlayer.Team then allowed = false end
+        local pts = allowed and aim_points(char)
+        if pts then
+            local candidate
+            for _, part in ipairs(order) do
+                local point = pts[part]
+                if point then
+                    local dist = (point - origin).Magnitude
+                    local screen, onScreen = cam:WorldToViewportPoint(point)
+                    local pixels = (Vector2.new(screen.X, screen.Y) - centre).Magnitude
+                    if onScreen and screen.Z > 0 and dist <= maxDistance and (pixels <= radius or (Toggles.AimStickyTarget.Value and char == lockedTarget))
+                        and (not Toggles.AimVisible.Value or camera_visible(cam, char, point)) then
+                        local result = { char = char, plr = plr, part = part, point = point, dist = dist, pixels = pixels }
+                        if not candidate or pixels < candidate.pixels then candidate = result end
+                    end
+                end
+            end
+            if candidate then
+                if Toggles.AimStickyTarget.Value and char == lockedTarget then return candidate end
+                if not bestScore or candidate.pixels < bestScore then best, bestScore = candidate, candidate.pixels end
+            end
+        end
+    end
+    return best
+end
+
+
+-- Weapon modifications preserved from the original script.
+
+local stats = { calls = 0, nospread = 0, recoilHooked = false, proxied = false, errors = 0 }
+local forged = nil   -- { at, dir, point } of the last rewritten shot; local tracer / flash / impact follow it for 0.15 s
+local alive = true
+
+
+local origFire
+origFire = hookfunction(FireRemote.FireServer, newcclosure(function(self, ...)
+    if alive and FallRemote and self == FallRemote and Toggles.NoFallDamage.Value and not checkcaller() then
+        return
+    end
+    if alive and self == FireRemote and not checkcaller() then
+        stats.calls += 1
+    end
+
+    return origFire(self, ...)
+end))
+
+-- Primary interception: RobRunCombatClient.shoot() holds the Fire RemoteEvent as an upvalue and calls Fire:FireServer(...).
+-- hookfunction on RemoteEvent.FireServer did not see those calls on this executor (calls stayed 0), so the upvalue is swapped
+-- for a proxy table whose FireServer rewrites the payload and then forwards to the real remote.
+local shootFn, fireUpIdx
+local function find_shoot()
+    for _, f in ipairs(getgc(false)) do
+        if type(f) == "function" and not iscclosure(f) then
+            local info = debug.getinfo(f)
+            if info and info.name == "shoot" and tostring(info.short_src):find("RobRunCombatClient", 1, true) then
+                for i, v in pairs(debug.getupvalues(f)) do
+                    if v == FireRemote then return f, i end
+                end
+            end
+        end
+    end
+end
+
+-- crosshair point of the real camera ray, resolved with the same casts shoot() uses
+local function crosshair_point(camOrigin, camDir, range)
+    local me = LocalPlayer.Character
+    local list = BodyShots.list(me)
+    local fx = workspace:FindFirstChild("RobRunFx")
+    local cars = (CarShots and CarShots.list and CarShots.list()) or {}
+    local filter = { me, fx, table.unpack(cars) }
+    table.move(list, 1, #list, #filter + 1, filter)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = filter
+    local bush = Bushes.cast(camOrigin, camDir * range, rp)
+    local limit = bush and bush.Distance or range
+    local car = CarShots and CarShots.cast and CarShots.cast(cars, camOrigin, camDir, limit)
+    local body = BodyShots.cast(list, camOrigin, camDir, car or limit)
+    return camOrigin + camDir * (body and body.at or car or limit)
+end
+
+-- No Spread: every pellet follows the crosshair ray, chars/zones recomputed for that ray
+local function rewrite_nospread(args)
+    local origin, dirs, camOrigin, camDir, chars, zones = args[1], args[2], args[3], args[4], args[5], args[6]
+    if typeof(origin) ~= "Vector3" or typeof(camOrigin) ~= "Vector3" or typeof(camDir) ~= "Vector3"
+        or type(dirs) ~= "table" or #dirs < 1 or type(chars) ~= "table" or type(zones) ~= "table" then
+        return nil
+    end
+    local range = weapon_range(LocalPlayer.Character)
+    local pt = crosshair_point(camOrigin, camDir.Unit, range)
+    if (pt - origin).Magnitude < 0.5 then return nil end
+    local dir = (pt - origin).Unit
+    local res = shot_result(origin, dir, range, true)
+    local nd, nc, nz = {}, {}, {}
+    for i = 1, #dirs do
+        nd[i], nc[i], nz[i] = dir, res and res.char or false, res and res.zone or 0
+    end
+    forged = { at = os.clock(), dir = dir, point = res and origin + dir * res.at or pt }
+    stats.nospread += 1
+    local out = table.pack(table.unpack(args, 1, args.n))
+    out[2], out[5], out[6] = nd, nc, nz
+    return out
+end
+
+-- Rapid Fire: shoot() sets u42 = now + 60 / rpm before it calls Fire, so the proxy can shorten the interval afterwards
+local function rapid_fire()
+    local _, cur = debug.getupvalue(shootFn, CFG.SHOOT_UP_NEXT_SHOT)
+    local now = os.clock()
+    if type(cur) == "number" and cur > now then
+        debug.setupvalue(shootFn, CFG.SHOOT_UP_NEXT_SHOT, now + (cur - now) / (Options.RapidMult.Value * (0.95 + math.random() * 0.1)))
+    end
+end
+
+local proxy = {}
+function proxy.FireServer(_, ...)
+    stats.calls += 1
+    if alive then
+        local args = table.pack(...)
+        local out
+
+        if not out and Toggles.NoSpread.Value then
+            local ok, r = pcall(rewrite_nospread, args)
+            if ok then out = r else stats.errors += 1 end
+        end
+        -- rapid fire shortens u42 past the server's RPM window: disabled, it reads as aimbot/fire-rate cheat
+        -- if Toggles.RapidFire.Value and shootFn then pcall(rapid_fire) end
+        if out then return FireRemote:FireServer(table.unpack(out, 1, out.n)) end
+    end
+    return FireRemote:FireServer(...)
+end
+
+do
+    local ok, f, idx = pcall(find_shoot)
+    if ok and f then
+        shootFn, fireUpIdx = f, idx
+        debug.setupvalue(shootFn, fireUpIdx, proxy)
+    end
+end
+stats.proxied = shootFn ~= nil
+
+
+-- No Recoil: shoot() holds more than one table with shot/step/kick (and the game can rebuild them on respawn), so every such
+-- table found in the GC is wrapped. Wrapped tables are re-scanned every second.
+local recoilHooks = {}  -- table -> original shot
+local function hook_recoil_tables()
+    for _, t in ipairs(getgc(true)) do
+        if type(t) == "table" and rawget(t, "kick") ~= nil and type(rawget(t, "step")) == "function" and type(rawget(t, "shot")) == "function"
+            and recoilHooks[t] == nil then
+            local orig = rawget(t, "shot")
+            recoilHooks[t] = orig
+            rawset(t, "shot", function(...)
+                if alive and Toggles.NoRecoil.Value then return end
+                return orig(...)
+            end)
+        end
+    end
+end
+pcall(hook_recoil_tables)
+task.spawn(function()
+    while alive and not Library.Unloaded do
+        task.wait(1)
+        pcall(hook_recoil_tables)
+    end
+end)
+stats.recoilHooked = next(recoilHooks) ~= nil
+
+-- Local effects: RobRunCombatClient draws tracer / flash / impact from the ORIGINAL spread directions right after
+-- FireServer. Hooking the ShotFx functions themselves (the game holds copies of them) makes them follow the forged shot.
+local function forged_fresh()
+    return alive and forged ~= nil and os.clock() - forged.at < 0.15
+end
+
+local origTracer, origFlash, origImpact
+if ShotFx and type(ShotFx.tracer) == "function" then
+    origTracer = hookfunction(ShotFx.tracer, newcclosure(function(from, to, ...)
+        if forged_fresh() and typeof(to) == "Vector3" then to = forged.point end
+        return origTracer(from, to, ...)
+    end))
+end
+if ShotFx and type(ShotFx.flash) == "function" then
+    origFlash = hookfunction(ShotFx.flash, newcclosure(function(weapon, origin, dir, ...)
+        if forged_fresh() and typeof(dir) == "Vector3" then dir = forged.dir end
+        return origFlash(weapon, origin, dir, ...)
+    end))
+end
+if ShotFx and type(ShotFx.impact) == "function" then
+    origImpact = hookfunction(ShotFx.impact, newcclosure(function(...)
+        if forged_fresh() then return nil end
+        return origImpact(...)
+    end))
+end
+
+
+-------------------------------------------------
+-- drawing helpers
+-------------------------------------------------
+-- Visibility writes are committed once, after the full frame is prepared.
+local drawingBatch = false
+local drawingRecords = {}
+local drawingStats = { frames = 0, errors = 0, playerErrors = 0, lastError = nil, visibilityWrites = 0 }
+local function new_drawing(kind, props)
+    local raw = Drawing.new(kind)
+    for key, value in pairs(props) do raw[key] = value end
+    raw.Visible = false
+    local record = { raw = raw, desired = false, visible = false }
+    local proxy = {}
+    drawingRecords[proxy] = record
+    return setmetatable(proxy, {
+        __index = function(_, key)
+            if key == "Visible" then
+                if drawingBatch then return record.desired end
+                return record.visible
+            end
+            if key == "Remove" or key == "Destroy" then
+                return function()
+                    drawingRecords[proxy] = nil
+                    raw:Remove()
+                end
+            end
+            return raw[key]
+        end,
+        __newindex = function(_, key, value)
+            if key == "Visible" then
+                record.desired = value == true
+                if not drawingBatch and record.visible ~= record.desired then
+                    raw.Visible, record.visible = record.desired, record.desired
+                    drawingStats.visibilityWrites += 1
+                end
+            else
+                raw[key] = value
+            end
+        end,
+    })
+end
+local function commit_drawings()
+    for _, record in pairs(drawingRecords) do
+        if record.visible ~= record.desired then
+            record.raw.Visible, record.visible = record.desired, record.desired
+            drawingStats.visibilityWrites += 1
+        end
+    end
+    drawingBatch = false
+end
+
+
+local fovCircle = new_drawing("Circle", { Thickness = 1, NumSides = 64, Filled = false, Transparency = 0.6 })
+local targetDot = new_drawing("Circle", { Thickness = 2, NumSides = 16, Filled = false, Radius = 5 })
+local targetLabel = new_drawing("Text", { Size = 14, Center = true, Outline = true })
+local aimState = { target = nil, active = false, frames = 0, errors = 0, lastError = nil }
+local function aim_active()
+    if not alive or Library.Unloaded or not Toggles.AimEnabled.Value then return false end
+    if Library.Toggled or game:GetService("UserInputService"):GetFocusedTextBox() then return false end
+    if LocalPlayer:GetAttribute("RobRunInMenu") == true then return false end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return true -- The synced activation key alone controls Toggle/Hold.
+end
+
+local function aim_frame(dt)
+    fovCircle.Visible, targetDot.Visible, targetLabel.Visible = false, false, false
+    aimState.active = false
+    local cam = workspace.CurrentCamera
+    if not alive or not cam or Library.Unloaded then lockedTarget, aimState.target = nil, nil; return end
+    local centre = cam.ViewportSize * 0.5
+    if Toggles.AimShowFov.Value and Toggles.AimEnabled.Value then
+        fovCircle.Position = centre
+        fovCircle.Radius = Options.AimFov.Value
+        fovCircle.Thickness = Options.AimFovThickness.Value
+        fovCircle.Color = Options.AimFovColor.Value
+        fovCircle.Visible = true
+    end
+    if not aim_active() then
+        aimState.target = nil
+        if not Toggles.AimStickyTarget.Value or not Toggles.AimEnabled.Value then lockedTarget = nil end
+        return
+    end
+    local target
+    if Toggles.AimStickyTarget.Value and lockedTarget then
+        target = pick(cam.CFrame.Position, true)
+        if not target then lockedTarget = nil end
+    end
+    target = target or pick(cam.CFrame.Position)
+    lockedTarget = target and target.char or nil
+    aimState.target, aimState.active = target, target ~= nil
+    if not target then return end
+    local origin = cam.CFrame.Position
+    if (target.point - origin).Magnitude < 0.001 then return end
+    local smooth = Options.AimSmoothness.Value
+    local alpha = smooth <= 0 and 1 or 1 - math.exp(-math.min(dt, 0.1) * 60 / (smooth + 1))
+    cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(origin, target.point, cam.CFrame.UpVector), alpha)
+    if Toggles.AimShowTarget.Value then
+        local point, visible = cam:WorldToViewportPoint(target.point)
+        if visible and point.Z > 0 then
+            targetDot.Position = Vector2.new(point.X, point.Y)
+            targetDot.Color, targetDot.Visible = Options.AimFovColor.Value, true
+            targetLabel.Text = (target.plr and target.plr.DisplayName or target.char.Name) .. " [" .. target.part .. "]"
+            targetLabel.Position = Vector2.new(point.X, point.Y - 20)
+            targetLabel.Color, targetLabel.Visible = Options.AimFovColor.Value, true
+        end
+    end
+    aimState.frames += 1
+end
+RunService:BindToRenderStep("StealRunAimbot", Enum.RenderPriority.Camera.Value + 2, function(dt)
+    drawingBatch = true
+    local ok, failure = pcall(aim_frame, dt)
+    if not ok then
+        aimState.errors += 1
+        aimState.lastError = tostring(failure)
+        lockedTarget, aimState.target, aimState.active = nil, nil, false
+        fovCircle.Visible, targetDot.Visible, targetLabel.Visible = false, false, false
+    end
+    commit_drawings()
+end)
+
+
+-------------------------------------------------
+-- ESP (Drawing only)
+-------------------------------------------------
+local ESPObjects = {}
+local ESP_LISTS = { Corners = true, Bones = true }
+local SKELETON = {
+    { "head", "neck" }, { "neck", "s3" }, { "s3", "s1" },
+    { "s1", "L.leg1" }, { "L.leg1", "L.leg2" }, { "L.leg2", "L.foot" },
+    { "s1", "R.leg1" }, { "R.leg1", "R.leg2" }, { "R.leg2", "R.foot" },
+    { "s3", "L.arm0" }, { "L.arm0", "L.arm1" }, { "L.arm1", "L.arm2" }, { "L.arm2", "L.arm3" },
+    { "s3", "R.arm0" }, { "R.arm0", "R.arm1" }, { "R.arm1", "R.arm2" }, { "R.arm2", "R.arm3" },
+}
+local WHITE, BLACK = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
+local visCache = setmetatable({}, { __mode = "k" })
+local ESPIcons, iconItem, iconWanted = {}, {}, {}
+local iconGui
+do
+    local ok = pcall(function()
+        local g = Instance.new("ScreenGui")
+        g.Name = "StealRunIcons"
+        g.IgnoreGuiInset = true
+        g.ResetOnSpawn = false
+        g.DisplayOrder = 5
+        g.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+        iconGui = g
+    end)
+    if not ok then iconGui = nil end
+end
+
+local function hide_icon(plr)
+    local l = ESPIcons[plr]
+    if l then iconWanted[plr] = false end
+end
+
+-- Weapon icon from the game's own atlas: RobRunIconAtlas.get(Combat.get(weaponId).Item) -> sheet asset, rect offset, rect size
+local function show_icon(plr, char, cx, bottomY)
+    if not (IconAtlas and iconGui and CombatCfg) then return false end
+    local id = char:GetAttribute(CFG.WEAPON_ATTR)
+    local cfg = id and CombatCfg.get(id)
+    local item = cfg and cfg.Item
+    if not item then return false end
+    local sheet, off, sz = IconAtlas.get(item)
+    if not sheet then return false end
+    local lab = ESPIcons[plr]
+    if not lab then
+        lab = Instance.new("ImageLabel")
+        lab.BackgroundTransparency = 1
+        lab.BorderSizePixel = 0
+        lab.ScaleType = Enum.ScaleType.Fit
+        lab.AnchorPoint = Vector2.new(0.5, 1)
+        lab.Visible = false
+        lab.Parent = iconGui
+        ESPIcons[plr] = lab
+    end
+    if iconItem[plr] ~= item then
+        iconItem[plr] = item
+        lab.Image, lab.ImageRectOffset, lab.ImageRectSize = sheet, off, sz
+    end
+    local h = Options.ESPIconSize.Value
+    local w = math.min(h * sz.X / math.max(sz.Y, 1), h * 3)
+    lab.Size = UDim2.fromOffset(w, h)
+    lab.Position = UDim2.fromOffset(cx, bottomY)
+    iconWanted[plr] = true
+    return true
+end
+
+local function create_esp(plr)
+    if plr == LocalPlayer or ESPObjects[plr] then return end
+    local o = {
+        Fill = new_drawing("Square", { Filled = true, Transparency = 0.15 }),
+        BoxOutline = new_drawing("Square", { Filled = false, Thickness = 3, Color = BLACK }),
+        Box = new_drawing("Square", { Filled = false, Thickness = 1 }),
+        Corners = {}, Bones = {},
+        Name = new_drawing("Text", { Size = 13, Center = true, Outline = true }),
+        HealthBack = new_drawing("Line", { Thickness = 4, Color = BLACK }),
+        Health = new_drawing("Line", { Thickness = 2 }),
+        HealthText = new_drawing("Text", { Size = 11, Outline = true }),
+        ArmorBack = new_drawing("Line", { Thickness = 4, Color = BLACK }),
+        Armor = new_drawing("Line", { Thickness = 2 }),
+        RoleTag = new_drawing("Text", { Size = 11, Outline = true }),
+        Dist = new_drawing("Text", { Size = 12, Center = true, Outline = true }),
+        Weapon = new_drawing("Text", { Size = 12, Center = true, Outline = true }),
+        Tracer = new_drawing("Line", { Thickness = 1 }),
+        HeadDot = new_drawing("Circle", { Filled = false, Thickness = 1, NumSides = 48 }),
+        Arrow = new_drawing("Triangle", { Filled = true, Thickness = 1 }),
+    }
+    for i = 1, 8 do o.Corners[i] = new_drawing("Line", { Thickness = 1 }) end
+    for i = 1, #SKELETON do o.Bones[i] = new_drawing("Line", { Thickness = 1 }) end
+    ESPObjects[plr] = o
+end
+
+local function hide_esp(o)
+    for k, v in pairs(o) do
+        if ESP_LISTS[k] then for _, d in ipairs(v) do d.Visible = false end else v.Visible = false end
+    end
+end
+
+local function remove_esp(plr)
+    local o = ESPObjects[plr]
+    if not o then return end
+    for k, v in pairs(o) do
+        if ESP_LISTS[k] then for _, d in ipairs(v) do pcall(function() d:Remove() end) end
+        else pcall(function() v:Remove() end) end
+    end
+    if ESPIcons[plr] then pcall(function() ESPIcons[plr]:Destroy() end) ESPIcons[plr], iconItem[plr] = nil, nil end
+    ESPObjects[plr] = nil
+end
+
+local addedConn = Players.PlayerAdded:Connect(create_esp)
+local removingConn = Players.PlayerRemoving:Connect(function(p) remove_esp(p) friendCache[p] = nil end)
+for _, p in ipairs(Players:GetPlayers()) do create_esp(p) end
+
+local function esp_text(d, text, x, y, color, size)
+    d.Text, d.Position, d.Color, d.Size, d.Visible = text, Vector2.new(x, y), color, size, true
+end
+
+local function esp_visible(cam, char, point)
+    local rec = visCache[char]
+    local now = os.clock()
+    if rec and now - rec.t < 0.2 then return rec.v end
+    local origin = cam.CFrame.Position
+    local v = true
+    local ok, res = pcall(shot_result, origin, (point - origin).Unit, (point - origin).Magnitude + 1, true)
+    if ok then v = res ~= nil and res.char == char end
+    visCache[char] = { t = now, v = v }
+    return v
+end
+
+local function draw_corners(o, x, y, w, h, color)
+    local l = math.max(4, math.min(w, h) * 0.25)
+    local segs = {
+        { x, y, x + l, y }, { x, y, x, y + l }, { x + w, y, x + w - l, y }, { x + w, y, x + w, y + l },
+        { x, y + h, x + l, y + h }, { x, y + h, x, y + h - l }, { x + w, y + h, x + w - l, y + h }, { x + w, y + h, x + w, y + h - l },
+    }
+    for i, s in ipairs(segs) do
+        local line = o.Corners[i]
+        line.From, line.To, line.Color, line.Visible = Vector2.new(s[1], s[2]), Vector2.new(s[3], s[4]), color, true
+    end
+end
+
+local function draw_arrow(o, cam, worldPos, color)
+    local vp = cam.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local rel = cam.CFrame:PointToObjectSpace(worldPos)
+    local d = Vector2.new(rel.X, -rel.Y)
+    if d.Magnitude < 1e-3 then d = Vector2.new(0, 1) end
+    d = d.Unit
+    local base = center + d * Options.ESPArrowRadius.Value
+    local perp = Vector2.new(-d.Y, d.X)
+    o.Arrow.PointA = base + d * 14
+    o.Arrow.PointB = base - d * 6 + perp * 9
+    o.Arrow.PointC = base - d * 6 - perp * 9
+    o.Arrow.Color = color
+    o.Arrow.Visible = true
+end
+
+local function weapon_label(char)
+    local id = char:GetAttribute(CFG.WEAPON_ATTR)
+    if not id then return nil end
+    local cfg = CombatCfg and CombatCfg.get and CombatCfg.get(id)
+    return tostring(cfg and cfg.Name or id)
+end
+
+local function bone_screen(cam, b)
+    if not b then return nil end
+    local ok, p = pcall(bone_pos, b)
+    if not ok then return nil end
+    local s, on = cam:WorldToViewportPoint(p)
+    if not on or s.Z <= 0 then return nil end
+    return Vector2.new(s.X, s.Y)
+end
+
+local function render_esp()
+    local cam = workspace.CurrentCamera
+    if not (cam and Toggles.ESPEnabled.Value) then
+        for _, o in pairs(ESPObjects) do hide_esp(o) end
+        for p in pairs(ESPIcons) do hide_icon(p) end
+        return
+    end
+    local vp = cam.ViewportSize
+    local maxDist = Options.ESPMaxDistance.Value
+    local size = Options.ESPTextSize.Value
+    for plr, o in pairs(ESPObjects) do
+        hide_esp(o)
+        hide_icon(plr)
+        local ok, failure = pcall(function()
+            local char = plr.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not (char and root and hum and hum.Health > 0) then return end
+            if Toggles.ESPSkipFriends.Value and friendCache[plr] then return end
+            local dist = (root.Position - cam.CFrame.Position).Magnitude
+            if maxDist > 0 and dist > maxDist then return end
+
+            local role = plr:GetAttribute("RobRunRole") or char:GetAttribute("RobRunRole")
+            if role == CFG.ROLE_ROBBER then
+                if not Toggles.ESPShowRobber.Value then return end
+            elseif role == CFG.ROLE_COP then
+                if not Toggles.ESPShowCop.Value then return end
+            elseif not Toggles.ESPShowCivilian.Value then
+                return
+            end
+            local color = role == CFG.ROLE_ROBBER and Options.RobberColor.Value
+                or (role == CFG.ROLE_COP and Options.CopColor.Value or Options.CivilianColor.Value)
+            local pts = aim_points(char)
+            if Toggles.ESPVisibleColors.Value and pts then
+                color = esp_visible(cam, char, pts.Body) and Options.ESPVisibleColor.Value or Options.ESPHiddenColor.Value
+            end
+
+            local rs, on = cam:WorldToViewportPoint(root.Position)
+            if not on or rs.Z <= 0 then
+                if Toggles.ESPArrows.Value then draw_arrow(o, cam, root.Position, color) end
+                return
+            end
+            local cf = root.CFrame
+            local top = cam:WorldToViewportPoint((cf * Vector3.new(0, 2.1, 0)))
+            local bottom = cam:WorldToViewportPoint((cf * Vector3.new(0, -2.9, 0)))
+            local h = math.max(6, math.abs(bottom.Y - top.Y))
+            local w = h * 0.5
+            local cx = rs.X
+            local x, y = cx - w / 2, top.Y
+
+            if Toggles.ESPBox.Value then
+                if Toggles.ESPFill.Value then
+                    o.Fill.Position, o.Fill.Size, o.Fill.Color, o.Fill.Visible = Vector2.new(x, y), Vector2.new(w, h), color, true
+                end
+                if Options.ESPBoxStyle.Value == "Corner" then
+                    draw_corners(o, x, y, w, h, color)
+                else
+                    o.BoxOutline.Position, o.BoxOutline.Size, o.BoxOutline.Visible = Vector2.new(x, y), Vector2.new(w, h), true
+                    o.Box.Thickness = Options.ESPBoxThickness.Value
+                    o.Box.Position, o.Box.Size, o.Box.Color, o.Box.Visible = Vector2.new(x, y), Vector2.new(w, h), color, true
+                end
+            end
+            local iconShown = false
+            if Toggles.ESPWeaponIcon.Value then
+                local nameAbove = Toggles.ESPName.Value and not Toggles.ESPIconReplaces.Value
+                iconShown = show_icon(plr, char, cx, y - 3 - (nameAbove and (size + 3) or 0))
+            end
+            if Toggles.ESPName.Value and not (iconShown and Toggles.ESPIconReplaces.Value) then
+                esp_text(o.Name, plr.DisplayName or plr.Name, cx, y - size - 3, Options.NameColor.Value, size)
+            end
+            if Toggles.ESPHealth.Value then
+                local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                local bx = x - 5
+                o.HealthBack.From, o.HealthBack.To, o.HealthBack.Visible = Vector2.new(bx, y + h + 1), Vector2.new(bx, y - 1), true
+                o.Health.From, o.Health.To = Vector2.new(bx, y + h), Vector2.new(bx, y + h - h * pct)
+                local hi = Options.ESPHealthHigh.Value
+                o.Health.Color = Toggles.ESPHealthGradient.Value and Options.ESPHealthLow.Value:Lerp(hi, pct) or hi
+                o.Health.Visible = true
+                if Toggles.ESPHealthText.Value then
+                    esp_text(o.HealthText, tostring(math.floor(hum.Health)), bx - 22, y + h - h * pct - 6, WHITE, 11)
+                end
+            end
+            if Toggles.ESPArmor.Value then
+                local armor = tonumber(plr:GetAttribute("RobRunArmor"))
+                local armorMax = tonumber(plr:GetAttribute("RobRunArmorMax"))
+                if armor and armorMax and armorMax > 0 and armor > 0 then
+                    local ap = math.clamp(armor / armorMax, 0, 1)
+                    local ax = x + w + 5
+                    o.ArmorBack.From, o.ArmorBack.To, o.ArmorBack.Visible = Vector2.new(ax, y + h + 1), Vector2.new(ax, y - 1), true
+                    o.Armor.From, o.Armor.To = Vector2.new(ax, y + h), Vector2.new(ax, y + h - h * ap)
+                    o.Armor.Color, o.Armor.Visible = Options.ESPArmorColor.Value, true
+                end
+            end
+            if Toggles.ESPRoleTag.Value then
+                local tag = role == CFG.ROLE_ROBBER and "CRIMINAL" or (role == CFG.ROLE_COP and "POLICE" or "CIVILIAN")
+                esp_text(o.RoleTag, tag, x + w + 8, y - 2, color, size - 2)
+            end
+            local below = y + h + 2
+            if Toggles.ESPDistance.Value then
+                esp_text(o.Dist, math.floor(dist) .. "m", cx, below, Color3.fromRGB(200, 200, 200), size - 1)
+                below += size
+            end
+            if Toggles.ESPWeapon.Value then
+                local wl = weapon_label(char)
+                if wl then esp_text(o.Weapon, wl, cx, below, Options.ESPWeaponColor.Value, size - 1) end
+            end
+            if Toggles.ESPTracer.Value then
+                local sel = Options.ESPTracerOrigin.Value
+                local fy = sel == "Top" and 0 or (sel == "Center" and vp.Y / 2 or vp.Y)
+                o.Tracer.From, o.Tracer.To, o.Tracer.Color, o.Tracer.Visible = Vector2.new(vp.X / 2, fy), Vector2.new(cx, y + h), color, true
+            end
+            if Toggles.ESPSkeleton.Value or Toggles.ESPHeadDot.Value then
+                local b = bones_of(char)
+                if b then
+                    if Toggles.ESPSkeleton.Value then
+                        local function node(name)
+                            local side, key = name:match("^(%a)%.(%w+)$")
+                            return bone_screen(cam, side and b[side][key] or b[name])
+                        end
+                        for i, pair in ipairs(SKELETON) do
+                            local a, c = node(pair[1]), node(pair[2])
+                            if a and c then
+                                local line = o.Bones[i]
+                                line.From, line.To = a, c
+                                line.Color, line.Thickness = Options.ESPSkeletonColor.Value, Options.ESPSkeletonThickness.Value
+                                line.Visible = true
+                            end
+                        end
+                    end
+                end
+                -- Skeleton includes the head ring; it also remains independently switchable.
+                if pts and (Toggles.ESPSkeleton.Value or Toggles.ESPHeadDot.Value) then
+                    local hs, hon = cam:WorldToViewportPoint(pts.Head)
+                    if hon and hs.Z > 0 then
+                        local radius = Options.ESPHeadRadius.Value
+                        local rim = cam:WorldToViewportPoint(pts.Head + cam.CFrame.UpVector * radius)
+                        if rim.Z > 0 then
+                            o.HeadDot.Position = Vector2.new(hs.X, hs.Y)
+                            o.HeadDot.Radius = math.max(2, math.abs(hs.Y - rim.Y))
+                            o.HeadDot.Thickness = Options.ESPSkeletonThickness.Value
+                            o.HeadDot.Color, o.HeadDot.Visible = Options.ESPSkeletonColor.Value, true
+                        end
+                    end
+                end
+            end
+
+        end)
+        if not ok then
+            drawingStats.playerErrors += 1
+            drawingStats.lastError = tostring(failure)
+            hide_esp(o)
+        end
+    end
+end
+RunService:BindToRenderStep("StealRunESP", Enum.RenderPriority.Last.Value + 50, function()
+    drawingBatch = true
+    local ok, failure = pcall(render_esp)
+    if not ok then
+        drawingStats.errors += 1
+        drawingStats.lastError = tostring(failure)
+        for _, object in pairs(ESPObjects) do hide_esp(object) end
+        for player in pairs(ESPIcons) do hide_icon(player) end
+    end
+    commit_drawings()
+    for player, label in pairs(ESPIcons) do
+        local visible = iconWanted[player] == true
+        if label.Visible ~= visible then label.Visible = visible end
+    end
+    drawingStats.frames += 1
+end)
+
+-------------------------------------------------
+-- skins: R15 bundle meshes built from a HumanoidDescription, welded onto the (hidden) R15 rig. Local only.
+-- Method taken from RobrUshFix.lua "AVATAR SKIN"; here the visible body is RobRunBody, which gets hidden instead.
+-------------------------------------------------
+local SKINS = {
+    ["Tung Tung Tung Sahur"] = { Head = 89838000626602, Torso = 85017528775333, LeftArm = 122639012652176, RightArm = 130249859395712, LeftLeg = 96326200173108, RightLeg = 131255069507252 },
+    ["Fat Santa Claus"] = { Head = 117031584118091, Torso = 116662135652604, LeftArm = 96204435054087, RightArm = 82100840558853, LeftLeg = 89650761620863, RightLeg = 134951818865059 },
+    ["Peely"] = { Head = 98654391155386, Torso = 102385945364353, LeftArm = 137096307793754, RightArm = 126575053846471, LeftLeg = 70696130024163, RightLeg = 79741197647245 },
+}
+local R15_CHAIN = {
+    { "UpperTorso", "LowerTorso", "WaistRigAttachment" }, { "Head", "UpperTorso", "NeckRigAttachment" },
+    { "LeftUpperArm", "UpperTorso", "LeftShoulderRigAttachment" }, { "LeftLowerArm", "LeftUpperArm", "LeftElbowRigAttachment" }, { "LeftHand", "LeftLowerArm", "LeftWristRigAttachment" },
+    { "RightUpperArm", "UpperTorso", "RightShoulderRigAttachment" }, { "RightLowerArm", "RightUpperArm", "RightElbowRigAttachment" }, { "RightHand", "RightLowerArm", "RightWristRigAttachment" },
+    { "LeftUpperLeg", "LowerTorso", "LeftHipRigAttachment" }, { "LeftLowerLeg", "LeftUpperLeg", "LeftKneeRigAttachment" }, { "LeftFoot", "LeftLowerLeg", "LeftAnkleRigAttachment" },
+    { "RightUpperLeg", "LowerTorso", "RightHipRigAttachment" }, { "RightLowerLeg", "RightUpperLeg", "RightKneeRigAttachment" }, { "RightFoot", "RightLowerLeg", "RightAnkleRigAttachment" },
+}
+local skin = { model = nil, hidden = {}, on = false, building = false }
+
+local function skin_spec(name)
+    return SKINS[name]
+end
+
+local function hide_body(char)
+    local weapon = char:FindFirstChild("RobRunWeapon")
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" and d.Transparency < 1
+            and not (weapon and d:IsDescendantOf(weapon)) and not (skin.model and d:IsDescendantOf(skin.model)) then
+            skin.hidden[#skin.hidden + 1] = { d, d.Transparency }
+            d.Transparency = 1
+        end
+    end
+end
+
+local function restore_body()
+    for _, e in ipairs(skin.hidden) do
+        if e[1] and e[1].Parent then e[1].Transparency = e[2] end
+    end
+    skin.hidden = {}
+end
+
+local function clone_skin_part(src, charPart, cf)
+    local p = src:Clone()
+    p.Name = "SKIN_" .. src.Name
+    p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.Massless = false, false, false, false, true
+    p.CFrame = cf
+    p.Parent = skin.model
+    local w = Instance.new("WeldConstraint")
+    w.Part0, w.Part1, w.Parent = charPart, p, p
+    return p
+end
+
+local function build_skin(char, name)
+    if not char:FindFirstChild("UpperTorso") then return false, "R15 rig not found" end
+    local spec = skin_spec(name)
+    if not spec or (spec.Head or 0) <= 0 then return false, "unknown skin / empty ids" end
+    local desc = Instance.new("HumanoidDescription")
+    for k, v in pairs(spec) do desc[k] = v end
+    local ok, model = pcall(function() return Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R15) end)
+    if not ok or not model then return false, "bundle download failed" end
+    skin.model = Instance.new("Model")
+    skin.model.Name = "SR_Skin"
+    skin.model.Parent = workspace
+    local placed, count = {}, 0
+    local srcRoot, charRoot = model:FindFirstChild("LowerTorso"), char:FindFirstChild("LowerTorso")
+    if srcRoot and srcRoot:IsA("MeshPart") and charRoot then
+        placed.LowerTorso = clone_skin_part(srcRoot, charRoot, charRoot.CFrame)
+        count += 1
+    end
+    for _, link in ipairs(R15_CHAIN) do
+        local src, charPart = model:FindFirstChild(link[1]), char:FindFirstChild(link[1])
+        if src and src:IsA("MeshPart") and charPart then
+            local parent = placed[link[2]]
+            local pAtt = parent and parent:FindFirstChild(link[3])
+            local cAtt = src:FindFirstChild(link[3])
+            local cf = charPart.CFrame
+            if pAtt and cAtt and pAtt:IsA("Attachment") and cAtt:IsA("Attachment") then
+                local rot = charPart.CFrame.Rotation
+                cf = CFrame.new((parent.CFrame * pAtt.CFrame).Position - rot * cAtt.Position) * rot
+            end
+            placed[link[1]] = clone_skin_part(src, charPart, cf)
+            count += 1
+        end
+    end
+    model:Destroy()
+    return count > 0, count
+end
+
+local function skin_apply(on)
+    if skin.building then return end
+    skin.building = true
+    local char = LocalPlayer.Character
+    pcall(function()
+        if skin.model then skin.model:Destroy() skin.model = nil end
+        restore_body()
+        skin.on = false
+        if on and char then
+            local ok, info = build_skin(char, Options.SkinPick.Value)
+            if ok then
+                hide_body(char)
+                skin.on = true
+                pcall(function() Library:Notify({ Title = "Skin", Description = Options.SkinPick.Value .. ": " .. tostring(info) .. " meshes", Type = "Success", Time = 3 }) end)
+            else
+                if skin.model then skin.model:Destroy() skin.model = nil end
+                pcall(function() Library:Notify({ Title = "Skin", Description = tostring(info), Type = "Error", Time = 4 }) end)
+            end
+        end
+    end)
+    skin.building = false
+end
+
+getgenv().StealRunSkin = { rebuild = function() skin_apply(false) task.defer(function() skin_apply(Toggles.SkinOn.Value) end) end }
+Toggles.SkinOn:OnChanged(function() skin_apply(Toggles.SkinOn.Value) end)
+Options.SkinPick:OnChanged(function() if skin.on then getgenv().StealRunSkin.rebuild() end end)
+
+local skinCharConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
+    skin.model, skin.hidden, skin.on = nil, {}, false
+    if Toggles.SkinOn.Value then
+        task.spawn(function()
+            newChar:WaitForChild("UpperTorso", 10)
+            newChar:WaitForChild("LowerTorso", 10)
+            task.wait(1)
+            if newChar.Parent and Toggles.SkinOn.Value then skin_apply(true) end
+        end)
+    end
+end)
+
+-- the game re-shows body parts on equipment / appearance refreshes: keep the original body hidden while the skin is on
+task.spawn(function()
+    while alive and not Library.Unloaded do
+        task.wait(0.5)
+        if skin.on then
+            local char = LocalPlayer.Character
+            if char then pcall(hide_body, char) end
+            if not (skin.model and skin.model.Parent) then pcall(skin_apply, Toggles.SkinOn.Value) end
+        end
+    end
+end)
+
+-------------------------------------------------
+-- vehicle mods
+-------------------------------------------------
+local baseSpec = setmetatable({}, { __mode = "k" })
+local appliedSpec
+local wasSeated, safeUntil, flipSince = false, 0, nil
+
+local function my_car()
+    local ch = LocalPlayer.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local seat = hum and hum.SeatPart
+    if not (seat and seat:IsA("VehicleSeat") and seat.Parent) then return nil end
+    local chassis = seat.Parent:FindFirstChild("Chassis")
+    if not (chassis and chassis:GetAttribute(CFG.CAR_FLAG_ATTR)) then return nil end
+    return seat.Parent, chassis, seat
+end
+
+local function restore_spec(spec)
+    local b = baseSpec[spec]
+    if b then for _, f in ipairs(CFG.CAR_SPEC_FIELDS) do spec[f] = b[f] end end
+end
+
+local function apply_spec(spec)
+    local b = baseSpec[spec]
+    if not b then
+        b = {}
+        for _, f in ipairs(CFG.CAR_SPEC_FIELDS) do b[f] = spec[f] end
+        baseSpec[spec] = b
+    end
+    local sp, rv = Toggles.VehSpeed.Value, Toggles.VehReverse.Value
+    spec.drive = b.drive * (sp and Options.VehAccel.Value or 1)
+    spec.reverse = b.reverse * (rv and Options.VehRevAccel.Value or 1)
+    spec.brake = b.brake * (Toggles.VehBrake.Value and Options.VehBrakeMult.Value or 1)
+    spec.startDuration = Toggles.VehNoStart.Value and 0 or b.startDuration
+end
+
+local carConn = RunService.PreSimulation:Connect(function(dt)
+    -- disabled: mutating live car spec (drive/brake/reverse/start) and PivotTo flip replicate to the server
+    -- and trigger the "car boost" anti-cheat kick
+    return
+    pcall(function()
+        local ch = LocalPlayer.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        local seated = hum ~= nil and hum.SeatPart ~= nil
+        if wasSeated and not seated and Toggles.VehSafeExit.Value then safeUntil = os.clock() + 1 end
+        wasSeated = seated
+        if root and os.clock() < safeUntil and not seated then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        local model, chassis, seat = my_car()
+        if appliedSpec and not model then
+            restore_spec(appliedSpec)
+            appliedSpec = nil
+        end
+        if not model then flipSince = nil return end
+        local state = CarPhysics and CarPhysics.state(model)
+        local spec = state and state.spec
+        if spec then
+            if appliedSpec and appliedSpec ~= spec then restore_spec(appliedSpec) end
+            apply_spec(spec)
+            appliedSpec = spec
+        end
+        if chassis.Anchored then return end
+        if Toggles.VehAutoFlip.Value and chassis.CFrame.UpVector.Y < 0.3 then
+            flipSince = flipSince or os.clock()
+            if os.clock() - flipSince > 0.8 then
+                local pos = chassis.Position + Vector3.new(0, 4, 0)
+                local look = chassis.CFrame.LookVector
+                local flat = Vector3.new(look.X, 0, look.Z)
+                if flat.Magnitude < 0.1 then flat = Vector3.new(1, 0, 0) end
+                model:PivotTo(CFrame.lookAt(pos, pos + flat.Unit))
+                chassis.AssemblyLinearVelocity = Vector3.zero
+                chassis.AssemblyAngularVelocity = Vector3.zero
+                flipSince = nil
+            end
+        else
+            flipSince = nil
+        end
+    end)
+end)
+
+-------------------------------------------------
+-- unload + debug export
+-------------------------------------------------
+local function unload()
+    if not alive then return end
+    alive = false
+    if shootFn then pcall(debug.setupvalue, shootFn, fireUpIdx, FireRemote) end
+    for t, orig in pairs(recoilHooks) do pcall(rawset, t, "shot", orig) end
+    if appliedSpec then pcall(restore_spec, appliedSpec) end
+    for _, c in ipairs({ friendConn, addedConn, removingConn, carConn, skinCharConn }) do
+        pcall(function() c:Disconnect() end)
+    end
+    for plr in pairs(ESPObjects) do remove_esp(plr) end
+    if iconGui then pcall(function() iconGui:Destroy() end) end
+    pcall(skin_apply, false)
+    pcall(function() RunService:UnbindFromRenderStep("StealRunAimbot") end)
+    pcall(function() RunService:UnbindFromRenderStep("StealRunESP") end)
+    for _, d in ipairs({ fovCircle, targetDot, targetLabel }) do pcall(function() d:Remove() end) end
+    getgenv().StealRunUnload = nil
+end
+getgenv().StealRunUnload = unload
+Library:OnUnload(unload)
+
+getgenv().StealRunDbg = { aim = aimState, esp = ESPObjects, drawing = drawingStats, pick = pick, stats = stats, points = aim_points, activation = aim_active, library = Library, window = Window, tabs = Tabs }
+
+pcall(function() Library:Notify({ Title = "Steal And Run", Description = "Aimbot + ESP loaded | Activation key: Toggle / Hold", Type = "Success", Time = 4 }) end)
