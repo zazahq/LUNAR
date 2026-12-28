@@ -1,0 +1,1325 @@
+-- Built by Olivia — https://discord.gg/ojailbreaks
+-- Anime Legends: client services and information inspected in-game.
+if not game:IsLoaded() then game.Loaded:Wait() end
+local AL = {Alive = true, Epoch = 0, Next = {}, Errors = {}, LastError = "", Job = "Idle", Opens = 0, Fused = 0, Crafted = 0, Rerolls = 0, Connections = {}, Manual = nil}
+local RS = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local LocalPlayer = Players.LocalPlayer
+if game.GameId ~= 10782238623 then error("LUNAR: this script is for Anime Legends") end
+if getgenv().LunarAnimeLegends then pcall(getgenv().LunarAnimeLegends.Unload) end
+local Shared = RS:WaitForChild("Shared", 15)
+assert(Shared, "LUNAR: Shared folder unavailable")
+AL.Services, AL.Info, AL.Config, AL.Modules = {}, {}, {}, {}
+function AL.load(folder, name)
+    local module = folder and folder:FindFirstChild(name)
+    assert(module, "LUNAR: missing " .. name)
+    local ok, value = pcall(require, module)
+    assert(ok, "LUNAR: failed to load " .. name .. ": " .. tostring(value))
+    return value
+end
+for _, name in ipairs({"Combat", "Travel", "Summon", "Units", "Quests", "Crafting", "Raids", "Trial", "Settings", "Mounts", "Merchant", "Codes", "Passives", "TimeChamber"}) do
+    AL.Services[name] = AL.load(Shared.Services, name .. "Service")
+end
+for _, name in ipairs({"Worlds", "Enemies", "Units", "SummonStars", "QuestLines", "Trials", "Raids", "Items", "Passives", "Achievements", "Mounts"}) do AL.Info[name] = AL.load(Shared.Information, name) end
+for _, name in ipairs({"Combat", "Travel", "Summon", "Crafting", "Trial", "Raids", "DailySpin", "Merchant", "Passives"}) do AL.Config[name] = AL.load(Shared.Configs, name .. "Config") end
+for _, name in ipairs({"WorldTravel", "StarPrice", "QuestState", "CraftRules", "UnitStats", "UnitPassives", "AchievementProgress"}) do AL.Modules[name] = AL.load(Shared.Modules, name) end
+AL.Data = AL.load(RS.Packages, "DataService").client
+AL.Native = {
+    Spin = AL.load(Shared.UI.DailySpin, "Wheel"),
+    Items = AL.load(Shared.UI.Items, "Inventory"),
+    Stats = AL.load(Shared.UI.Stats, "Panel"),
+    Drops = AL.load(Shared.Services.EnemiesService.Modules, "Drops"),
+}
+AL.Config.Enemies=AL.load(Shared.Configs,"EnemiesConfig")
+AL.Config.Units=AL.load(Shared.Configs,"UnitsConfig")
+AL.OriginalFighterSpeed=AL.Config.Units.Follow.BaseSpeed
+do
+    local deadline=os.clock()+25
+    while os.clock()<deadline and (type(AL.Data:get())~="table" or not AL.Services.Combat.Network or not AL.Services.Travel.Network or not AL.Services.Summon.Network) do task.wait(0.1) end
+    assert(type(AL.Data:get())=="table" and AL.Services.Combat.Network and AL.Services.Travel.Network and AL.Services.Summon.Network,"LUNAR: game services are still loading; run again once the game has finished loading")
+end
+function AL.data() return AL.Data:get() or {} end
+function AL.ready(key, interval)
+    local now = os.clock()
+    if now < (AL.Next[key] or 0) then return false end
+    AL.Next[key] = now + interval
+    return true
+end
+function AL.record(key, detail)
+    AL.Errors[key] = (AL.Errors[key] or 0) + 1
+    AL.LastError = key .. ": " .. tostring(detail)
+    if AL.ready("log_" .. key, 15) then warn("[LUNAR Anime Legends] " .. AL.LastError) end
+end
+function AL.safe(key, callback, ...)
+    local result = table.pack(pcall(callback, ...))
+    if not result[1] then AL.record(key, result[2]); return nil end
+    return table.unpack(result, 2, result.n)
+end
+function AL.root()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and hum.Health > 0 and root then return root, hum end
+end
+function AL.position(object)
+    if not object or not object.Parent then return nil end
+    if object:IsA("BasePart") then return object.Position end
+    if object:IsA("Model") then return object:GetPivot().Position end
+    local part = object:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position
+end
+function AL.worldOf(object)
+    while object and object.Parent do
+        if object.Parent == workspace:FindFirstChild("Worlds") then return object.Name end
+        object = object.Parent
+    end
+end
+function AL.nearestTag(tag, filter)
+    local root = AL.root()
+    if not root then return nil end
+    local best, distance
+    for _, object in ipairs(CollectionService:GetTagged(tag)) do
+        if object:IsDescendantOf(workspace) and (not filter or filter(object)) then
+            local point = AL.position(object)
+            local d = point and (point - root.Position).Magnitude
+            if d and (not distance or d < distance) then best, distance = object, d end
+        end
+    end
+    return best, distance
+end
+function AL.cancel()
+    AL.Epoch += 1
+    AL.Target=nil
+    if AL.Services.Summon:IsAuto() then AL.Services.Summon:StopAuto() end
+    local root,hum=AL.root()
+    if root and hum then hum:MoveTo(root.Position) end
+end
+AL.WorldNames, AL.WorldIds, AL.WorldById = {}, {}, {}
+for _, world in ipairs(AL.Info.Worlds) do
+    AL.WorldById[world.Id] = world
+    if not world.Hidden and not world.Lobby then
+        AL.WorldNames[#AL.WorldNames + 1] = world.DisplayName
+        AL.WorldIds[world.DisplayName] = world.Id
+    end
+end
+AL.StarNames, AL.StarIds, AL.StarWorld = {}, {}, {}
+for id, star in pairs(AL.Info.SummonStars) do
+    AL.StarNames[#AL.StarNames + 1] = star.DisplayName
+    AL.StarIds[star.DisplayName] = id
+    for _,unitId in ipairs(star.Units) do
+        local info=AL.Info.Units[unitId]
+        if info and AL.WorldById[info.Category] and not AL.WorldById[info.Category].Hidden then AL.StarWorld[id]=info.Category;break end
+    end
+    for _, model in ipairs(CollectionService:GetTagged("SummonStar")) do
+        if model.Name == id then AL.StarWorld[id] = AL.worldOf(model) end
+    end
+end
+table.sort(AL.StarNames, function(a,b) return AL.Info.SummonStars[AL.StarIds[a]].Price < AL.Info.SummonStars[AL.StarIds[b]].Price end)
+AL.EnemyIds, AL.EnemyNames = {}, {}
+AL.Rarities = {"Common", "Rare", "Epic", "Legendary", "Mythical", "Raid", "Secret", "Special"}
+AL.Recipes, AL.RecipeIds = {}, {}
+for id, unit in pairs(AL.Info.Units) do
+    if unit.Recipe then AL.Recipes[#AL.Recipes + 1] = unit.DisplayName or id; AL.RecipeIds[unit.DisplayName or id] = id end
+end
+table.sort(AL.Recipes)
+AL.TrialNames, AL.TrialIds = {}, {}
+for id, trial in pairs(AL.Info.Trials) do AL.TrialNames[#AL.TrialNames + 1] = trial.DisplayName; AL.TrialIds[trial.DisplayName] = id end
+table.sort(AL.TrialNames)
+AL.RaidNames, AL.RaidIds = {}, {}
+for id, raid in pairs(AL.Info.Raids) do AL.RaidNames[#AL.RaidNames + 1] = raid.DisplayName; AL.RaidIds[raid.DisplayName] = id end
+table.sort(AL.RaidNames)
+
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local uiSource = game:HttpGet(repo .. "Library.lua")
+-- Keep the UI in PlayerGui so game-service callbacks need no CoreGui privileges.
+uiSource = uiSource:gsub("Instance%.Parent = DestinationParent", [[Instance.Parent = Library.LocalPlayer:WaitForChild("PlayerGui")]])
+local Library = assert(loadstring(uiSource))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+-- Optional: load Lucide icons so tab icons render immediately
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+------------------------------------------------------------
+-- WINDOW
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Anime Legends",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640, -- rbxassetid (number or string)
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    ShowMobileButtons = true,
+    Snow = true,
+    SnowCount = 20,
+})
+
+------------------------------------------------------------
+-- TABS  (second arg = Lucide icon name: https://lucide.dev)
+------------------------------------------------------------
+local Tabs = {
+    Home=Window:AddTab("Home","user"),
+    Farm=Window:AddTab("Farming","swords"),
+    Summon=Window:AddTab("Stars","star"),
+    Units=Window:AddTab("Fighters","users"),
+    Quests=Window:AddTab("Quests","scroll-text"),
+    Modes=Window:AddTab("Game Modes","trophy"),
+    Craft=Window:AddTab("Crafting","hammer"),
+    Travel=Window:AddTab("Travel","map"),
+    Utilities=Window:AddTab("Utilities","sparkles"),
+    Settings=Window:AddTab("Settings","settings"),
+}
+
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local HttpService = game:GetService("HttpService")
+    local MarketplaceService = game:GetService("MarketplaceService")
+
+    local LocalPlayer = Players.LocalPlayer
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then
+            ExecutorName = name
+        end
+    end
+
+    local GameName = "Place " .. tostring(game.PlaceId)
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+        if ok and type(info) == "table" and info.Name then
+            GameName = info.Name
+        end
+    end)
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = {
+            "Executor: " .. ExecutorName,
+            "Game: " .. GameName,
+            "FPS: --  |  Ping: -- ms",
+        },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("System & Session")
+    local ExecLabel = InfoBox:AddLabel("Executor: " .. ExecutorName)
+    local GameLabel = InfoBox:AddLabel("Game: " .. GameName, true)
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    local UptimeLabel = InfoBox:AddLabel("Uptime: 00:00")
+
+    local DiscordBoxGroup = Tabs.Home:AddRightGroupbox("Discord")
+    local DiscordCard = DiscordBoxGroup:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    -- Try fetching live Discord member / online counts
+    task.spawn(function()
+        local ok, raw = pcall(function()
+            return game:HttpGet("https://discord.com/api/v9/invites/uQ3KsKdW6r?with_counts=true")
+        end)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk and type(data) == "table" and DiscordCard and not DiscordCard.Destroyed then
+                local guildName = (data.guild and data.guild.name) or "LUNAR"
+                local online = tonumber(data.approximate_presence_count)
+                local total = tonumber(data.approximate_member_count)
+                if DiscordCard.SetTitle then
+                    DiscordCard:SetTitle(guildName)
+                end
+                if online and total and DiscordCard.SetSubtitle then
+                    DiscordCard:SetSubtitle(string.format("%d online · %d members", online, total))
+                end
+            end
+        end
+    end)
+
+    -- Live FPS / Ping / Uptime updater
+    local startTime = os.clock()
+    local frameCount = 0
+    local lastSample = os.clock()
+    local currentFps = 60
+
+    local hbConn = Library:GiveSignal(RunService.Heartbeat:Connect(function()
+        frameCount += 1
+    end))
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local elapsed = now - lastSample
+            if elapsed > 0 then
+                currentFps = math.floor(frameCount / elapsed + 0.5)
+            end
+            frameCount = 0
+            lastSample = now
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+
+            local up = math.floor(now - startTime)
+            local mins = math.floor(up / 60)
+            local secs = up % 60
+
+            if PlayerCard and not PlayerCard.Destroyed and PlayerCard.SetDescription then
+                PlayerCard:SetDescription({
+                    "Executor: " .. ExecutorName,
+                    "Game: " .. GameName,
+                    string.format("FPS: %d  |  Ping: %d ms", currentFps, pingMs),
+                })
+            end
+            if GameLabel and GameLabel.SetText then
+                GameLabel:SetText("Game: " .. GameName)
+            end
+            if FpsLabel and FpsLabel.SetText then
+                FpsLabel:SetText("FPS: " .. tostring(currentFps))
+            end
+            if PingLabel and PingLabel.SetText then
+                PingLabel:SetText(string.format("Ping: %d ms", pingMs))
+            end
+            if UptimeLabel and UptimeLabel.SetText then
+                UptimeLabel:SetText(string.format("Uptime: %02d:%02d", mins, secs))
+            end
+        end
+        if hbConn and hbConn.Connected then
+            hbConn:Disconnect()
+        end
+    end)
+end
+
+
+do
+    local box = Tabs.Farm:AddLeftGroupbox("Auto Farm")
+    box:AddToggle("AutoFarm", {Text="Auto Farm",Default=false})
+    box:AddDropdown("FarmWorld", {Text="Farm World",Values=AL.WorldNames,Default=table.find(AL.WorldNames,(AL.WorldById[AL.Services.Travel:GetWorld()] or {}).DisplayName) or 1})
+    box:AddDropdown("FarmEnemies", {Text="Enemies",Values={},Multi=true,AllowNull=true,Default={}})
+    box:AddDropdown("FarmOrder", {Text="Target Priority",Values={"Lowest Health","Nearest","Bosses First"},Default=1})
+    box:AddLabel("All equipped fighters attack one enemy until it dies or becomes invalid.",true)
+    box:AddToggle("AutoCollectYen",{Text="Auto Collect Dropped Yen",Default=true})
+    box:AddSlider("CollectRadius",{Text="Yen Search Radius",Default=200,Min=20,Max=400,Rounding=0,Suffix=" studs"})
+    box:AddSlider("FarmDistance", {Text="Follow Distance",Default=6,Min=2,Max=25,Rounding=0})
+    box:AddSlider("FarmHeight", {Text="Height Above Target",Default=2,Min=0,Max=12,Rounding=0})
+    box:AddToggle("AutoClick", {Text="Auto Click",Default=false})
+    box:AddSlider("ClickRate", {Text="Clicks Per Second",Default=6,Min=1,Max=8,Rounding=0})
+    local movement=Tabs.Farm:AddRightGroupbox("Movement & Platform")
+    movement:AddDropdown("MoveMethod", {Text="Movement",Values={"Tween","Instant","Walk"},Default=1})
+    movement:AddSlider("MoveSpeed", {Text="Tween Speed",Default=80,Min=15,Max=180,Rounding=0})
+    movement:AddToggle("FarmPlatform", {Text="Farm Platform",Default=true})
+    movement:AddButton({Text="Stop All Automation",Func=function() AL.stopAll() end})
+    local status=Tabs.Farm:AddRightGroupbox("Session")
+    AL.Labels={}
+    for _,key in ipairs({"Activity","World","Yen","Fighters","Summons","Maintenance","LastError"}) do AL.Labels[key]=status:AddLabel(key..": --",true) end
+end
+do
+    local box=Tabs.Summon:AddLeftGroupbox("Auto Open Stars")
+    box:AddToggle("AutoSummon",{Text="Auto Open Stars",Default=false})
+    box:AddDropdown("SummonStar",{Text="Star",Values=AL.StarNames,Default=1})
+    box:AddSlider("SummonBatch",{Text="Open Cycles Per Visit",Default=3,Min=1,Max=25,Rounding=0})
+    box:AddSlider("SummonInterval",{Text="Farm Time Between Visits",Default=25,Min=1,Max=180,Rounding=0,Suffix=" s"})
+    box:AddSlider("SummonTrigger",{Text="Minimum Balance To Visit",Default=0,Min=0,Max=10000000,Rounding=0,Suffix=" Yen"})
+    box:AddSlider("SummonReserve",{Text="Keep Yen",Default=0,Min=0,Max=10000000,Rounding=0,Suffix=" Yen"})
+    box:AddLabel("Farming resumes after the selected opening cycles. Locked worlds and a full inventory pause opening.",true)
+    local manage=Tabs.Summon:AddRightGroupbox("Summon Results")
+    manage:AddToggle("SummonStopOnFind",{Text="Stop On Selected Rarity",Default=false})
+    manage:AddDropdown("SummonStopRarities",{Text="Stop Rarities",Values=AL.Rarities,Multi=true,Default={"Mythical","Secret"}})
+    manage:AddToggle("AutoEquipBest",{Text="Auto Equip Best",Default=false})
+    manage:AddToggle("UseAutoSell",{Text="Auto Sell New Summons",Default=false})
+    manage:AddDropdown("AutoSellRarities",{Text="Sell Rarities",Values={"Common","Rare","Epic","Legendary","Mythical","Secret"},Multi=true,Default={"Common"}})
+    manage:AddToggle("UseAutoLock",{Text="Auto Lock New Summons",Default=false})
+    manage:AddDropdown("AutoLockRarities",{Text="Lock Rarities",Values={"Common","Rare","Epic","Legendary","Mythical","Secret"},Multi=true,Default={"Mythical","Secret"}})
+end
+do
+    local box=Tabs.Units:AddLeftGroupbox("Fighters")
+    box:AddDropdown("UnitSelect",{Text="Fighter",Values={},AllowNull=true})
+    box:AddButton({Text="Refresh Fighter List",Func=function() AL.refreshUnits() end})
+    box:AddButton({Text="Equip Best",Func=function() AL.callUnits("EquipBest") end})
+    box:AddButton({Text="Unequip All",Func=function() AL.callUnits("UnequipAll") end})
+    box:AddButton({Text="Equip Selected",Func=function() AL.selectedUnitAction("Equip") end})
+    box:AddButton({Text="Unequip Selected",Func=function() AL.selectedUnitAction("Unequip") end})
+    box:AddButton({Text="Lock Selected",Func=function() AL.selectedUnitAction("SetLocked",true) end})
+    box:AddButton({Text="Unlock Selected",Func=function() AL.selectedUnitAction("SetLocked",false) end})
+    box:AddButton({Text="Recall Fighters",Func=function() AL.Services.Combat:WithdrawFrom();AL.Services.Units:Regroup() end})
+    box:AddToggle("BoostFighterSpeed",{Text="Boost Fighter Movement",Default=false})
+    box:AddSlider("FighterSpeedMultiplier",{Text="Fighter Speed Multiplier",Default=2,Min=1,Max=3,Rounding=1,Suffix="x"})
+    box:AddLabel("Speeds up your fighters' movement. Turning this off restores their original movement speed.",true)
+    local fuse=Tabs.Units:AddRightGroupbox("Auto Fuse")
+    fuse:AddToggle("AutoFuse",{Text="Auto Fuse",Default=false})
+    fuse:AddDropdown("FuseTarget",{Text="Fuse Into (empty = best equipped)",Values={},AllowNull=true})
+    fuse:AddDropdown("FuseRarities",{Text="Material Rarities",Values=AL.Rarities,Multi=true,Default={"Common","Rare"}})
+    fuse:AddSlider("FuseStartAt",{Text="Start At Inventory Count",Default=40,Min=1,Max=500,Rounding=0})
+    fuse:AddSlider("FuseBatch",{Text="Materials Per Batch",Default=20,Min=1,Max=40,Rounding=0})
+    fuse:AddToggle("KeepRecipeUnits",{Text="Keep Crafting Ingredients",Default=true})
+    fuse:AddLabel("Locked, equipped, shiny, permanent and precious-passive fighters are excluded from fusion materials.",true)
+    fuse:AddButton({Text="Fuse One Batch",Func=function() AL.safe("manualFuse",AL.fuseStep) end})
+    if AL.Config.Passives.Enabled then
+    local passive=Tabs.Units:AddLeftGroupbox("Passive Rerolls")
+    AL.PassiveNames={};for id in pairs(AL.Info.Passives) do AL.PassiveNames[#AL.PassiveNames+1]=id end;table.sort(AL.PassiveNames)
+    passive:AddToggle("AutoPassive",{Text="Auto Reroll Passive",Default=false})
+    passive:AddDropdown("PassiveTarget",{Text="Fighter To Reroll",Values={},AllowNull=true})
+    passive:AddDropdown("KeepPassives",{Text="Stop On Passives",Values=AL.PassiveNames,Multi=true,Default={"God","Blessing","SolidGold"}})
+    passive:AddSlider("PassiveLimit",{Text="Maximum Rerolls This Session",Default=10,Min=1,Max=100,Rounding=0})
+    end
+end
+do
+    local box=Tabs.Quests:AddLeftGroupbox("Auto Quest")
+    box:AddToggle("AutoQuest",{Text="Auto Accept / Complete / Claim",Default=false})
+    box:AddToggle("QuestTargets",{Text="Farm Quest Targets",Default=true})
+    box:AddLabel("Uses the quest line of the selected farm world. Moves to the giver before accepting or claiming.",true)
+    AL.Labels.Quest=box:AddLabel("Quest: --",true)
+end
+do
+    local raid=Tabs.Modes:AddLeftGroupbox("Raids")
+    raid:AddToggle("AutoRaid",{Text="Auto Join & Farm Raid",Default=false})
+    raid:AddDropdown("RaidSelect",{Text="Raid",Values=AL.RaidNames,Default=1})
+    raid:AddToggle("AutoRaidTicket",{Text="Claim Free Daily Raid Ticket",Default=false})
+    raid:AddToggle("RaidAutoLeave",{Text="Auto Leave Raid",Default=false})
+    raid:AddDropdown("RaidLeaveWhen",{Text="Leave When",Values={"After Time","Boss Defeated"},Default=1})
+    raid:AddSlider("RaidLeaveSeconds",{Text="Leave After",Default=300,Min=10,Max=600,Rounding=0,Suffix=" s"})
+    raid:AddLabel("Raids use a boss and supporting enemies rather than numbered rooms. Leaving disables Auto Join.",true)
+    AL.Labels.Raid=raid:AddLabel("Raid: --",true)
+    local trial=Tabs.Modes:AddRightGroupbox("Time Trial")
+    trial:AddToggle("AutoTrial",{Text="Auto Join & Farm Trial",Default=false})
+    trial:AddDropdown("TrialSelect",{Text="Trial",Values=AL.TrialNames,Default=1})
+    trial:AddToggle("TrialAltar",{Text="Use Rest-Room Altar",Default=true})
+    trial:AddToggle("TrialAutoLeave",{Text="Auto Leave At Room",Default=false})
+    trial:AddSlider("TrialLeaveRoom",{Text="Leave Upon Reaching Room",Default=10,Min=1,Max=50,Rounding=0})
+    trial:AddLabel("Returns through the travel portal to your farm world and disables Auto Join.",true)
+    AL.Labels.Trial=trial:AddLabel("Trial: --",true)
+    local priorities=Tabs.Modes:AddLeftGroupbox("Job Priorities")
+    for _,entry in ipairs({{"Raid",90},{"Trial",80},{"Summon",70},{"Craft",60},{"Quest",50},{"Farm",30}}) do
+        priorities:AddSlider("Priority"..entry[1],{Text=entry[1].." Priority",Default=entry[2],Min=1,Max=100,Rounding=0})
+    end
+    priorities:AddLabel("Higher values run first. Active raid/trial runs keep control until the game returns you.",true)
+end
+do
+    local box=Tabs.Craft:AddLeftGroupbox("Craft Fighters")
+    box:AddToggle("AutoCraft",{Text="Auto Craft",Default=false})
+    box:AddDropdown("CraftUnit",{Text="Recipe",Values=AL.Recipes,Default=1})
+    box:AddToggle("CraftShiny",{Text="Craft Shiny Version",Default=false})
+    AL.Labels.Craft=box:AddLabel("Recipe: --",true)
+    box:AddLabel("Requires the recipe's shards and enough unlocked, unequipped ingredients. Visits its crafting station.",true)
+end
+do
+    local box=Tabs.Travel:AddLeftGroupbox("World Travel")
+    box:AddDropdown("TravelWorld",{Text="Destination",Values=AL.WorldNames,Default=1})
+    box:AddButton({Text="Travel To Selected World",Func=function() AL.cancel();AL.Manual={kind="travel",id=AL.WorldIds[Options.TravelWorld.Value]} end})
+    box:AddButton({Text="Unlock Selected World (Yen)",Func=function() AL.cancel();AL.Manual={kind="unlock",id=AL.WorldIds[Options.TravelWorld.Value]} end})
+    box:AddButton({Text="Farm In Selected World",Func=function() Options.FarmWorld:SetValue(Options.TravelWorld.Value);Toggles.AutoFarm:SetValue(true) end})
+    AL.Labels.Travel=box:AddLabel("Worlds: --",true)
+    local mounts=Tabs.Travel:AddRightGroupbox("Mounts")
+    AL.MountNames,AL.MountIds={},{}
+    for id,info in pairs(AL.Info.Mounts) do local name=info.DisplayName or id;AL.MountNames[#AL.MountNames+1]=name;AL.MountIds[name]=id end
+    table.sort(AL.MountNames)
+    mounts:AddDropdown("MountSelect",{Text="Mount",Values=AL.MountNames,AllowNull=true})
+    mounts:AddButton({Text="Equip Owned Mount",Func=function() local id=AL.MountIds[Options.MountSelect.Value];if id then AL.safe("mountEquip",AL.Services.Mounts.Equip,AL.Services.Mounts,id) end end})
+    mounts:AddButton({Text="Mount / Dismount",Func=function() AL.safe("mountToggle",AL.Services.Mounts.Toggle,AL.Services.Mounts) end})
+    mounts:AddButton({Text="Claim Selected Earned Mount",Func=function() local id=AL.MountIds[Options.MountSelect.Value];if id then AL.safe("mountClaim",AL.Services.Mounts.Claim,AL.Services.Mounts,id) end end})
+end
+do
+    local box=Tabs.Utilities:AddLeftGroupbox("Free Rewards")
+    box:AddToggle("AutoFreeSpin",{Text="Auto Free Daily Spin",Default=false})
+    box:AddToggle("AutoAchievements",{Text="Auto Claim Achievements",Default=false})
+    box:AddButton({Text="Redeem Available Update Codes",Func=function() AL.redeemCodes() end})
+    box:AddInput("RedeemCode",{Text="Code",Default="",Finished=true})
+    box:AddButton({Text="Redeem Code",Func=function() AL.safe("code",AL.Services.Codes.Redeem,AL.Services.Codes,Options.RedeemCode.Value) end})
+    box:AddButton({Text="Travel & Claim Merchant Gift",Func=function() AL.cancel();AL.Manual={kind="merchant"} end})
+    local boosts=Tabs.Utilities:AddRightGroupbox("Consumables")
+    AL.ItemNames,AL.ItemIds={},{}
+    for id,info in pairs(AL.Info.Items) do local name=info.DisplayName or id;AL.ItemNames[#AL.ItemNames+1]=name;AL.ItemIds[name]=id end;table.sort(AL.ItemNames)
+    boosts:AddDropdown("UseItems",{Text="Auto Use Items",Values=AL.ItemNames,Multi=true,Default={}})
+    boosts:AddToggle("AutoUseItems",{Text="Use Selected Available Items",Default=false})
+    boosts:AddSlider("ItemInterval",{Text="Item Use Interval",Default=60,Min=10,Max=600,Rounding=0,Suffix=" s"})
+    local utility=Tabs.Utilities:AddLeftGroupbox("Session Options")
+    utility:AddToggle("AntiAfk",{Text="Anti AFK",Default=true})
+    utility:AddToggle("NativePerformance",{Text="Game Performance Mode",Default=false})
+    if AL.Services.TimeChamber:IsInside() or AL.Services.TimeChamber:IsActive() then
+        utility:AddButton({Text="Return To Time Chamber",Func=function() AL.safe("timeReturn",AL.Services.TimeChamber.Return,AL.Services.TimeChamber) end})
+        utility:AddButton({Text="Leave Time Chamber",Func=function() AL.safe("timeExit",AL.Services.TimeChamber.Exit,AL.Services.TimeChamber) end})
+    end
+end
+
+
+function AL.on(key) return Toggles[key] and Toggles[key].Value == true end
+function AL.value(key, fallback)
+    local option = Options[key]
+    if option and option.Value ~= nil then return option.Value end
+    return fallback
+end
+function AL.move(point, radius)
+    if not AL.Alive then return false end
+    if typeof(point) == "CFrame" then point = point.Position end
+    if typeof(point) ~= "Vector3" then return false end
+    radius = radius or 4
+    local root, hum = AL.root()
+    if not root then return false end
+    if (point - root.Position).Magnitude <= radius then return true end
+    local epoch, start = AL.Epoch, os.clock()
+    local mode = AL.value("MoveMethod", "Tween")
+    if mode == "Instant" then
+        root.CFrame = CFrame.new(point) * root.CFrame.Rotation
+        root.AssemblyLinearVelocity = Vector3.zero
+        task.wait(0.15)
+        return AL.Alive and epoch == AL.Epoch
+    end
+    while AL.Alive and epoch == AL.Epoch and os.clock() - start < 25 do
+        root, hum = AL.root()
+        if not root then return false end
+        local offset = point - root.Position
+        if offset.Magnitude <= radius then return true end
+        if mode == "Walk" then
+            hum:MoveTo(point)
+            task.wait(0.1)
+        else
+            local dt = RunService.Heartbeat:Wait()
+            local step = math.min(offset.Magnitude, math.clamp(dt, 0, 0.1) * AL.value("MoveSpeed", 80))
+            root.CFrame = CFrame.new(root.Position + offset.Unit * step) * root.CFrame.Rotation
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+    end
+    return false
+end
+function AL.world(id)
+    if not AL.Alive then return false end
+    if not id or not AL.WorldById[id] then return false end
+    if AL.Services.Travel:GetWorld() == id then return workspace.Worlds:FindFirstChild(id) ~= nil end
+    if not AL.Services.Travel:IsUnlocked(id) then AL.Job = "World locked: " .. id; return false end
+    if not AL.ready("travel", 2.2) then return false end
+    local requestEpoch=AL.Epoch
+    AL.Services.Combat:WithdrawFrom()
+    if not AL.Services.Travel:OwnsPass() then
+        local pad = AL.nearestTag(AL.Config.Travel.PadTag, function(p) return AL.worldOf(p) == AL.Services.Travel:GetWorld() end)
+        if not pad then AL.Job = "Waiting for a travel portal"; return false end
+        if not AL.move(AL.position(pad), 1) then return false end
+        task.wait(0.3)
+    end
+    local response = AL.Services.Travel:Travel(id)
+    if not AL.Alive or requestEpoch~=AL.Epoch then return false end
+    if not response or not response.Ok then AL.Job = response and response.Message or "Travel refused"; return false end
+    local epoch = AL.Epoch
+    for _ = 1, 50 do
+        if not AL.Alive or epoch ~= AL.Epoch then return false end
+        if AL.Services.Travel:GetWorld() == id and workspace.Worlds:FindFirstChild(id) then task.wait(0.3); return true end
+        task.wait(0.1)
+    end
+    AL.Job = "Waiting for world loading"
+    return false
+end
+function AL.refreshEnemies()
+    local world = AL.WorldIds[AL.value("FarmWorld", AL.WorldNames[1])]
+    AL.EnemySelections=AL.EnemySelections or {}
+    if AL.EnemySelectionWorld then AL.EnemySelections[AL.EnemySelectionWorld]=table.clone(Options.FarmEnemies.Value or {}) end
+    local ids = {}
+    local line = AL.Info.QuestLines[world]
+    if line then for _, quest in ipairs(line.Quests) do for id in pairs(quest.Targets) do ids[id] = true end end end
+    local folder = workspace.Worlds:FindFirstChild(world or "")
+    local spawners = folder and folder:FindFirstChild("EnemySpawners")
+    if spawners then for _, enemy in ipairs(spawners:GetChildren()) do ids[enemy.Name] = true end end
+    local sorted = {}; for id in pairs(ids) do if AL.Info.Enemies[id] then sorted[#sorted + 1] = id end end
+    table.sort(sorted, function(a,b) return AL.Info.Enemies[a].Health < AL.Info.Enemies[b].Health end)
+    AL.EnemyIds, AL.EnemyNames = {}, {}
+    for _, id in ipairs(sorted) do
+        local name = AL.Info.Enemies[id].DisplayName or id
+        AL.EnemyIds[name] = id; AL.EnemyNames[#AL.EnemyNames + 1] = name
+    end
+    local selected = {}
+    for name,enabled in pairs(AL.EnemySelections[world] or {}) do
+        if enabled and AL.EnemyIds[name] then selected[name]=true end
+    end
+    AL.EnemySelectionWorld=world
+    Options.FarmEnemies:SetValues(AL.EnemyNames)
+    Options.FarmEnemies:SetValue(selected)
+end
+function AL.health(enemy)
+    local health = enemy:FindFirstChild("Health")
+    return health and tonumber(health.Value) or 0
+end
+function AL.targets(world, selected, mode)
+    local root = AL.root()
+    if not root then return {} end
+    local results = {}
+    for _, enemy in ipairs(CollectionService:GetTagged("Attackable")) do
+        local point = AL.position(enemy)
+        if enemy:IsA("Model") and enemy:IsDescendantOf(workspace) and AL.health(enemy) > 0 and point then
+            local valid = AL.worldOf(enemy) == world
+            if mode == "trial" then
+                local run = AL.Services.Trial._run
+                valid = run ~= nil and enemy:IsDescendantOf(run)
+            end
+            if valid and (not selected or selected[enemy.Name]) and enemy:GetAttribute("RaidShield") ~= true then
+                results[#results + 1] = {model = enemy, point = point, distance = (point - root.Position).Magnitude, health = AL.health(enemy)}
+            end
+        end
+    end
+    local order = AL.value("FarmOrder", "Lowest Health")
+    table.sort(results, function(a,b)
+        if order == "Lowest Health" and a.health ~= b.health then return a.health < b.health end
+        if order == "Bosses First" then
+            local ab = AL.Info.Enemies[a.model.Name] and AL.Info.Enemies[a.model.Name].Boss == true
+            local bb = AL.Info.Enemies[b.model.Name] and AL.Info.Enemies[b.model.Name].Boss == true
+            if ab ~= bb then return ab end
+        end
+        return a.distance < b.distance
+    end)
+    return results
+end
+function AL.collectMoney()
+    if not AL.on("AutoCollectYen") then return false end
+    local root=AL.root()
+    if not root then return false end
+    local best,point,distance
+    for model,coin in pairs(AL.Native.Drops._spinning or {}) do
+        if model.Parent and not coin.Flying then
+            local p=model:GetPivot().Position
+            local d=(p-root.Position).Magnitude
+            if d<=AL.value("CollectRadius",200) and (not distance or d<distance) then best,point,distance=model,p,d end
+        end
+    end
+    if not best then return false end
+    AL.Fighting=false
+    AL.Job="Collecting Yen"
+    local epoch=AL.Epoch
+    if not AL.move(point+Vector3.new(0,2,0),2) then return true end
+    local deadline=os.clock()+1.5
+    while AL.Alive and epoch==AL.Epoch and best.Parent and os.clock()<deadline do
+        local state=AL.Native.Drops._spinning[best]
+        if not state or state.Flying then break end
+        task.wait(0.1)
+    end
+    return true
+end
+function AL.fight(world, selected, mode)
+    if AL.collectMoney() then return end
+    local candidates = AL.targets(world, selected, mode)
+    if #candidates == 0 then
+        AL.Target=nil
+        if AL.Services.Combat:IsAnyFighting() then AL.Services.Combat:WithdrawFrom() end
+        AL.Job = "Waiting for selected enemies"
+        return
+    end
+    local target = candidates[1]
+    for _,candidate in ipairs(candidates) do
+        if candidate.model==AL.Target then target=candidate;break end
+    end
+    AL.Target=target.model
+    local point = target.point + Vector3.new(0, AL.value("FarmHeight", 2), AL.value("FarmDistance", 6))
+    if not AL.move(point, 3) then return end
+    if not AL.Alive or not target.model.Parent then return end
+    AL.Fighting = true
+    if not AL.ready("orders", 0.65) then return end
+    local root = AL.root()
+    if not root then return end
+    local fighters = AL.Services.Units:GetWorldUnits()
+    for _, unit in ipairs(fighters) do
+        if AL.Services.Combat:GetEnemy(unit) ~= target.model then AL.Services.Combat:_order(unit, target.model) end
+    end
+    AL.Job = "Farming " .. (AL.Info.Enemies[target.model.Name] and AL.Info.Enemies[target.model.Name].DisplayName or target.model.Name)
+end
+function AL.questId() return AL.WorldIds[AL.value("FarmWorld", AL.WorldNames[1])] end
+function AL.questTargets()
+    local id = AL.questId()
+    local quest = AL.Modules.QuestState.GetCurrentQuest(AL.data(), id)
+    local active = AL.Modules.QuestState.GetActive(AL.data(), id)
+    local targets = {}
+    if quest and active then
+        for enemy, amount in pairs(quest.Targets) do
+            if AL.Modules.QuestState.GetKills(active, enemy, amount) < amount then targets[enemy] = true end
+        end
+    end
+    return targets
+end
+function AL.questStep()
+    local id = AL.questId()
+    if not AL.world(id) then return end
+    local stage = AL.Services.Quests:GetStage(id)
+    if stage == "InProgress" or stage == "Done" then return end
+    local giver = AL.nearestTag("QuestGiver", function(p) return p:GetAttribute("QuestLine") == id end)
+    if not giver then AL.Job = "Waiting for quest giver"; return end
+    if not AL.move(AL.position(giver) + Vector3.new(0, 2, 5), 4) then return end
+    if not AL.ready("questRequest", 1.2) then return end
+    local response
+    if stage == "Available" then response = AL.Services.Quests:Start(id)
+    elseif stage == "ReadyToTurnIn" then response = AL.Services.Quests:TurnIn(id, false)
+    elseif stage == "ReadyToCollect" then response = AL.Services.Quests:Collect(id) end
+    if response and not response.Ok then AL.Job = response.Message or "Quest request refused" end
+end
+function AL.farmStep()
+    local world = AL.questId()
+    if not AL.world(world) then return end
+    local selected = {}
+    if AL.on("AutoQuest") and AL.on("QuestTargets") and AL.Services.Quests:GetStage(world) == "InProgress" then
+        selected = AL.questTargets()
+    else
+        for label, enabled in pairs(AL.value("FarmEnemies", {})) do if enabled and AL.EnemyIds[label] then selected[AL.EnemyIds[label]] = true end end
+    end
+    AL.fight(world, selected)
+end
+function AL.starInfo()
+    local id = AL.StarIds[AL.value("SummonStar", AL.StarNames[1])]
+    local star = id and AL.Info.SummonStars[id]
+    if not star then return nil end
+    local price = AL.Modules.StarPrice.ForPlayer(star, LocalPlayer)
+    return id, star, price
+end
+function AL.canSummon()
+    if os.clock() < (AL.Next.summon or 0) then return false end
+    local id, star, price = AL.starInfo()
+    local world = id and AL.StarWorld[id]
+    if id and not world then
+        local model=AL.nearestTag("SummonStar",function(p) return p.Name==id end)
+        if model then world=AL.worldOf(model);AL.StarWorld[id]=world end
+    end
+    if not world or not AL.Services.Travel:IsUnlocked(world) then return false end
+    local balance = AL.Services.Summon:GetBalance(star.Currency)
+    local reserve = AL.value("SummonReserve", 0)
+    if price<=0 then return false end
+    local amount=math.min(AL.Services.Summon:GetOpenAmount(),AL.Services.Summon:GetFreeSlots(),math.floor(balance/price))
+    return amount>0 and balance>=AL.value("SummonTrigger",0) and balance-amount*price>=reserve
+end
+function AL.summonStep()
+    local epoch = AL.Epoch
+    local id, star, price = AL.starInfo()
+    local world = id and AL.StarWorld[id]
+    if not world or not AL.world(world) or epoch~=AL.Epoch then return end
+    local model = AL.nearestTag("SummonStar", function(p) return p.Name == id end)
+    if not model then AL.Job = "Waiting for star loading"; return end
+    AL.Services.Combat:WithdrawFrom()
+    if not AL.move(AL.position(model) + Vector3.new(0, 2, 7), 4) then return end
+    for _ = 1, AL.value("SummonBatch", 3) do
+        if not AL.Alive or epoch ~= AL.Epoch or not AL.on("AutoSummon") then break end
+        local balance = AL.Services.Summon:GetBalance(star.Currency)
+        local amount = math.min(AL.Services.Summon:GetOpenAmount(), AL.Services.Summon:GetFreeSlots(), math.floor(balance / price))
+        if amount < 1 or balance - amount * price < AL.value("SummonReserve", 0) then break end
+        AL.Services.Summon:RefreshTarget()
+        if AL.Services.Summon:GetTarget() ~= model then AL.Job = "Move closer to the selected star"; break end
+        AL.Job = "Opening " .. star.DisplayName
+        local existing={};for uid in pairs(AL.data().Units or {}) do existing[uid]=true end
+        local before = AL.data().SummonCounts and AL.data().SummonCounts[id] or 0
+        local opened = AL.Services.Summon:Open()
+        if not opened then break end
+        task.wait(0.25)
+        local after = AL.data().SummonCounts and AL.data().SummonCounts[id] or before
+        AL.Opens += math.max(0, after - before)
+        if AL.on("SummonStopOnFind") then
+            for uid,unit in pairs(AL.data().Units or {}) do
+                local info=AL.Info.Units[unit.Name]
+                if not existing[uid] and info and AL.value("SummonStopRarities",{})[info.Rarity] then
+                    Toggles.AutoSummon:SetValue(false);AL.notify("Found "..(info.DisplayName or unit.Name).."; auto summon stopped");break
+                end
+            end
+        end
+        if AL.on("AutoEquipBest") then AL.Services.Units:EquipBest() end
+    end
+    AL.Next.summon = os.clock() + AL.value("SummonInterval", 25)
+end
+function AL.unitLabels()
+    local names, map = {}, {}
+    for uid, unit in pairs(AL.data().Units or {}) do
+        local label = AL.Modules.UnitStats.GetName(unit) .. " | Lv " .. AL.Modules.UnitStats.GetLevel(unit) .. " | " .. uid:sub(1, 6)
+        names[#names + 1] = label; map[label] = uid
+    end
+    table.sort(names)
+    AL.UnitIds = map
+    return names
+end
+function AL.refreshUnits()
+    local previous=AL.UnitIds or {}
+    local selectedUids={}
+    for _,key in ipairs({"FuseTarget","PassiveTarget","UnitSelect"}) do if Options[key] then selectedUids[key]=previous[Options[key].Value] end end
+    local names = AL.unitLabels()
+    for _, key in ipairs({"FuseTarget", "PassiveTarget", "UnitSelect"}) do
+        local option = Options[key]
+        if not option then continue end
+        local selected
+        for label,uid in pairs(AL.UnitIds) do if uid==selectedUids[key] then selected=label;break end end
+        option:SetValues(names)
+        if selected and table.find(names, selected) then option:SetValue(selected) else option:SetValue(nil) end
+    end
+end
+function AL.fuseTarget()
+    local value = AL.value("FuseTarget", "")
+    if AL.UnitIds and AL.UnitIds[value] then return AL.UnitIds[value] end
+    local best, attack
+    for _, uid in pairs(AL.data().EquippedUnits or {}) do
+        local unit = (AL.data().Units or {})[uid]
+        if unit and not AL.Modules.UnitStats.IsMaxLevel(unit) then
+            local a = AL.Modules.UnitStats.GetAttack(unit)
+            if not attack or a > attack then best, attack = uid, a end
+        end
+    end
+    return best
+end
+function AL.isPrecious(unit)
+    local passive=unit.Passive and AL.Info.Passives[unit.Passive]
+    return AL.Modules.UnitPassives.IsPrecious(unit) or (passive~=nil and AL.Config.Passives.PreciousRarities[passive.Rarity]==true)
+end
+function AL.materials(target)
+    local data = AL.data()
+    local equipped, recipes = {}, {}
+    for _, uid in pairs(data.EquippedUnits or {}) do equipped[uid] = true end
+    for _, unit in pairs(AL.Info.Units) do if unit.Recipe then recipes[unit.Recipe.Unit] = true end end
+    local candidates = {}
+    for uid, unit in pairs(data.Units or {}) do
+        local info = AL.Info.Units[unit.Name]
+        local safe = uid ~= target and not equipped[uid] and not unit.Locked and not unit.Shiny
+        safe = safe and not AL.Modules.UnitStats.IsPermanent(unit) and not AL.isPrecious(unit)
+        if safe and info and AL.value("FuseRarities", {})[info.Rarity] and (not AL.on("KeepRecipeUnits") or not recipes[unit.Name]) then candidates[#candidates + 1] = uid end
+    end
+    table.sort(candidates, function(a,b) return AL.Modules.UnitStats.GetAttack(data.Units[a]) < AL.Modules.UnitStats.GetAttack(data.Units[b]) end)
+    while #candidates > AL.value("FuseBatch", 20) do table.remove(candidates) end
+    return candidates
+end
+function AL.fuseStep()
+    local target = AL.fuseTarget()
+    local unit=target and (AL.data().Units or {})[target]
+    if not unit or AL.Modules.UnitStats.IsMaxLevel(unit) then return end
+    local list = AL.materials(target)
+    if #list == 0 then return end
+    local response = AL.Services.Units:Fuse(list, target)
+    if response and not response.Refusal then AL.Fused += #list else AL.Job = "Fuse: " .. tostring(response and response.Refusal) end
+    AL.Next.fuse = os.clock() + 3
+end
+function AL.craftDetails()
+    local id = AL.RecipeIds[AL.value("CraftUnit", AL.Recipes[1])]
+    local recipe = id and AL.Modules.CraftRules.GetRecipe(id)
+    if not recipe then return nil end
+    local shiny = AL.on("CraftShiny")
+    local amounts = AL.Modules.CraftRules.GetAmounts(shiny)
+    local data = AL.data()
+    local equipped, usable = {}, 0
+    for _, uid in pairs(data.EquippedUnits or {}) do equipped[uid] = true end
+    for uid, unit in pairs(data.Units or {}) do
+        if unit.Name == recipe.Unit and (unit.Shiny == true) == shiny and not unit.Locked and not equipped[uid] and not AL.Modules.UnitStats.IsPermanent(unit) and not AL.isPrecious(unit) then usable += 1 end
+    end
+    return id, recipe, usable >= amounts.Units and (data.Items or {})[recipe.Item] ~= nil and (data.Items or {})[recipe.Item] >= amounts.Items
+end
+function AL.craftStep()
+    local id, _, enough = AL.craftDetails()
+    if not enough then return end
+    local recipe=AL.Modules.CraftRules.GetRecipe(id)
+    local world=AL.recipeWorld(recipe)
+    if not world or not AL.world(world) then return end
+    local crafter = AL.nearestTag("Crafter", function(p) return p:GetAttribute("TargetUnit") == id end)
+    if not crafter then AL.Job = "Crafting station not loaded"; return end
+    if not AL.world(AL.worldOf(crafter)) then return end
+    if not AL.move(AL.position(crafter) + Vector3.new(0, 2, 5), 4) then return end
+    local response = AL.Services.Crafting:Craft(id, AL.on("CraftShiny"))
+    if response and response.Ok then AL.Crafted += 1 else AL.Job = "Craft: " .. tostring(response and response.Refusal) end
+    AL.Next.craft = os.clock() + 3
+end
+function AL.recipeWorld(recipe)
+    if not recipe then return nil end
+    for starId,star in pairs(AL.Info.SummonStars) do
+        if table.find(star.Units,recipe.Unit) then return AL.StarWorld[starId] end
+    end
+end
+function AL.raidStep()
+    local service = AL.Services.Raids
+    if service:IsInRaid() then AL.fight(service:GetArenaId(), nil, "raid"); return end
+    if service:GetPhase() ~= "Open" or not service:HasTicket() then return end
+    local id = AL.RaidIds[AL.value("RaidSelect", AL.RaidNames[1])]
+    if service:GetRaidId() ~= id then return end
+    local raid = AL.Info.Raids[id]
+    if not AL.world(raid.World) then return end
+    local beacon = AL.nearestTag("RaidBeacon", function(p) local v=p:FindFirstChild("TargetRaid");return v and v.Value==id end)
+    if beacon and AL.move(AL.position(beacon), 2) then
+        task.wait(0.25)
+        if AL.ready("raidEnter", 3) then local r=service:Enter();if not r.Ok then AL.Job=r.Message or "Raid entry refused" end end
+    end
+end
+function AL.trialStep()
+    local service = AL.Services.Trial
+    if service:IsInRun() then
+        if service:GetPhase() == "Battle" then AL.fight("Trial", nil, "trial")
+        elseif service:GetPhase() == "Rest" and AL.on("TrialAltar") then
+            local altar, distance = AL.nearestTag("TrialAltar")
+            if altar and distance < 170 and AL.move(AL.position(altar) + Vector3.new(0,2,3), 3) and AL.ready("altar", 3) then service:UseAltar() end
+        end
+        return
+    end
+    if AL.Services.Travel:GetWorld() ~= "Trial" then
+        local entrance = AL.nearestTag("TowerDetect")
+        if not entrance then AL.Job="Waiting for trial entrance";return end
+        if not AL.world(AL.worldOf(entrance)) then return end
+        if AL.move(AL.position(entrance),1) and AL.ready("trialHub",3) then service:EnterHub() end
+        return
+    end
+    local id = AL.TrialIds[AL.value("TrialSelect", AL.TrialNames[1])]
+    local doorName = AL.Info.Trials[id].Door
+    if not service:IsDoorOpen(id) then AL.Job="Waiting for trial opening";return end
+    local pad = AL.nearestTag("TrialDoorPad", function(p)
+        local parent=p;while parent and parent~=workspace do if parent.Name==doorName then return true end;parent=parent.Parent end;return false
+    end)
+    if pad and AL.move(AL.position(pad),1) and AL.ready("trialJoin",3) then service:Join() end
+end
+function AL.inMode() return AL.Services.Raids:IsInRaid() or AL.Services.Trial:IsInRun() end
+function AL.leaveReason()
+    if AL.Services.Trial:IsInRun() and AL.on("TrialAutoLeave") and AL.Services.Trial:GetRoom()>=AL.value("TrialLeaveRoom",10) then
+        return "Trial", "room "..AL.Services.Trial:GetRoom()
+    end
+    if AL.Services.Raids:IsInRaid() then
+        AL.RaidEnteredAt=AL.RaidEnteredAt or os.clock()
+        if AL.on("RaidAutoLeave") then
+            if AL.value("RaidLeaveWhen","After Time")=="After Time" then
+                if os.clock()-AL.RaidEnteredAt>=AL.value("RaidLeaveSeconds",300) then return "Raid","time limit" end
+            else
+                local hp,maxHp=AL.Services.Raids:GetBossHealth()
+                if AL.Services.Raids:GetPhase()=="Ended" or (maxHp>0 and hp<=0) then return "Raid","boss defeated" end
+            end
+        end
+    else AL.RaidEnteredAt=nil end
+end
+function AL.leaveStep()
+    local kind,reason=AL.leaveReason()
+    if not kind then return end
+    AL.Fighting=false
+    AL.Services.Combat:WithdrawFrom()
+    AL.Job="Leaving "..kind..": "..reason
+    local destination=AL.questId()
+    if not AL.Services.Travel:IsUnlocked(destination) then destination=AL.Modules.WorldTravel.GetStarterWorldId() end
+    if AL.world(destination) then
+        Toggles[kind=="Trial" and "AutoTrial" or "AutoRaid"]:SetValue(false)
+        AL.RaidEnteredAt=nil
+        AL.notify("Left "..kind.." at "..reason..". Auto Join disabled to prevent immediate re-entry.")
+    end
+end
+function AL.modeWanted(kind)
+    if kind=="raid" then
+        local s=AL.Services.Raids
+        local id=AL.RaidIds[AL.value("RaidSelect",AL.RaidNames[1])]
+        return s:IsInRaid() or (s:GetPhase()=="Open" and s:GetRaidId()==id and s:HasTicket() and AL.Info.Raids[id] and AL.Services.Travel:IsUnlocked(AL.Info.Raids[id].World))
+    end
+    return AL.Services.Trial:IsInRun() or AL.Services.Trial:IsDoorOpen(AL.TrialIds[AL.value("TrialSelect",AL.TrialNames[1])])
+end
+function AL.manualStep()
+    local command=AL.Manual;AL.Manual=nil
+    if command.kind=="travel" then AL.world(command.id)
+    elseif command.kind=="merchant" then
+        local service=AL.Services.Merchant
+        local world=service:GetWorldId()
+        if service:GetSecondsToGift()>0 then AL.notify("Merchant gift is on cooldown");return end
+        if not world or not AL.Services.Travel:IsUnlocked(world) then AL.notify("Merchant world is unavailable or locked");return end
+        if not AL.world(world) then return end
+        local merchant=AL.nearestTag("Merchant",function(p) return AL.worldOf(p)==world end)
+        if not merchant then AL.notify("Merchant has not loaded in this world");return end
+        if AL.move(AL.position(merchant)+Vector3.new(0,2,5),4) then
+            local response=service:ClaimGift()
+            AL.notify(response and response.Message or "Merchant did not respond")
+        end
+    elseif command.kind=="unlock" then
+        local price=AL.Modules.WorldTravel.GetPrice(command.id)
+        if not price or AL.data().Yen < price then AL.notify("Not enough Yen to unlock this world");return end
+        local gate=AL.nearestTag("WorldGate",function(p)local v=p:FindFirstChild("TargetWorld");return v and v.Value==command.id end)
+        if not gate then AL.notify("Visit the preceding world to reach its gate");return end
+        local detect=gate:FindFirstChild("DetectPart",true) or gate:FindFirstChildWhichIsA("BasePart",true)
+        if detect and AL.move(detect.Position,1) then AL.Services.Travel:PurchaseWorld(command.id) end
+    end
+end
+function AL.selectJob()
+    if AL.leaveReason() then return "Auto Leave",AL.leaveStep end
+    if AL.Manual then return "Travel",AL.manualStep end
+    if AL.Services.Trial:IsInRun() then return "Trial",AL.on("AutoTrial") and AL.trialStep or nil end
+    if AL.Services.Raids:IsInRaid() then return "Raid",AL.on("AutoRaid") and AL.raidStep or nil end
+    local jobs={}
+    local function add(name,enabled,priority,callback) if enabled then jobs[#jobs+1]={name=name,priority=priority,run=callback} end end
+    add("Raid",AL.on("AutoRaid") and AL.modeWanted("raid"),AL.value("PriorityRaid",90),AL.raidStep)
+    add("Trial",AL.on("AutoTrial") and AL.modeWanted("trial"),AL.value("PriorityTrial",80),AL.trialStep)
+    add("Summon",AL.on("AutoSummon") and AL.canSummon(),AL.value("PrioritySummon",70),AL.summonStep)
+    local _,recipe,craftReady=AL.craftDetails()
+    local craftWorld=AL.recipeWorld(recipe)
+    craftReady=craftReady and craftWorld~=nil and AL.Services.Travel:IsUnlocked(craftWorld)
+    add("Craft",AL.on("AutoCraft") and craftReady and os.clock()>=(AL.Next.craft or 0),AL.value("PriorityCraft",60),AL.craftStep)
+    local stage=AL.Services.Quests:GetStage(AL.questId())
+    add("Quest",AL.on("AutoQuest") and stage~="InProgress" and stage~="Done",AL.value("PriorityQuest",50),AL.questStep)
+    add("Farm",AL.on("AutoFarm") or (AL.on("AutoQuest") and stage=="InProgress"),AL.value("PriorityFarm",30),AL.farmStep)
+    table.sort(jobs,function(a,b)if a.priority==b.priority then return a.name<b.name end;return a.priority>b.priority end)
+    if jobs[1] then return jobs[1].name,jobs[1].run end
+    return "Idle",nil
+end
+
+function AL.notify(message)
+    if not Library.Unloaded then Library:Notify({Title="LUNAR",Description=tostring(message),Time=5}) end
+end
+function AL.applyFighterSpeed()
+    local multiplier=AL.on("BoostFighterSpeed") and math.clamp(AL.value("FighterSpeedMultiplier",2),1,3) or 1
+    AL.Config.Units.Follow.BaseSpeed=AL.OriginalFighterSpeed*multiplier
+end
+function AL.callUnits(method,...)
+    local response=AL.safe(method,AL.Services.Units[method],AL.Services.Units,...)
+    if response and response.Refusal then AL.notify(response.Refusal) end
+    AL.refreshUnits()
+end
+function AL.selectedUnitAction(method,...)
+    local uid=AL.UnitIds and AL.UnitIds[AL.value("UnitSelect","")]
+    if not uid then AL.notify("Select a fighter first");return end
+    AL.callUnits(method,uid,...)
+end
+function AL.redeemCodes()
+    task.spawn(function()
+        local codes=AL.Services.Codes:GetUpdateCodes()
+        if type(codes)~="table" then AL.notify("Update codes are not available");return end
+        for _,code in ipairs(codes) do
+            if not AL.Alive then return end
+            if type(code)=="string" and not (AL.data().RedeemedCodes or {})[code] then AL.safe("redeem",AL.Services.Codes.Redeem,AL.Services.Codes,code);task.wait(0.5) end
+        end
+    end)
+end
+AL.OriginalSettings={}
+function AL.changeSetting(path,value)
+    local id=table.concat(path,"/")
+    if not AL.OriginalSettings[id] then AL.OriginalSettings[id]={path=table.clone(path),value=AL.Data:get(path)} end
+    for _=1,30 do if AL.Services.Settings:CanChange() then break end;task.wait(0.05) end
+    if AL.Alive then AL.Services.Settings:Change(path,value) end
+end
+function AL.raritySettings(kind,enabled,selected)
+    task.spawn(function()
+        for _,rarity in ipairs({"Common","Rare","Epic","Legendary","Mythical","Secret"}) do
+            if not AL.Alive then return end
+            local key="Settings/"..kind.."/"..rarity
+            local original=AL.OriginalSettings[key]
+            local value=enabled and selected[rarity]==true or (not enabled and original and original.value or false)
+            AL.safe("settings",AL.changeSetting,{"Settings",kind,rarity},value)
+            task.wait(0.25)
+        end
+    end)
+end
+function AL.countUnits()
+    local count=0;for _ in pairs(AL.data().Units or {}) do count+=1 end;return count
+end
+function AL.passiveStep()
+    if not AL.on("AutoPassive") or AL.Rerolls>=AL.value("PassiveLimit",10) or (AL.data().PassiveRerolls or 0)<=0 then return end
+    local uid=AL.UnitIds and AL.UnitIds[AL.value("PassiveTarget","")]
+    local unit=uid and (AL.data().Units or {})[uid]
+    if not unit then return end
+    local current=unit.Passive
+    if current and AL.value("KeepPassives",{})[current] then Toggles.AutoPassive:SetValue(false);return end
+    if AL.Modules.UnitPassives.IsPrecious(unit) then Toggles.AutoPassive:SetValue(false);AL.notify("Stopped: this fighter has a precious passive");return end
+    local response=AL.Services.Passives:Reroll(uid)
+    if response and response.Ok then AL.Rerolls+=1 end
+end
+function AL.backgroundStep()
+    if AL.on("AutoEquipBest") and AL.ready("equipBest",8) then AL.Services.Units:EquipBest() end
+    if AL.on("AutoFuse") and os.clock()>=(AL.Next.fuse or 0) and AL.countUnits()>=AL.value("FuseStartAt",40) then AL.fuseStep() end
+    if AL.on("AutoPassive") and AL.ready("passive",2) then AL.passiveStep() end
+    if AL.on("AutoRaidTicket") and AL.ready("dailyTicket",30) and AL.Services.Raids:GetSecondsToClaim()<=0 then AL.Services.Raids:ClaimDailyTicket() end
+    if AL.on("AutoFreeSpin") and AL.ready("freeSpin",15) then
+        local cooldown=AL.Native.Spin.GetSpinState()
+        if cooldown<=0 and not AL.Native.Spin._spinning then AL.Native.Spin:_spin() end
+    end
+    if AL.on("AutoAchievements") and AL.ready("achievements",10) then
+        for _,info in pairs(AL.Info.Achievements) do
+            if AL.Modules.AchievementProgress.CanClaim(info,AL.data()) and not AL.Modules.AchievementProgress.IsClaimed(AL.data(),info.Id) then
+                AL.Native.Stats.Network:fetch("Claim",info.Id);task.wait(0.3)
+            end
+        end
+    end
+    if AL.on("AutoUseItems") and AL.ready("items",AL.value("ItemInterval",60)) then
+        for name,selected in pairs(AL.value("UseItems",{})) do
+            local id=AL.ItemIds[name]
+            if selected and id and ((AL.data().Items or {})[id] or 0)>0 then AL.Native.Items:_send(id);task.wait(0.5) end
+        end
+    end
+end
+function AL.stopAll()
+    AL.cancel()
+    for _,key in ipairs({"AutoFarm","AutoClick","AutoSummon","AutoQuest","AutoRaid","AutoTrial","AutoFuse","AutoCraft","AutoPassive","AutoUseItems","AutoEquipBest","AutoFreeSpin","AutoAchievements","AutoRaidTicket","TrialAutoLeave","RaidAutoLeave"}) do
+        if Toggles[key] then Toggles[key]:SetValue(false) end
+    end
+    AL.Manual=nil
+    AL.Services.Combat:WithdrawFrom()
+    AL.Fighting=false
+    AL.Job="Stopped"
+end
+function AL.updateStatus()
+    local world=AL.Services.Travel:GetWorld()
+    AL.Labels.Activity:SetText("Activity: "..AL.Job)
+    AL.Labels.World:SetText("World: "..((AL.WorldById[world] or {}).DisplayName or world))
+    AL.Labels.Yen:SetText("Yen: "..tostring(AL.data().Yen or 0))
+    AL.Labels.Fighters:SetText("Fighters: "..AL.countUnits().." / "..AL.Services.Summon:GetInventorySlots())
+    AL.Labels.Summons:SetText("Summoned this session: "..AL.Opens)
+    AL.Labels.Maintenance:SetText("Fused: "..AL.Fused.." | Crafted: "..AL.Crafted.." | Rerolls: "..AL.Rerolls)
+    AL.Labels.LastError:SetText("Last error: "..(AL.LastError~="" and AL.LastError or "None"))
+    AL.Labels.Quest:SetText("Quest: "..AL.Services.Quests:GetStage(AL.questId()))
+    AL.Labels.Raid:SetText("Raid: "..AL.Services.Raids:GetPhase().." | "..math.floor(AL.Services.Raids:GetSecondsLeft()).." s")
+    AL.Labels.Trial:SetText("Trial: "..tostring(AL.Services.Trial:GetPhase() or "Lobby").." | Room "..AL.Services.Trial:GetRoom())
+    local id,recipe,enough=AL.craftDetails()
+    AL.Labels.Craft:SetText(recipe and ("Requires "..recipe.Unit.." + "..recipe.Item.." | "..(enough and "Ready" or "Missing ingredients")) or "Recipe: --")
+    local lines={};for _,name in ipairs(AL.WorldNames) do lines[#lines+1]=name..(AL.Services.Travel:IsUnlocked(AL.WorldIds[name]) and " [Unlocked]" or " [Locked]") end
+    AL.Labels.Travel:SetText(table.concat(lines,"\n"))
+end
+AL.Platform=Instance.new("Part")
+AL.Platform.Name="LunarAnimeFarmPlatform"
+AL.Platform.Size=Vector3.new(12,1,12)
+AL.Platform.Anchored=true
+AL.Platform.CanCollide=false
+AL.Platform.CanTouch=false
+AL.Platform.CanQuery=false
+AL.Platform.Transparency=1
+AL.Platform.Color=Color3.fromRGB(150,80,255)
+AL.Platform.Parent=workspace
+Library:GiveSignal(RunService.Heartbeat:Connect(function()
+    if not AL.Alive then return end
+    local root=AL.root()
+    local visible=root and AL.Fighting and AL.on("FarmPlatform")
+    AL.Platform.CanCollide=visible==true
+    AL.Platform.Transparency=1
+    if visible then AL.Platform.CFrame=CFrame.new(root.Position-Vector3.new(0,4,0)) end
+end))
+Library:GiveSignal(LocalPlayer.CharacterAdded:Connect(function() AL.cancel();AL.Fighting=false end))
+Library:GiveSignal(LocalPlayer.Idled:Connect(function()
+    if AL.on("AntiAfk") then
+        AL.safe("antiAfk",function() local input=game:GetService("VirtualUser");input:CaptureController();input:ClickButton2(Vector2.new(0,0)) end)
+    end
+end))
+Options.FarmWorld:OnChanged(function() AL.cancel();AL.refreshEnemies() end)
+Options.FarmEnemies:OnChanged(function() AL.cancel() end)
+Options.SummonStar:OnChanged(function() AL.cancel();AL.Next.summon=0 end)
+for _,key in ipairs({"AutoFarm","AutoSummon","AutoQuest","AutoRaid","AutoTrial","AutoCraft"}) do
+    Toggles[key]:OnChanged(function() AL.cancel();if key=="AutoFarm" and not AL.on(key) then AL.Services.Combat:WithdrawFrom();AL.Fighting=false end end)
+end
+Toggles.UseAutoSell:OnChanged(function() AL.raritySettings("AutoSell",AL.on("UseAutoSell"),AL.value("AutoSellRarities",{})) end)
+Options.AutoSellRarities:OnChanged(function() if AL.on("UseAutoSell") then AL.raritySettings("AutoSell",true,AL.value("AutoSellRarities",{})) end end)
+Toggles.UseAutoLock:OnChanged(function() AL.raritySettings("AutoLock",AL.on("UseAutoLock"),AL.value("AutoLockRarities",{})) end)
+Options.AutoLockRarities:OnChanged(function() if AL.on("UseAutoLock") then AL.raritySettings("AutoLock",true,AL.value("AutoLockRarities",{})) end end)
+Toggles.NativePerformance:OnChanged(function() task.spawn(function() AL.safe("performance",AL.changeSetting,{"Settings","Performance"},AL.on("NativePerformance")) end) end)
+Toggles.BoostFighterSpeed:OnChanged(function() AL.safe("fighterSpeed",AL.applyFighterSpeed) end)
+Options.FighterSpeedMultiplier:OnChanged(function() AL.safe("fighterSpeed",AL.applyFighterSpeed) end)
+AL.refreshEnemies()
+AL.refreshUnits()
+AL.StartYen=AL.data().Yen or 0
+function AL.Unload()
+    if not AL.Alive then return end
+    AL.Config.Units.Follow.BaseSpeed=AL.OriginalFighterSpeed
+    AL.Alive=false;AL.Epoch+=1;AL.Fighting=false
+    pcall(AL.Services.Combat.WithdrawFrom,AL.Services.Combat)
+    pcall(AL.Services.Summon.StopAuto,AL.Services.Summon)
+    if AL.Platform then AL.Platform:Destroy() end
+    if not Library.Unloaded then Library:Unload() end
+    if getgenv().LunarAnimeLegends==AL then getgenv().LunarAnimeLegends=nil end
+end
+Library:OnUnload(AL.Unload)
+AL.Library,AL.Options,AL.Toggles=Library,Options,Toggles
+getgenv().LunarAnimeLegends=AL
+
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = Value
+        end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then
+            Window:SetAlwaysOnTop(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("FloatingButton", {
+    Text = "Floating Toggle Button",
+    Default = Window.IsFloatingButtonVisible and Window:IsFloatingButtonVisible() or false,
+    Tooltip = "Show draggable floating menu button (default on mobile, off on PC)",
+    Callback = function(Value)
+        if Window.SetFloatingButtonVisible then
+            Window:SetFloatingButtonVisible(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Background Animation",
+    Default = true,
+    Tooltip = "Subtle rising lunar dust particles behind the UI",
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then
+            Window:SetCornerRadius(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+-- Bind menu toggle key to the keypicker
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+-- Don't save theme colors into game configs
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+-- Folder layout:
+--   LUNAR/            <- themes live here
+--   LUNAR/anime-legends/    <- configs for this script
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/anime-legends")
+-- Optional per-place subfolder:
+-- SaveManager:SetSubFolder("place-name")
+
+-- Config UI on the Settings tab (usually right side)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Default theme: Hot Pink Void + Fantasy font
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
+
+-- Theme UI on the Settings tab
+ThemeManager:ApplyToTab(Tabs.Settings)
+
+-- Load the config marked as autoload (if any)
+SaveManager:LoadAutoloadConfig()
+
+
+
+task.spawn(function()
+    while AL.Alive and not Library.Unloaded do
+        local ok,problem=pcall(function()
+            if not AL.root() then AL.Job="Waiting for character";return end
+            local name,run=AL.selectJob()
+            AL.Job=name;AL.Fighting=false
+            if run then run() end
+        end)
+        if not ok then AL.record("scheduler",problem);task.wait(1) end
+        task.wait(0.25)
+    end
+end)
+task.spawn(function()
+    while AL.Alive and not Library.Unloaded do
+        if AL.on("AutoClick") and AL.root() and AL.Services.Combat:IsAnyFighting() then AL.safe("click",AL.Services.Combat.Click,AL.Services.Combat) end
+        task.wait(1/math.clamp(AL.value("ClickRate",6),1,8))
+    end
+end)
+task.spawn(function()
+    while AL.Alive and not Library.Unloaded do
+        AL.safe("background",AL.backgroundStep)
+        task.wait(1)
+    end
+end)
+task.spawn(function()
+    while AL.Alive and not Library.Unloaded do
+        AL.safe("status",AL.updateStatus)
+        if AL.ready("unitRefresh",8) then AL.safe("unitRefresh",AL.refreshUnits) end
+        task.wait(1)
+    end
+end)
+AL.notify("Anime Legends loaded. Enable Auto Farm from the Farming tab.")
+print("[LUNAR Anime Legends] loaded",game.PlaceId)
