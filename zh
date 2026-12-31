@@ -1,0 +1,2392 @@
+--[[
+    LUNAR · Z Hood
+    Lua / Luau, executor script (LUNAR-UI), place 138014591158268 ("ZHD" - Da Hood style)
+
+    Features: Silent Aim (selected target / FOV), FOV circle, target highlight + HUD, ESP,
+              Rapid Fire, No Spread, Speed, Infinite Jump.
+    Not included: aimbot / triggerbot (not requested).
+    Infinite Rank: not implemented. RankedElo / RankedTier are attributes written by the server and the Ranked* modules
+    make no remote calls, so nothing the client sends can raise them (setting the attribute locally would only change your own screen).
+
+    How the gun code was read (ReplicatedStorage.Modules.GunHandler, 2026-12-30):
+      * Every gun LocalScript builds its shot with GunHandler.Trace({Shooter, Handle, ForcedOrigin, AimPosition,
+        AimLockPart, Hit, Normal, Range}) -> hitPosition, hitInstance, hitNormal and then sends
+        MainRemoteEvent:FireServer("ShootGun", Handle, muzzle, pellets, hitPos, hitInst, hitNormal, range, damage, aimPos, aimLockPart, ViewData)
+      * Trace already has an AimLock branch: when AimLockPart is a BasePart it returns (part.Position, part, Vector3.new(0,1,0)).
+        Silent Aim wraps GunHandler.Trace and returns exactly that for the chosen target; aimPos and ViewData stay the real camera
+        values (the aim viewer reads BodyEffects.MousePos, which the server writes; which argument feeds it is UNVERIFIED).
+      * Rapid Fire: the gun scripts copy ShootingCooldown into a local once ("Value") and gate on tick() - last >= Value.
+        Patching the NumberValue does nothing, so the upvalue of the Activated handler is patched instead.
+      * Server-side validation of hit data / cooldown is NOT readable from the client: everything below is untested in-game.
+]]
+
+------------------------------------------------------------
+-- CONFIG: game data (all values read from the live game, place 138014591158268)
+------------------------------------------------------------
+local GAME = {
+    PlaceId = 138014591158268,
+    BodyEffects = "BodyEffects",   -- Character child, folder of BoolValues
+    KnockedValue = "K.O",          -- BodyEffects BoolValue
+    DeadValue = "Dead",            -- BodyEffects BoolValue
+    CooldownValue = "ShootingCooldown", -- Tool NumberValue (seconds)
+    RangeValue = "Range",          -- Tool NumberValue (studs)
+    AmmoValue = "Ammo",            -- Tool IntValue
+    HandleName = "Handle",         -- Tool part
+    ShieldAttributes = { "ShazamActive", "Intangible", "GhostPhased" }, -- Character attributes that block damage (GunHandler.shielded)
+    AimParts = { "Head", "UpperTorso", "Torso", "LowerTorso", "HumanoidRootPart" },
+}
+
+------------------------------------------------------------
+-- Re-run guard
+------------------------------------------------------------
+local genv = (getgenv and getgenv()) or _G
+if type(genv.ZHood_Unload) == "function" then
+    pcall(genv.ZHood_Unload)
+    genv.ZHood_Unload = nil
+end
+
+------------------------------------------------------------
+-- LUNAR-UI
+------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+pcall(function()
+    if not Library:GetIcon("user") then
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+------------------------------------------------------------
+-- Services / helpers
+------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+local LocalPlayer = Players.LocalPlayer
+
+local function gui_parent()
+    local ok, holder = pcall(function() return gethui and gethui() end)
+    if ok and typeof(holder) == "Instance" then return holder end
+    return CoreGui
+end
+
+local function camera() return Workspace.CurrentCamera end
+
+local function get_character(plr) return plr and plr.Character end
+
+local function get_humanoid(char) return char and char:FindFirstChildOfClass("Humanoid") end
+
+local function body_flag(char, name)
+    local effects = char and char:FindFirstChild(GAME.BodyEffects)
+    local value = effects and effects:FindFirstChild(name)
+    return value ~= nil and value.Value == true
+end
+
+local function is_knocked(char)
+    return body_flag(char, GAME.KnockedValue) or body_flag(char, GAME.DeadValue)
+end
+
+local function is_shielded(char)
+    if char:FindFirstChildOfClass("ForceField") then return true end
+    for _, attr in ipairs(GAME.ShieldAttributes) do
+        if char:GetAttribute(attr) then return true end
+    end
+    return false
+end
+
+local GunHandler
+pcall(function()
+    GunHandler = require(ReplicatedStorage:WaitForChild("Modules", 5):WaitForChild("GunHandler", 5))
+end)
+
+-- Crew id read straight from the data folder (same rule as MainModule.CheckTeam). The game's own function is NOT called from the
+-- frame thread: running a game closure there leaves the thread without capability and every later Instance write fails
+-- (this is what froze the ESP before).
+local function crew_id(plr)
+    local data = plr:FindFirstChild("DataFolder")
+    local info = data and data:FindFirstChild("Information")
+    local crew = info and info:FindFirstChild("Crew")
+    local value = crew and crew.Value
+    if value == nil or value == "" then return nil end
+    return value
+end
+
+local function is_crewmate(plr)
+    local mine, theirs = crew_id(LocalPlayer), crew_id(plr)
+    return mine ~= nil and theirs ~= nil and mine == theirs
+end
+
+local ray_params = RaycastParams.new()
+ray_params.FilterType = Enum.RaycastFilterType.Exclude
+ray_params.IgnoreWater = true
+
+-- Wall test that mirrors the game's own bullet cast (GunHandler castBullet): a part only stops a bullet when it is a character
+-- or when CanCollide is true and Transparency < 0.9; everything else is skipped (up to 12 times). Casts from the gun's muzzle area.
+-- Returns the first solid blocker (an Instance) or nil when the target is reachable.
+local function shot_origin()
+    local char = LocalPlayer.Character
+    if char then
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") then
+                local handle = child:FindFirstChild("Handle")
+                if handle and handle:IsA("BasePart") then return handle.Position end
+            end
+        end
+    end
+    local cam = camera()
+    return cam and cam.CFrame.Position or nil
+end
+
+local function solid_blocker(char, position, origin)
+    origin = origin or shot_origin()
+    if not origin then return nil end
+    local filter = { LocalPlayer.Character }
+    local ignored = Workspace:FindFirstChild("Ignored")
+    if ignored then filter[#filter + 1] = ignored end
+    local map = Workspace:FindFirstChild("MAP")
+    local snow = map and map:FindFirstChild("SnowProps")
+    snow = snow and snow:FindFirstChild("WinterAdditions")
+    snow = snow and snow:FindFirstChild("Snow")
+    if snow then filter[#filter + 1] = snow end
+
+    local direction = position - origin
+    for _ = 1, 12 do
+        ray_params.FilterDescendantsInstances = filter
+        local hit = Workspace:Raycast(origin, direction, ray_params)
+        if not hit then return nil end
+        local instance = hit.Instance
+        if instance:IsDescendantOf(char) then return nil end
+        local model = instance:FindFirstAncestorOfClass("Model")
+        if model and model:FindFirstChildOfClass("Humanoid") then return instance end -- another player stands in the way
+        if instance.CanCollide and instance.Transparency < 0.9 then return instance end
+        filter[#filter + 1] = instance
+    end
+    return nil
+end
+
+local function line_of_sight(char, position)
+    return solid_blocker(char, position) == nil
+end
+
+-- ESP visibility: anything the camera cannot see through counts (not the bullet rule above)
+local function camera_can_see(char, position)
+    local cam = camera()
+    if not cam then return true end
+    local filter = { LocalPlayer.Character }
+    local ignored = Workspace:FindFirstChild("Ignored")
+    if ignored then filter[#filter + 1] = ignored end
+    ray_params.FilterDescendantsInstances = filter
+    local origin = cam.CFrame.Position
+    local hit = Workspace:Raycast(origin, position - origin, ray_params)
+    return hit == nil or hit.Instance:IsDescendantOf(char)
+end
+
+local function equipped_gun()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") and child:FindFirstChild(GAME.CooldownValue) and child:FindFirstChild(GAME.AmmoValue) then
+            return child
+        end
+    end
+    return nil
+end
+
+local function first_part(char, names)
+    for _, name in ipairs(names) do
+        local part = char:FindFirstChild(name)
+        if part and part:IsA("BasePart") then return part end
+    end
+    return nil
+end
+
+------------------------------------------------------------
+-- WINDOW
+------------------------------------------------------------
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Z Hood",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    Snow = true,
+    SnowCount = 20,
+})
+
+local Tabs = {
+    Home     = Window:AddTab("Home", "user"),
+    Silent   = Window:AddTab("Silent Aim", "crosshair"),
+    Aimbot   = Window:AddTab("Aimbot", "target"),
+    Gun      = Window:AddTab("Gun Mods", "zap"),
+    Visuals  = Window:AddTab("Visuals", "eye"),
+    Movement = Window:AddTab("Movement", "gauge"),
+    Rage     = Window:AddTab("Rage", "flame"),
+    Extra    = Window:AddTab("Extra", "shield"),
+    Settings = Window:AddTab("Settings", "settings"),
+}
+
+------------------------------------------------------------
+-- HOME
+------------------------------------------------------------
+do
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then ExecutorName = name end
+    end
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = { "Executor: " .. ExecutorName, "Game: Z Hood", "FPS: --  |  Ping: -- ms" },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("Session")
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    InfoBox:AddLabel(GunHandler and "GunHandler hook: ready" or "GunHandler hook: MODULE NOT FOUND", true)
+    if game.PlaceId ~= GAME.PlaceId then
+        InfoBox:AddLabel("Different place than the one this script was built for.", true)
+    end
+
+    local DiscordBox = Tabs.Home:AddRightGroupbox("Discord")
+    DiscordBox:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    local frames, last = 0, os.clock()
+    Library:GiveSignal(RunService.Heartbeat:Connect(function() frames = frames + 1 end))
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local fps = math.floor(frames / math.max(now - last, 0.001) + 0.5)
+            frames, last = 0, now
+            local ping = 0
+            pcall(function() ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5) end)
+            pcall(function()
+                PlayerCard:SetDescription({ "Executor: " .. ExecutorName, "Game: Z Hood",
+                    string.format("FPS: %d  |  Ping: %d ms", fps, ping) })
+                FpsLabel:SetText("FPS: " .. fps)
+                PingLabel:SetText(string.format("Ping: %d ms", ping))
+            end)
+        end
+    end)
+end
+
+------------------------------------------------------------
+-- SILENT AIM · UI
+------------------------------------------------------------
+local SilentBox = Tabs.Silent:AddLeftGroupbox("Silent Aim")
+
+SilentBox:AddToggle("SilentEnabled", {
+    Text = "Enable Silent Aim",
+    Default = false,
+    Tooltip = "Rewrites where your shots land (GunHandler.Trace). Cursor and camera are not touched.",
+}):AddKeyPicker("SilentKey", {
+    Default = "None",
+    Mode = "Toggle",
+    Text = "Silent Aim",
+    SyncToggleState = true,
+    NoUI = false,
+})
+
+SilentBox:AddToggle("SilentUseFov", {
+    Text = "Use FOV (auto target)",
+    Default = true,
+    Tooltip = "Default mode: closest player to your cursor inside the FOV circle.\nExclusive with Select Mode.",
+})
+SilentBox:AddToggle("SilentSelectMode", {
+    Text = "Select Mode",
+    Default = false,
+    Tooltip = "Silent aim only hits the player you lock with the Select key (press it with your cursor near a player; press again to clear).\nExclusive with Use FOV.",
+})
+SilentBox:AddLabel("Select Key"):AddKeyPicker("SilentSelectKey", {
+    Default = "T",
+    Mode = "Press",
+    Text = "Select target",
+    NoUI = false,
+})
+local TargetLabel = SilentBox:AddLabel("Selected: none", true)
+SilentBox:AddToggle("SilentAutoClear", { Text = "Auto Clear Dead / Knocked Target", Default = true })
+local select_under_cursor, set_locked -- defined in the logic section below
+
+SilentBox:AddDropdown("SilentPart", {
+    Text = "Aim Part",
+    Values = { "Head", "Torso", "HumanoidRootPart", "Closest Part" },
+    Default = "Head",
+    Multi = false,
+})
+
+SilentBox:AddSlider("SilentHitChance", {
+    Text = "Hit Chance",
+    Default = 100, Min = 1, Max = 100, Rounding = 0, Suffix = "%",
+    Tooltip = "Shots that miss the roll use the normal shot.",
+})
+
+SilentBox:AddSlider("SilentMaxDist", {
+    Text = "Max Distance",
+    Default = 250, Min = 20, Max = 1000, Rounding = 0, Suffix = " studs",
+})
+
+SilentBox:AddDivider()
+SilentBox:AddLabel("Checks")
+SilentBox:AddToggle("SilentKnockCheck", { Text = "Knocked / Dead Check", Default = true })
+SilentBox:AddToggle("SilentShieldCheck", { Text = "Forcefield / Shield Check", Default = true })
+SilentBox:AddToggle("SilentCrewCheck", { Text = "Crew Check (skip crewmates)", Default = true })
+SilentBox:AddToggle("SilentWallCheck", { Text = "Wall Check", Default = true,
+    Tooltip = "Only targets with a clear line from your camera." })
+SilentBox:AddToggle("SilentRespectRange", { Text = "Respect Weapon Range", Default = true,
+    Tooltip = "Skip targets farther than the equipped gun's Range value." })
+
+local FovBox = Tabs.Silent:AddRightGroupbox("FOV")
+FovBox:AddToggle("FovShow", { Text = "Show FOV", Default = true })
+    :AddColorPicker("FovColor", { Default = Color3.fromRGB(255, 79, 163), Title = "FOV Color" })
+FovBox:AddSlider("FovRadius", { Text = "FOV Size", Default = 120, Min = 10, Max = 800, Rounding = 0, Suffix = " px" })
+FovBox:AddSlider("FovThickness", { Text = "Thickness", Default = 1, Min = 1, Max = 5, Rounding = 0 })
+FovBox:AddSlider("FovTransparency", { Text = "Opacity", Default = 0.9, Min = 0.1, Max = 1, Rounding = 2 })
+FovBox:AddToggle("FovFilled", { Text = "Filled", Default = false })
+FovBox:AddSlider("FovFillOpacity", { Text = "Fill Opacity", Default = 0.08, Min = 0.02, Max = 0.5, Rounding = 2 })
+
+local HighlightBox = Tabs.Silent:AddRightGroupbox("Target Highlight")
+HighlightBox:AddToggle("TargetHighlight", { Text = "Highlight Target", Default = true })
+    :AddColorPicker("TargetFill", { Default = Color3.fromRGB(255, 60, 90), Title = "Fill Color" })
+    :AddColorPicker("TargetOutline", { Default = Color3.fromRGB(255, 255, 255), Title = "Outline Color" })
+HighlightBox:AddSlider("TargetFillTransparency", { Text = "Fill Transparency", Default = 0.6, Min = 0, Max = 1, Rounding = 2 })
+HighlightBox:AddSlider("TargetOutlineTransparency", { Text = "Outline Transparency", Default = 0, Min = 0, Max = 1, Rounding = 2 })
+
+local IndicatorBox = Tabs.Silent:AddRightGroupbox("Target Indicators")
+IndicatorBox:AddToggle("TargetSnapline", { Text = "Snapline", Default = true })
+    :AddColorPicker("TargetSnaplineColor", { Default = Color3.fromRGB(255, 79, 163), Title = "Snapline Color" })
+IndicatorBox:AddDropdown("TargetSnaplineOrigin", { Text = "Snapline Origin", Values = { "Center", "Mouse", "Bottom" }, Default = "Center", Multi = false })
+IndicatorBox:AddSlider("TargetSnaplineThickness", { Text = "Snapline Thickness", Default = 1.5, Min = 1, Max = 5, Rounding = 1 })
+IndicatorBox:AddToggle("TargetDot", { Text = "Target Dot", Default = true })
+    :AddColorPicker("TargetDotColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Dot Color" })
+IndicatorBox:AddSlider("TargetDotSize", { Text = "Dot Size", Default = 5, Min = 2, Max = 14, Rounding = 0, Suffix = " px" })
+IndicatorBox:AddLabel("Both follow the current silent target in either mode. In Selected Target mode they turn grey while the locked player can't be hit (wall, range, knocked).", true)
+
+------------------------------------------------------------
+-- SILENT AIM · logic
+------------------------------------------------------------
+local Silent = { Player = nil, Part = nil, Locked = nil }
+
+local function aim_part_names()
+    local choice = Options.SilentPart.Value
+    if choice == "Head" then return { "Head" }
+    elseif choice == "Torso" then return { "UpperTorso", "Torso", "HumanoidRootPart" }
+    elseif choice == "HumanoidRootPart" then return { "HumanoidRootPart" }
+    end
+    return GAME.AimParts
+end
+
+local function weapon_range()
+    local gun = equipped_gun()
+    local range = gun and gun:FindFirstChild(GAME.RangeValue)
+    if not range then return nil end
+    return range.Value
+end
+
+-- Alive, allowed by the checks and inside the distance limits. Returns the character and the chosen part, or nil.
+local function check_player(plr, mouse, cam, use_fov, radius)
+    if plr == LocalPlayer then return nil end
+    local char = get_character(plr)
+    local hum = get_humanoid(char)
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local mine = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not (char and hum and root and mine) or hum.Health <= 0 then return nil end
+    if Toggles.SilentKnockCheck.Value and is_knocked(char) then return nil end
+    if Toggles.SilentShieldCheck.Value and is_shielded(char) then return nil end
+    if Toggles.SilentCrewCheck.Value and is_crewmate(plr) then return nil end
+
+    local distance = (root.Position - mine.Position).Magnitude
+    if distance > Options.SilentMaxDist.Value then return nil end
+    if Toggles.SilentRespectRange.Value then
+        local range = weapon_range()
+        if range and distance > range + 4 then return nil end
+    end
+
+    local best_part, best_dist = nil, math.huge
+    for _, name in ipairs(aim_part_names()) do
+        local part = char:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            local point, on_screen = cam:WorldToViewportPoint(part.Position)
+            local screen_dist = (Vector2.new(point.X, point.Y) - mouse).Magnitude
+            if (on_screen or not use_fov) and screen_dist < best_dist then
+                best_part, best_dist = part, screen_dist
+            end
+        end
+    end
+    if not best_part then return nil end
+    if use_fov and best_dist > radius then return nil end
+    return char, best_part, best_dist
+end
+
+local function select_target()
+    if not Toggles.SilentEnabled.Value then return nil, nil end
+    local cam = camera()
+    if not cam then return nil, nil end
+    local mouse = UserInputService:GetMouseLocation()
+    local use_fov = not Toggles.SilentSelectMode.Value
+    local radius = Options.FovRadius.Value
+
+    local candidates = {}
+    if use_fov then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local char, part, dist = check_player(plr, mouse, cam, true, radius)
+            if char then candidates[#candidates + 1] = { plr = plr, char = char, part = part, dist = dist } end
+        end
+        table.sort(candidates, function(a, b) return a.dist < b.dist end)
+    elseif Silent.Locked and Silent.Locked.Parent == Players then
+        local char, part, dist = check_player(Silent.Locked, mouse, cam, false, radius)
+        if char then candidates[1] = { plr = Silent.Locked, char = char, part = part, dist = dist } end
+    end
+
+    local wallbang = Toggles.Wallbang.Value
+    local check_walls = Toggles.SilentWallCheck.Value
+    local fallback
+    for _, candidate in ipairs(candidates) do
+        if not check_walls and not wallbang then return candidate.plr, candidate.part end
+        if line_of_sight(candidate.char, candidate.part.Position) then return candidate.plr, candidate.part end
+        if wallbang and not fallback then fallback = candidate end -- only used when nobody reachable exists
+    end
+    if fallback then return fallback.plr, fallback.part end
+    return nil, nil
+end
+
+function set_locked(plr)
+    Silent.Locked = plr
+    pcall(function()
+        TargetLabel:SetText(plr and ("Selected: " .. plr.DisplayName .. " (@" .. plr.Name .. ")") or "Selected: none")
+    end)
+end
+
+function select_under_cursor()
+    if not (Toggles.SilentEnabled.Value and Toggles.SilentSelectMode.Value) then return end
+    local cam = camera()
+    if not cam then return end
+    local mouse = UserInputService:GetMouseLocation()
+    local best, best_dist = nil, 300
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr ~= LocalPlayer and get_character(plr)
+        local part = char and first_part(char, GAME.AimParts)
+        local hum = get_humanoid(char)
+        if part and hum and hum.Health > 0 then
+            local point, on_screen = cam:WorldToViewportPoint(part.Position)
+            local dist = (Vector2.new(point.X, point.Y) - mouse).Magnitude
+            if on_screen and dist < best_dist then best, best_dist = plr, dist end
+        end
+    end
+    if best and best == Silent.Locked then
+        set_locked(nil)
+        Library:Notify({ Title = "Silent Aim", Description = "Target cleared", Type = "Info", Time = 2 })
+    elseif best then
+        set_locked(best)
+        Library:Notify({ Title = "Silent Aim", Description = "Target: " .. best.DisplayName, Type = "Success", Time = 2 })
+    else
+        Library:Notify({ Title = "Silent Aim", Description = "No player near the cursor", Type = "Warning", Time = 2 })
+    end
+end
+
+Options.SilentSelectKey:OnClick(function() select_under_cursor() end)
+
+-- Use FOV and Select Mode are mutually exclusive; exactly one is always on.
+local syncing_modes = false
+local function link_modes(changed, other)
+    Toggles[changed]:OnChanged(function()
+        if syncing_modes then return end
+        syncing_modes = true
+        Toggles[other]:SetValue(not Toggles[changed].Value)
+        syncing_modes = false
+        if not Toggles.SilentSelectMode.Value then set_locked(nil) end
+    end)
+end
+link_modes("SilentUseFov", "SilentSelectMode")
+link_modes("SilentSelectMode", "SilentUseFov")
+Library:GiveSignal(Players.PlayerRemoving:Connect(function(plr)
+    if plr == Silent.Locked then set_locked(nil) end
+end))
+
+-- GunHandler.Trace hook ---------------------------------------------------------
+local Hook = { Installed = false, Original = nil, Wrapper = nil }
+
+-- Direction from `origin` to the point under the cursor (what GunHandler.GetAim returns), with a local fallback
+-- because GetAim can refuse to run outside the game's own script thread.
+local function real_aim_direction(origin)
+    local ok, direction = pcall(function() return GunHandler.GetAim(origin) end)
+    if ok and typeof(direction) == "Vector3" then return direction end
+
+    local cam = camera()
+    if not cam then return nil end
+    local ray
+    if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+        ray = Ray.new(cam.CFrame.Position, cam.CFrame.LookVector)
+    else
+        local m = UserInputService:GetMouseLocation()
+        ray = cam:ViewportPointToRay(m.X, m.Y)
+    end
+    local filter = { LocalPlayer.Character }
+    local ignored = Workspace:FindFirstChild("Ignored")
+    if ignored then filter[#filter + 1] = ignored end
+    ray_params.FilterDescendantsInstances = filter
+    local hit = Workspace:Raycast(ray.Origin, ray.Direction * 2000, ray_params)
+    local point = hit and hit.Position or (ray.Origin + ray.Direction * 2000)
+    local delta = point - origin
+    if delta.Magnitude < 0.001 then return nil end
+    return delta.Unit
+end
+
+-- Shot Debug: groups the shots of one burst per target and reports, 0.8 s later, whether the target's health really dropped.
+local pending_shots = {}
+local function describe_blocker(instance)
+    if not instance then return "none" end
+    return string.format("%s (%s, %s, CanCollide=%s, T=%.2f, size=%.0fx%.0fx%.0f)", instance:GetFullName():sub(-60), instance.ClassName,
+        tostring(instance.Material):gsub("Enum.Material.", ""), tostring(instance.CanCollide), instance.Transparency,
+        instance.Size.X, instance.Size.Y, instance.Size.Z)
+end
+
+local function debug_shot(plr, part, distance, gun_range, origin)
+    local entry = pending_shots[plr]
+    if entry then entry.shots = entry.shots + 1 return end
+    local hum = get_humanoid(plr.Character)
+    if not hum then return end
+    local blocker = solid_blocker(plr.Character, part.Position, origin)
+    entry = {
+        shots = 1, health = hum.Health, distance = distance, range = gun_range,
+        blocker = blocker, shield = is_shielded(plr.Character),
+    }
+    pending_shots[plr] = entry
+    task.delay(0.8, function()
+        pending_shots[plr] = nil
+        local now_hum = get_humanoid(plr.Character)
+        local lost = now_hum and (entry.health - now_hum.Health) or entry.health
+        print(string.format("[Z Hood] RESULT target=%s dist=%.0f range=%.0f shots=%d wall=%s shield=%s -> %s (health lost %.0f) | blocker: %s",
+            plr.Name, entry.distance, entry.range, entry.shots, tostring(entry.blocker ~= nil), tostring(entry.shield),
+            lost > 0.5 and "DAMAGE" or "NO DAMAGE", lost, describe_blocker(entry.blocker)))
+    end)
+end
+
+-- Keeps the game's own spread when No Spread is off: the game puts the per-pellet spread into args.AimPosition (the cursor direction
+-- rotated by a random angle). The same offset is applied around the direction towards the redirected target, and the game's own trace
+-- is run on that, so pellets scatter around the target exactly like they do around the crosshair. Returns nil when it cannot.
+local function spread_adjusted(args, hit_position)
+    local origin = args.ForcedOrigin
+    if typeof(origin) ~= "Vector3" or typeof(args.AimPosition) ~= "Vector3" or args.AimLockPart or args.Hit then return nil end
+    local real = real_aim_direction(origin)
+    local spread = args.AimPosition - origin
+    local to_target = hit_position - origin
+    if not real or spread.Magnitude < 0.001 or to_target.Magnitude < 0.001 then return nil end
+
+    -- the spread offset, measured in a frame whose forward is the cursor direction, is re-applied in a frame whose forward is the target
+    -- direction (a rigid rotation, so the spread angle is preserved exactly)
+    local real_frame = CFrame.lookAt(Vector3.zero, real)
+    local target_frame = CFrame.lookAt(Vector3.zero, to_target.Unit)
+    local direction = target_frame:VectorToWorldSpace(real_frame:VectorToObjectSpace(spread.Unit))
+    local copy = table.clone(args)
+    copy.AimPosition = origin + direction * math.max(to_target.Magnitude, args.Range or 0)
+    return copy
+end
+
+-- Result of a redirected pellet: the exact point when No Spread is on, otherwise the game's trace with the spread kept.
+local function redirected_result(args, part)
+    local hit_position = part.Position
+    if not Toggles.NoSpread.Value then
+        local copy = spread_adjusted(args, hit_position)
+        if copy then
+            local ok, a, b, c = pcall(Hook.Original, copy)
+            if ok then return true, a, b, c end
+        end
+    end
+    return true, hit_position, part, Vector3.new(0, 1, 0)
+end
+
+local function trace_override(args)
+    if args.Shooter ~= LocalPlayer.Character then return false end
+
+    if Toggles.SilentEnabled.Value then
+        local roll = Options.SilentHitChance.Value
+        if roll >= 100 or math.random(1, 100) <= roll then
+            local plr, part = select_target()
+            if plr and part and part.Parent then
+                local hit_position = part.Position
+                if Toggles.ShotDebug.Value and typeof(args.ForcedOrigin) == "Vector3" then
+                    pcall(debug_shot, plr, part, (hit_position - args.ForcedOrigin).Magnitude, args.Range or 0, args.ForcedOrigin)
+                end
+                return redirected_result(args, part)
+            end
+        end
+    end
+
+    if Toggles.NoSpread.Value and typeof(args.ForcedOrigin) == "Vector3" and not args.AimLockPart and not args.Hit then
+        local direction = real_aim_direction(args.ForcedOrigin)
+        if direction then
+            local copy = table.clone(args)
+            copy.AimPosition = args.ForcedOrigin + direction * (args.Range or 200)
+            return true, Hook.Original(copy)
+        end
+    end
+    return false
+end
+
+if GunHandler and type(GunHandler.Trace) == "function" then
+    Hook.Original = GunHandler.Trace
+    Hook.Wrapper = function(args, ...)
+        if type(args) == "table" then
+            local ok, handled, a, b, c = pcall(trace_override, args)
+            if ok and handled then return a, b, c end
+            if not ok and not Hook.Warned then
+                Hook.Warned = true
+                warn("[Z Hood] trace override error (falling back to the game's own trace): " .. tostring(handled))
+            end
+        end
+        return Hook.Original(args, ...)
+    end
+    GunHandler.Trace = Hook.Wrapper
+    Hook.Installed = true
+end
+
+------------------------------------------------------------
+-- SILENT AIM · FOV circle, highlight, HUD (rendered every frame)
+------------------------------------------------------------
+local Visuals = { Drawings = {}, FovCircle = nil, FovFill = nil, Highlight = nil }
+
+local function new_drawing(class, props, bucket)
+    local d = Drawing.new(class)
+    for key, value in pairs(props) do d[key] = value end
+    bucket = bucket or Visuals.Drawings
+    bucket[#bucket + 1] = d
+    return d
+end
+
+local function remove_drawings(bucket)
+    for _, d in ipairs(bucket) do pcall(function() d:Remove() end) end
+end
+
+Visuals.FovCircle = new_drawing("Circle", { Visible = false, NumSides = 72, Filled = false, ZIndex = 5 })
+Visuals.FovFill = new_drawing("Circle", { Visible = false, NumSides = 72, Filled = true, ZIndex = 4 })
+Visuals.SnapLine = new_drawing("Line", { Visible = false, ZIndex = 6 })
+Visuals.Dot = new_drawing("Circle", { Visible = false, NumSides = 24, Filled = true, ZIndex = 7 })
+
+Visuals.Highlight = Instance.new("Highlight")
+Visuals.Highlight.Name = "ZH_" .. tostring(math.random(100000, 999999))
+Visuals.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+Visuals.Highlight.Enabled = false
+Visuals.Highlight.Parent = gui_parent()
+
+local function update_silent_visuals()
+    local cam = camera()
+    local enabled = Toggles.SilentEnabled.Value
+    local mouse = UserInputService:GetMouseLocation()
+
+    local show_fov = enabled and not Toggles.SilentSelectMode.Value and Toggles.FovShow.Value
+    Visuals.FovCircle.Visible = show_fov
+    Visuals.FovFill.Visible = show_fov and Toggles.FovFilled.Value
+    if show_fov then
+        local color = Options.FovColor.Value
+        Visuals.FovCircle.Position = mouse
+        Visuals.FovCircle.Radius = Options.FovRadius.Value
+        Visuals.FovCircle.Color = color
+        Visuals.FovCircle.Thickness = Options.FovThickness.Value
+        Visuals.FovCircle.Transparency = Options.FovTransparency.Value
+        Visuals.FovFill.Position = mouse
+        Visuals.FovFill.Radius = Options.FovRadius.Value
+        Visuals.FovFill.Color = color
+        Visuals.FovFill.Transparency = Options.FovFillOpacity.Value
+    end
+
+    if Silent.Locked and Toggles.SilentAutoClear.Value then
+        local locked_char = Silent.Locked.Character
+        local locked_hum = get_humanoid(locked_char)
+        if not locked_char or not locked_hum or locked_hum.Health <= 0 or is_knocked(locked_char) then set_locked(nil) end
+    end
+
+    local plr, part = nil, nil
+    if enabled and cam then plr, part = select_target() end
+    Silent.Player, Silent.Part = plr, part
+
+    -- snapline + dot: on the current target, or (selected mode) on the locked player even while it cannot be hit
+    local indicator_part, indicator_valid = part, part ~= nil
+    if enabled and not part and Toggles.SilentSelectMode.Value and Silent.Locked and Silent.Locked.Character then
+        indicator_part = first_part(Silent.Locked.Character, aim_part_names()) or first_part(Silent.Locked.Character, GAME.AimParts)
+        indicator_valid = false
+    end
+    local screen_point
+    if enabled and indicator_part and cam then
+        local point = cam:WorldToViewportPoint(indicator_part.Position)
+        if point.Z > 0 then screen_point = Vector2.new(point.X, point.Y) end
+    end
+    local grey = Color3.fromRGB(140, 140, 140)
+    Visuals.SnapLine.Visible = screen_point ~= nil and Toggles.TargetSnapline.Value
+    if Visuals.SnapLine.Visible then
+        local view = cam.ViewportSize
+        local origin = Options.TargetSnaplineOrigin.Value
+        Visuals.SnapLine.From = origin == "Mouse" and mouse or (origin == "Bottom" and Vector2.new(view.X / 2, view.Y) or Vector2.new(view.X / 2, view.Y / 2))
+        Visuals.SnapLine.To = screen_point
+        Visuals.SnapLine.Color = indicator_valid and Options.TargetSnaplineColor.Value or grey
+        Visuals.SnapLine.Thickness = Options.TargetSnaplineThickness.Value
+    end
+    Visuals.Dot.Visible = screen_point ~= nil and Toggles.TargetDot.Value
+    if Visuals.Dot.Visible then
+        Visuals.Dot.Position = screen_point
+        Visuals.Dot.Radius = Options.TargetDotSize.Value
+        Visuals.Dot.Color = indicator_valid and Options.TargetDotColor.Value or grey
+    end
+
+    local char = plr and plr.Character
+    local highlight = Visuals.Highlight
+    if char and Toggles.TargetHighlight.Value then
+        highlight.Adornee = char
+        highlight.FillColor = Options.TargetFill.Value
+        highlight.OutlineColor = Options.TargetOutline.Value
+        highlight.FillTransparency = Options.TargetFillTransparency.Value
+        highlight.OutlineTransparency = Options.TargetOutlineTransparency.Value
+        highlight.Enabled = true
+    else
+        highlight.Enabled = false
+        highlight.Adornee = nil
+    end
+end
+
+------------------------------------------------------------
+-- GUN MODS · UI
+------------------------------------------------------------
+local RapidBox = Tabs.Gun:AddLeftGroupbox("Rapid Fire")
+RapidBox:AddToggle("RapidFire", {
+    Text = "Rapid Fire",
+    Default = false,
+    Tooltip = "Lowers the gun's client-side cooldown. The server may still enforce its own.",
+}):AddKeyPicker("RapidKey", {
+    Default = "None", Mode = "Toggle", Text = "Rapid Fire", SyncToggleState = true, NoUI = false,
+})
+RapidBox:AddSlider("RapidDelay", {
+    Text = "Fire Delay",
+    Default = 60, Min = 10, Max = 300, Rounding = 0, Suffix = " ms",
+    Tooltip = "UNCALIBRATED. Stock guns: Revolver 115 ms, Double-Barrel 177 ms.",
+})
+RapidBox:AddToggle("RapidHold", {
+    Text = "Hold To Auto Fire",
+    Default = true,
+    Tooltip = "Keeps firing while the left mouse button is held (menu closed).",
+})
+
+local SpreadBox = Tabs.Gun:AddRightGroupbox("Accuracy")
+SpreadBox:AddToggle("NoSpread", {
+    Text = "No Spread (shotguns)",
+    Default = false,
+    Tooltip = "All pellets go to the exact cursor point. Silent Aim already lands every pellet on the target.",
+})
+
+local WallBox = Tabs.Gun:AddRightGroupbox("Wallbang")
+WallBox:AddToggle("Wallbang", {
+    Text = "Wallbang",
+    Default = false,
+    Tooltip = "Silent Aim also picks targets behind walls (reachable targets are still preferred).\nThe game only counts a part as a wall when it is solid (CanCollide and not transparent); the server rejects those.",
+}):AddKeyPicker("WallbangKey", {
+    Default = "None", Mode = "Toggle", Text = "Wallbang", SyncToggleState = true, NoUI = false,
+})
+WallBox:AddToggle("ShotDebug", { Text = "Shot Debug (console)", Default = false,
+    Tooltip = "Prints, 0.8 s after each burst, whether the target lost health plus the distance and the wall (with its properties) in between." })
+
+------------------------------------------------------------
+-- GUN MODS · Rapid Fire logic
+------------------------------------------------------------
+local Rapid = { Records = {}, Conns = {}, Attempts = 0, Accepted = 0 }
+local get_upvalues = (debug and debug.getupvalues) or getupvalues
+local set_upvalue = (debug and debug.setupvalue) or setupvalue
+
+local function rapid_delay() return Options.RapidDelay.Value / 1000 end
+
+-- Finds the Activated handler(s) of a gun. Handler upvalue order (read from GunClient): ..., u3 (last shot tick), cooldown copy,
+-- GunHandler table, u31 (unconfirmed-shot counter), Ammo, ... so the cooldown slot is located by the GunHandler table that follows
+-- it, not by its value. That keeps working when the slot already holds a patched value or the gun script was re-bound.
+local function scan_gun(tool)
+    local cooldown = tool:FindFirstChild(GAME.CooldownValue)
+    if not (cooldown and getconnections and get_upvalues and set_upvalue) then return nil end
+    local found = {}
+    for _, connection in ipairs(getconnections(tool.Activated)) do
+        local fn = connection.Function
+        if type(fn) == "function" and islclosure and islclosure(fn) and not (isexecutorclosure and isexecutorclosure(fn)) then
+            local ok, ups = pcall(get_upvalues, fn)
+            if ok and type(ups) == "table" then
+                for index, value in pairs(ups) do
+                    if type(value) == "table" and rawget(value, "Trace") ~= nil then
+                        local slot = index - 1
+                        local held = ups[slot]
+                        if type(held) == "number" and held > 0 and held < 5 then
+                            found[#found + 1] = {
+                                fn = fn, slot = slot, original = cooldown.Value,
+                                counter_slot = type(ups[index + 1]) == "number" and index + 1 or nil,
+                            }
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if #found == 0 then return nil end
+    return found
+end
+
+-- Re-reads the gun's handlers and keeps Rapid.Records in step with them (the game can re-bind a gun's script).
+local function refresh_gun(tool)
+    local fresh = scan_gun(tool)
+    if not fresh then return false end
+    local old = Rapid.Records[tool]
+    local changed = old == nil or #old ~= #fresh
+    if not changed then
+        for i, record in ipairs(fresh) do
+            if old[i].fn ~= record.fn then changed = true break end
+        end
+    end
+    if changed then Rapid.Records[tool] = fresh end
+    return true, changed
+end
+
+-- The gun script counts every shot it sends and refuses to fire once that count reaches the Ammo value, until the server confirms
+-- the shots (Ammo drops) or 0.35 s + ping pass. At rapid-fire rates the server confirms fewer shots than we send, so the count
+-- filled up and the gun stopped after the first burst. Clearing it keeps the gun firing; the real Ammo value still gates it.
+local function reset_shot_counter(tool)
+    local records = Rapid.Records[tool]
+    local ammo = tool:FindFirstChild(GAME.AmmoValue)
+    if not (records and ammo and ammo.Value >= 1) then return end
+    for _, record in ipairs(records) do
+        if record.counter_slot then pcall(set_upvalue, record.fn, record.counter_slot, 0) end
+    end
+end
+
+local function apply_rapid()
+    local enabled = Toggles.RapidFire.Value
+    for tool, records in pairs(Rapid.Records) do
+        if tool.Parent then
+            for _, record in ipairs(records) do
+                pcall(set_upvalue, record.fn, record.slot, enabled and rapid_delay() or record.original)
+            end
+        else
+            Rapid.Records[tool] = nil
+        end
+    end
+end
+
+-- Shot Debug telemetry: Ammo is replicated from the server, so every drop is a shot the server accepted.
+local function watch_ammo(tool)
+    local ammo = tool:FindFirstChild(GAME.AmmoValue)
+    if not (ammo and ammo:IsA("IntValue")) then return end
+    local last = ammo.Value
+    Rapid.Conns[#Rapid.Conns + 1] = ammo.Changed:Connect(function(value)
+        if value < last then Rapid.Accepted = Rapid.Accepted + (last - value) end
+        last = value
+    end)
+end
+
+local function watch_tool(tool)
+    if not tool:IsA("Tool") then return end
+    watch_ammo(tool)
+    task.spawn(function()
+        for _ = 1, 24 do
+            if Library.Unloaded or not tool.Parent then return end
+            if refresh_gun(tool) then
+                apply_rapid()
+                return
+            end
+            task.wait(0.25)
+        end
+    end)
+end
+
+local function watch_container(container)
+    for _, child in ipairs(container:GetChildren()) do watch_tool(child) end
+    Rapid.Conns[#Rapid.Conns + 1] = container.ChildAdded:Connect(watch_tool)
+end
+
+local function watch_character(char)
+    watch_container(char)
+end
+
+watch_container(LocalPlayer:WaitForChild("Backpack"))
+if LocalPlayer.Character then watch_character(LocalPlayer.Character) end
+Rapid.Conns[#Rapid.Conns + 1] = LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    watch_container(LocalPlayer:WaitForChild("Backpack"))
+    watch_character(char)
+end)
+
+Toggles.RapidFire:OnChanged(apply_rapid)
+Options.RapidDelay:OnChanged(apply_rapid)
+
+-- Watchdog: once a second, re-check every gun so a re-bound handler gets patched again instead of silently staying stock.
+task.spawn(function()
+    while not Library.Unloaded do
+        task.wait(1)
+        pcall(function()
+            for _, container in ipairs({ LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }) do
+                if container then
+                    for _, tool in ipairs(container:GetChildren()) do
+                        if tool:IsA("Tool") then
+                            local ok, changed = refresh_gun(tool)
+                            if ok and changed then
+                                apply_rapid()
+                                if Toggles.ShotDebug.Value then print("[Z Hood] RAPID re-patched " .. tool.Name) end
+                            end
+                        end
+                    end
+                end
+            end
+            if Toggles.RapidFire.Value then apply_rapid() end
+        end)
+    end
+end)
+
+task.spawn(function()
+    while not Library.Unloaded do
+        task.wait(1)
+        if Rapid.Attempts > 0 or Rapid.Accepted > 0 then
+            if Toggles.ShotDebug.Value then
+                print(string.format("[Z Hood] RAPID last second: auto-fire attempts=%d, server-accepted ammo used=%d (delay %d ms)",
+                    Rapid.Attempts, Rapid.Accepted, Options.RapidDelay.Value))
+            end
+            Rapid.Attempts, Rapid.Accepted = 0, 0
+        end
+    end
+end)
+
+-- Tool.Activated only fires once per click, so holding the button needs an explicit re-activation.
+-- Left mouse state comes from input events: a press counts only when no GUI consumed it (gameProcessed == false).
+Rapid.MouseDown = false
+Rapid.Ticks = 0
+
+local function hold_blockers()
+    local blockers = {}
+    if not Toggles.RapidFire.Value then blockers[#blockers + 1] = "RapidFire off" end
+    if not Toggles.RapidHold.Value then blockers[#blockers + 1] = "Hold off" end
+    local box = UserInputService:GetFocusedTextBox()
+    if box then blockers[#blockers + 1] = "textbox focused: " .. box:GetFullName() end
+    if not equipped_gun() then blockers[#blockers + 1] = "no gun equipped" end
+    return blockers
+end
+
+Library:GiveSignal(UserInputService.InputBegan:Connect(function(input, processed)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    -- clicks consumed by a GUI (the menu, game buttons) never arm the auto-fire; clicks on the world do, even with the menu open
+    Rapid.MouseDown = not processed
+    if Toggles.ShotDebug.Value then
+        local blockers = hold_blockers()
+        print(string.format("[Z Hood] RAPID mouse down (gameProcessed=%s, loop ticks=%d): %s", tostring(processed), Rapid.Ticks,
+            #blockers == 0 and "auto-fire will run" or ("BLOCKED by " .. table.concat(blockers, ", "))))
+    end
+end))
+Library:GiveSignal(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then Rapid.MouseDown = false end
+end))
+Library:GiveSignal(UserInputService.WindowFocusReleased:Connect(function() Rapid.MouseDown = false end))
+
+task.spawn(function()
+    while not Library.Unloaded do
+        local ok, pause = pcall(function()
+            Rapid.Ticks = Rapid.Ticks + 1
+            local holding = Toggles.RapidFire.Value and Toggles.RapidHold.Value and Rapid.MouseDown
+                and UserInputService:GetFocusedTextBox() == nil
+            local gun = holding and equipped_gun()
+            if not gun then return 0.03 end
+            Rapid.Attempts = Rapid.Attempts + 1
+            reset_shot_counter(gun)
+            local activated = pcall(function() gun:Activate() end)
+            if not activated and firesignal then pcall(firesignal, gun.Activated) end
+            return math.max(rapid_delay(), 0.01)
+        end)
+        task.wait(ok and pause or 0.05) -- an error in one iteration must never end the loop
+    end
+end)
+
+------------------------------------------------------------
+-- VISUALS · UI
+------------------------------------------------------------
+local EspBox = Tabs.Visuals:AddLeftGroupbox("ESP")
+EspBox:AddToggle("EspEnabled", { Text = "Enable ESP", Default = false })
+    :AddKeyPicker("EspKey", { Default = "None", Mode = "Toggle", Text = "ESP", SyncToggleState = true, NoUI = false })
+EspBox:AddSlider("EspMaxDist", { Text = "Max Distance", Default = 1500, Min = 100, Max = 5000, Rounding = 0, Suffix = " studs" })
+EspBox:AddToggle("EspBox", { Text = "Box", Default = true })
+    :AddColorPicker("EspBoxColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Box Color" })
+EspBox:AddDropdown("EspBoxStyle", { Text = "Box Style", Values = { "Full", "Corner" }, Default = "Full", Multi = false })
+EspBox:AddToggle("EspBoxFill", { Text = "Box Fill", Default = false })
+    :AddColorPicker("EspBoxFillColor", { Default = Color3.fromRGB(255, 79, 163), Title = "Fill Color" })
+EspBox:AddToggle("EspName", { Text = "Name", Default = true })
+    :AddColorPicker("EspNameColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Name Color" })
+EspBox:AddToggle("EspDisplayName", { Text = "Use Display Name", Default = true })
+EspBox:AddToggle("EspHealth", { Text = "Health Bar", Default = true })
+EspBox:AddToggle("EspHealthText", { Text = "Health Text", Default = true })
+EspBox:AddToggle("EspDistance", { Text = "Distance", Default = true })
+    :AddColorPicker("EspDistanceColor", { Default = Color3.fromRGB(200, 200, 200), Title = "Distance Color" })
+EspBox:AddSlider("EspTextSize", { Text = "Text Size", Default = 13, Min = 9, Max = 24, Rounding = 0 })
+
+local EspBox2 = Tabs.Visuals:AddRightGroupbox("ESP · Extras")
+EspBox2:AddToggle("EspTracer", { Text = "Tracers", Default = false })
+    :AddColorPicker("EspTracerColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Tracer Color" })
+EspBox2:AddDropdown("EspTracerOrigin", { Text = "Tracer Origin", Values = { "Bottom", "Center", "Mouse" }, Default = "Bottom", Multi = false })
+EspBox2:AddToggle("EspSkeleton", { Text = "Skeleton", Default = false })
+    :AddColorPicker("EspSkeletonColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Skeleton Color" })
+EspBox2:AddToggle("EspChams", { Text = "Chams (highlight)", Default = false })
+    :AddColorPicker("EspChamsFill", { Default = Color3.fromRGB(255, 79, 163), Title = "Chams Fill" })
+    :AddColorPicker("EspChamsOutline", { Default = Color3.fromRGB(255, 255, 255), Title = "Chams Outline" })
+EspBox2:AddSlider("EspChamsTransparency", { Text = "Chams Transparency", Default = 0.5, Min = 0, Max = 1, Rounding = 2 })
+
+EspBox2:AddDivider()
+EspBox2:AddLabel("Checks")
+EspBox2:AddToggle("EspHideDead", { Text = "Hide Dead / Knocked", Default = false })
+EspBox2:AddToggle("EspHideCrew", { Text = "Hide Crewmates", Default = false })
+EspBox2:AddToggle("EspVisCheck", { Text = "Visible Check (color)", Default = true,
+    Tooltip = "Uses the Hidden color below when a wall blocks the line of sight." })
+    :AddColorPicker("EspHiddenColor", { Default = Color3.fromRGB(255, 70, 70), Title = "Hidden Color" })
+EspBox2:AddToggle("EspTargetColor", { Text = "Silent Target Color", Default = true })
+    :AddColorPicker("EspTargetColorValue", { Default = Color3.fromRGB(255, 60, 90), Title = "Target Color" })
+EspBox2:AddToggle("EspCrewColor", { Text = "Crewmate Color", Default = true })
+    :AddColorPicker("EspCrewColorValue", { Default = Color3.fromRGB(80, 255, 120), Title = "Crew Color" })
+
+------------------------------------------------------------
+-- VISUALS · ESP logic
+------------------------------------------------------------
+local R15_BONES = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6_BONES = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+
+local Esp = { Objects = {}, Visible = {} }
+
+local function make_esp(plr)
+    local bucket = {}
+    local function nd(class, props) return new_drawing(class, props, bucket) end
+    local o = { Skeleton = {}, Corners = {}, Bucket = bucket }
+    o.Fill = nd("Square", { Visible = false, Filled = true, ZIndex = 1 })
+    o.Outline = nd("Square", { Visible = false, Filled = false, Thickness = 3, Color = Color3.new(0, 0, 0), ZIndex = 2 })
+    o.Box = nd("Square", { Visible = false, Filled = false, Thickness = 1, ZIndex = 3 })
+    for i = 1, 8 do o.Corners[i] = nd("Line", { Visible = false, Thickness = 1.5, ZIndex = 3 }) end
+    o.Name = nd("Text", { Visible = false, Center = true, Outline = true, Font = 2, ZIndex = 4 })
+    o.Info = nd("Text", { Visible = false, Center = true, Outline = true, Font = 2, ZIndex = 4 })
+    o.HealthText = nd("Text", { Visible = false, Center = false, Outline = true, Font = 2, ZIndex = 4 })
+    o.HealthBack = nd("Square", { Visible = false, Filled = true, Color = Color3.new(0, 0, 0), Transparency = 0.6, ZIndex = 2 })
+    o.HealthBar = nd("Square", { Visible = false, Filled = true, ZIndex = 3 })
+    o.Tracer = nd("Line", { Visible = false, Thickness = 1, ZIndex = 1 })
+    for i = 1, 14 do o.Skeleton[i] = nd("Line", { Visible = false, Thickness = 1, ZIndex = 2 }) end
+    Esp.Objects[plr] = o
+    return o
+end
+
+local function hide_esp(o)
+    o.Fill.Visible, o.Outline.Visible, o.Box.Visible = false, false, false
+    for _, line in ipairs(o.Corners) do line.Visible = false end
+    o.Name.Visible, o.Info.Visible, o.HealthText.Visible = false, false, false
+    o.HealthBack.Visible, o.HealthBar.Visible, o.Tracer.Visible = false, false, false
+    for _, line in ipairs(o.Skeleton) do line.Visible = false end
+    if o.Chams then o.Chams.Enabled = false end
+end
+
+local function destroy_esp(plr)
+    local o = Esp.Objects[plr]
+    if not o then return end
+    Esp.Objects[plr] = nil
+    Esp.Visible[plr] = nil
+    if o.Chams then pcall(function() o.Chams:Destroy() end) end
+    hide_esp(o)
+    remove_drawings(o.Bucket)
+end
+
+local function health_color(fraction)
+    return Color3.fromRGB(255 * (1 - fraction), 255 * fraction, 40)
+end
+
+local function update_esp_player(plr, o, cam, mouse, now, chams_budget)
+    local char = plr.Character
+    local hum = get_humanoid(char)
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (char and hum and root) then hide_esp(o) return chams_budget end
+
+    local knocked = is_knocked(char)
+    if hum.Health <= 0 or (Toggles.EspHideDead.Value and knocked) then hide_esp(o) return chams_budget end
+    local crew = is_crewmate(plr)
+    if crew and Toggles.EspHideCrew.Value then hide_esp(o) return chams_budget end
+
+    local cam_pos = cam.CFrame.Position
+    local distance = (root.Position - cam_pos).Magnitude
+    if distance > Options.EspMaxDist.Value then hide_esp(o) return chams_budget end
+
+    local head = char:FindFirstChild("Head")
+    local top_world = (head and head.Position or root.Position + Vector3.new(0, 2, 0)) + Vector3.new(0, (head and head.Size.Y / 2 or 0.5) + 0.15, 0)
+    local bottom_world = root.Position - Vector3.new(0, 3.2, 0)
+    local top, top_on = cam:WorldToViewportPoint(top_world)
+    local bottom, bottom_on = cam:WorldToViewportPoint(bottom_world)
+    if top.Z <= 0 or bottom.Z <= 0 then hide_esp(o) return chams_budget end
+
+    -- visibility, refreshed at ~8 Hz per player
+    local state = Esp.Visible[plr]
+    if not state or now - state.t > 0.12 then
+        state = { t = now, v = (not Toggles.EspVisCheck.Value) or camera_can_see(char, root.Position) }
+        Esp.Visible[plr] = state
+    end
+
+    local color = Options.EspBoxColor.Value
+    if Toggles.EspVisCheck.Value and not state.v then color = Options.EspHiddenColor.Value end
+    if crew and Toggles.EspCrewColor.Value then color = Options.EspCrewColorValue.Value end
+    if knocked then color = Color3.fromRGB(150, 150, 150) end
+    if Silent.Player == plr and Toggles.EspTargetColor.Value then color = Options.EspTargetColorValue.Value end
+
+    local height = math.abs(bottom.Y - top.Y)
+    local width = height * 0.58
+    local center_x = (top.X + bottom.X) / 2
+    local x, y = center_x - width / 2, math.min(top.Y, bottom.Y)
+    local box_pos, box_size = Vector2.new(x, y), Vector2.new(width, height)
+    local text_size = Options.EspTextSize.Value
+
+    local box_on = Toggles.EspBox.Value
+    local corner = Options.EspBoxStyle.Value == "Corner"
+    o.Outline.Visible = box_on and not corner
+    o.Box.Visible = box_on and not corner
+    if box_on and not corner then
+        o.Outline.Position, o.Outline.Size = box_pos, box_size
+        o.Box.Position, o.Box.Size, o.Box.Color = box_pos, box_size, color
+    end
+    for _, line in ipairs(o.Corners) do line.Visible = false end
+    if box_on and corner then
+        local len = math.max(4, math.min(width, height) * 0.28)
+        local x2, y2 = x + width, y + height
+        local segments = {
+            { Vector2.new(x, y), Vector2.new(x + len, y) }, { Vector2.new(x, y), Vector2.new(x, y + len) },
+            { Vector2.new(x2, y), Vector2.new(x2 - len, y) }, { Vector2.new(x2, y), Vector2.new(x2, y + len) },
+            { Vector2.new(x, y2), Vector2.new(x + len, y2) }, { Vector2.new(x, y2), Vector2.new(x, y2 - len) },
+            { Vector2.new(x2, y2), Vector2.new(x2 - len, y2) }, { Vector2.new(x2, y2), Vector2.new(x2, y2 - len) },
+        }
+        for i, segment in ipairs(segments) do
+            local line = o.Corners[i]
+            line.From, line.To, line.Color, line.Visible = segment[1], segment[2], color, true
+        end
+    end
+    o.Fill.Visible = Toggles.EspBoxFill.Value
+    if o.Fill.Visible then
+        o.Fill.Position, o.Fill.Size = box_pos, box_size
+        o.Fill.Color, o.Fill.Transparency = Options.EspBoxFillColor.Value, 0.2
+    end
+
+    -- name
+    o.Name.Visible = Toggles.EspName.Value
+    if o.Name.Visible then
+        o.Name.Text = Toggles.EspDisplayName.Value and plr.DisplayName or plr.Name
+        o.Name.Size, o.Name.Color = text_size, Options.EspNameColor.Value
+        o.Name.Position = Vector2.new(center_x, y - text_size - 3)
+    end
+
+    -- bottom stack: distance
+    local stack_y = y + height + 2
+    o.Info.Visible = Toggles.EspDistance.Value
+    if o.Info.Visible then
+        o.Info.Text = string.format("%d studs", math.floor(distance + 0.5))
+        o.Info.Size, o.Info.Color = text_size, Options.EspDistanceColor.Value
+        o.Info.Position = Vector2.new(center_x, stack_y)
+        stack_y = stack_y + text_size + 1
+    end
+
+    -- health bar on the left
+    local fraction = hum.MaxHealth > 0 and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 0
+    o.HealthBack.Visible = Toggles.EspHealth.Value
+    o.HealthBar.Visible = Toggles.EspHealth.Value
+    if Toggles.EspHealth.Value then
+        o.HealthBack.Position = Vector2.new(x - 6, y - 1)
+        o.HealthBack.Size = Vector2.new(4, height + 2)
+        o.HealthBar.Position = Vector2.new(x - 5, y + height * (1 - fraction))
+        o.HealthBar.Size = Vector2.new(2, height * fraction)
+        o.HealthBar.Color = health_color(fraction)
+    end
+    o.HealthText.Visible = Toggles.EspHealthText.Value
+    if o.HealthText.Visible then
+        o.HealthText.Text = tostring(math.floor(hum.Health + 0.5))
+        o.HealthText.Size = math.max(9, text_size - 2)
+        o.HealthText.Color = health_color(fraction)
+        o.HealthText.Position = Vector2.new(x - 8 - text_size * 1.6, y + height * (1 - fraction) - text_size / 2)
+    end
+
+    -- tracer
+    o.Tracer.Visible = Toggles.EspTracer.Value
+    if o.Tracer.Visible then
+        local view = cam.ViewportSize
+        local origin = Options.EspTracerOrigin.Value
+        o.Tracer.From = origin == "Mouse" and mouse or (origin == "Center" and Vector2.new(view.X / 2, view.Y / 2) or Vector2.new(view.X / 2, view.Y))
+        o.Tracer.To = Vector2.new(center_x, y + height)
+        o.Tracer.Color = color
+    end
+
+    -- skeleton
+    local skeleton_on = Toggles.EspSkeleton.Value
+    for _, line in ipairs(o.Skeleton) do line.Visible = false end
+    if skeleton_on then
+        local bones = char:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
+        for i, bone in ipairs(bones) do
+            local a, b = char:FindFirstChild(bone[1]), char:FindFirstChild(bone[2])
+            if a and b then
+                local pa, on_a = cam:WorldToViewportPoint(a.Position)
+                local pb, on_b = cam:WorldToViewportPoint(b.Position)
+                if pa.Z > 0 and pb.Z > 0 then
+                    local line = o.Skeleton[i]
+                    line.From, line.To = Vector2.new(pa.X, pa.Y), Vector2.new(pb.X, pb.Y)
+                    line.Color, line.Visible = Options.EspSkeletonColor.Value, true
+                end
+            end
+        end
+    end
+
+    -- chams (Roblox allows ~31 highlights at once; one is used by the target highlight)
+    if Toggles.EspChams.Value and chams_budget > 0 then
+        if not o.Chams then
+            o.Chams = Instance.new("Highlight")
+            o.Chams.Name = "ZC_" .. tostring(math.random(100000, 999999))
+            o.Chams.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            o.Chams.Parent = gui_parent()
+        end
+        o.Chams.Adornee = char
+        o.Chams.FillColor = Options.EspChamsFill.Value
+        o.Chams.OutlineColor = Options.EspChamsOutline.Value
+        o.Chams.FillTransparency = Options.EspChamsTransparency.Value
+        o.Chams.OutlineTransparency = 0
+        o.Chams.Enabled = true
+        chams_budget = chams_budget - 1
+    elseif o.Chams then
+        o.Chams.Enabled = false
+    end
+    return chams_budget
+end
+
+local function update_esp()
+    local cam = camera()
+    if not cam then return end
+    if not Toggles.EspEnabled.Value then
+        for _, o in pairs(Esp.Objects) do hide_esp(o) end
+        return
+    end
+    local mouse = UserInputService:GetMouseLocation()
+    local now = os.clock()
+    local chams_budget = 24
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local o = Esp.Objects[plr] or make_esp(plr)
+            chams_budget = update_esp_player(plr, o, cam, mouse, now, chams_budget)
+        end
+    end
+end
+
+Library:GiveSignal(Players.PlayerRemoving:Connect(destroy_esp))
+
+------------------------------------------------------------
+-- MOVEMENT
+------------------------------------------------------------
+local SpeedBox = Tabs.Movement:AddLeftGroupbox("Speed")
+SpeedBox:AddToggle("SpeedEnabled", { Text = "Speed", Default = false })
+    :AddKeyPicker("SpeedKey", { Default = "None", Mode = "Toggle", Text = "Speed", SyncToggleState = true, NoUI = false })
+SpeedBox:AddDropdown("SpeedMode", {
+    Text = "Mode", Values = { "Velocity", "CFrame", "WalkSpeed" }, Default = "Velocity", Multi = false,
+    Tooltip = "Velocity: sets your horizontal velocity every physics step (smooth, no teleport steps - default).\nCFrame: moves the root part directly (what the server flagged).\nWalkSpeed: sets Humanoid.WalkSpeed.",
+})
+SpeedBox:AddSlider("SpeedValue", {
+    Text = "Speed", Default = 22, Min = 1, Max = 120, Rounding = 0, Suffix = " studs/s",
+    Tooltip = "UNCALIBRATED. The server measures your movement (AC_MoveExempt attribute exists); raise it slowly until it flags you and stay below that.",
+})
+
+local FlyBox = Tabs.Movement:AddLeftGroupbox("Flight")
+FlyBox:AddToggle("FlyEnabled", { Text = "Flight", Default = false,
+    Tooltip = "WASD moves along the camera direction, Space goes up, Left Shift goes down. Releasing every key hovers in place.\nUNCALIBRATED against the server's movement checks." })
+    :AddKeyPicker("FlyKey", { Default = "None", Mode = "Toggle", Text = "Flight", SyncToggleState = true, NoUI = false })
+FlyBox:AddSlider("FlySpeed", { Text = "Flight Speed", Default = 40, Min = 5, Max = 150, Rounding = 0, Suffix = " studs/s" })
+
+local JumpBox = Tabs.Movement:AddRightGroupbox("Jump")
+JumpBox:AddToggle("InfJump", { Text = "Infinite Jump", Default = false })
+
+local Movement = { OriginalWalkSpeed = nil }
+
+local function key_down(key) return UserInputService:IsKeyDown(key) end
+
+-- Runs on RunService.Stepped, i.e. right before the physics step, so velocity changes are part of normal simulation.
+local function update_movement()
+    local char = LocalPlayer.Character
+    local hum = get_humanoid(char)
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) or hum.Health <= 0 or is_knocked(char) then return end
+
+    if Toggles.FlyEnabled.Value then
+        local cam = camera()
+        if cam and not UserInputService:GetFocusedTextBox() then
+            local look, right = cam.CFrame.LookVector, cam.CFrame.RightVector
+            local move = Vector3.zero
+            if key_down(Enum.KeyCode.W) then move = move + look end
+            if key_down(Enum.KeyCode.S) then move = move - look end
+            if key_down(Enum.KeyCode.D) then move = move + right end
+            if key_down(Enum.KeyCode.A) then move = move - right end
+            if key_down(Enum.KeyCode.Space) then move = move + Vector3.yAxis end
+            if key_down(Enum.KeyCode.LeftShift) then move = move - Vector3.yAxis end
+            root.AssemblyLinearVelocity = move.Magnitude > 0.01 and move.Unit * Options.FlySpeed.Value or Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+        return
+    end
+
+    local active = Toggles.SpeedEnabled.Value
+    local mode = Options.SpeedMode.Value
+    if active and mode == "WalkSpeed" then
+        Movement.OriginalWalkSpeed = Movement.OriginalWalkSpeed or hum.WalkSpeed
+        hum.WalkSpeed = Options.SpeedValue.Value
+    elseif Movement.OriginalWalkSpeed then
+        hum.WalkSpeed = Movement.OriginalWalkSpeed
+        Movement.OriginalWalkSpeed = nil
+    end
+
+    if not active then return end
+    local direction = hum.MoveDirection
+    if direction.Magnitude <= 0.01 then return end
+    if mode == "Velocity" then
+        local current = root.AssemblyLinearVelocity
+        local planar = direction.Unit * Options.SpeedValue.Value
+        root.AssemblyLinearVelocity = Vector3.new(planar.X, current.Y, planar.Z)
+    elseif mode == "CFrame" then
+        local dt = 1 / 60
+        root.CFrame = root.CFrame + direction.Unit * (Options.SpeedValue.Value * dt)
+    end
+end
+
+Library:GiveSignal(UserInputService.JumpRequest:Connect(function()
+    if not Toggles.InfJump.Value then return end
+    local hum = get_humanoid(LocalPlayer.Character)
+    if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+end))
+
+------------------------------------------------------------
+-- RAGE · Hitbox Expander
+-- Resizes other players' hitbox part on YOUR client only (the server keeps the real size), so bullets traced by the game's own
+-- raycast (GunHandler.Trace) hit the enlarged box. Whether the server accepts those hits is UNVERIFIED: use Shot Debug to find out.
+------------------------------------------------------------
+local HbBox = Tabs.Rage:AddLeftGroupbox("Hitbox Expander")
+HbBox:AddToggle("HbEnabled", { Text = "Enable Hitbox Expander", Default = false,
+    Tooltip = "Enlarges the chosen part of every other player on your client only." })
+    :AddKeyPicker("HbKey", { Default = "None", Mode = "Toggle", Text = "Hitbox Expander", SyncToggleState = true, NoUI = false })
+HbBox:AddDropdown("HbPart", { Text = "Part", Values = { "HumanoidRootPart", "Head", "UpperTorso", "Torso" }, Default = "HumanoidRootPart", Multi = false })
+HbBox:AddSlider("HbSize", { Text = "Size", Default = 10, Min = 2, Max = 40, Rounding = 0, Suffix = " studs",
+    Tooltip = "UNCALIBRATED. The server may reject hits that land far from the real body." })
+HbBox:AddSlider("HbMaxDist", { Text = "Max Distance", Default = 300, Min = 30, Max = 1000, Rounding = 0, Suffix = " studs" })
+HbBox:AddToggle("HbHideReal", { Text = "Hide Real Part", Default = true,
+    Tooltip = "Makes the resized part invisible so a stretched Head / Torso does not look odd. The View Hitbox box replaces it." })
+HbBox:AddDivider()
+HbBox:AddLabel("Checks")
+HbBox:AddToggle("HbKnockCheck", { Text = "Skip Knocked / Dead", Default = true })
+HbBox:AddToggle("HbCrewCheck", { Text = "Skip Crewmates", Default = true })
+
+local HbViewBox = Tabs.Rage:AddRightGroupbox("View Hitbox")
+HbViewBox:AddToggle("HbView", { Text = "View Hitbox", Default = true })
+    :AddColorPicker("HbViewColor", { Default = Color3.fromRGB(255, 79, 163), Title = "Box Color" })
+HbViewBox:AddSlider("HbViewTransparency", { Text = "Fill Transparency", Default = 0.7, Min = 0, Max = 1, Rounding = 2 })
+HbViewBox:AddToggle("HbViewOutline", { Text = "Outline", Default = true })
+    :AddColorPicker("HbViewOutlineColor", { Default = Color3.fromRGB(255, 255, 255), Title = "Outline Color" })
+HbViewBox:AddSlider("HbViewThickness", { Text = "Outline Thickness", Default = 0.05, Min = 0.01, Max = 0.3, Rounding = 2 })
+HbViewBox:AddToggle("HbViewTop", { Text = "Always On Top", Default = true })
+HbViewBox:AddToggle("HbViewTarget", { Text = "Highlight Silent Target", Default = true,
+    Tooltip = "The silent-aim target's box uses the Target Highlight fill color." })
+
+local Hb = { Records = {} }
+
+local function hb_release(plr)
+    local rec = Hb.Records[plr]
+    if not rec then return end
+    Hb.Records[plr] = nil
+    if rec.part and rec.part.Parent then
+        pcall(function()
+            rec.part.Size = rec.size
+            rec.part.Transparency = rec.transparency
+            rec.part.CanCollide = rec.collide
+        end)
+    end
+    if rec.adorn then pcall(function() rec.adorn:Destroy() end) end
+    if rec.outline then pcall(function() rec.outline:Destroy() end) end
+end
+
+local function hb_release_all()
+    for plr in pairs(Hb.Records) do hb_release(plr) end
+end
+
+local function hb_wanted(plr, part_name, mine)
+    local char = plr.Character
+    local hum = get_humanoid(char)
+    local part = char and char:FindFirstChild(part_name)
+    if not (part and part:IsA("BasePart") and hum and hum.Health > 0) then return nil end
+    if Toggles.HbKnockCheck.Value and is_knocked(char) then return nil end
+    if Toggles.HbCrewCheck.Value and is_crewmate(plr) then return nil end
+    if mine and (part.Position - mine.Position).Magnitude > Options.HbMaxDist.Value then return nil end
+    return part
+end
+
+local function update_hitboxes()
+    local enabled = Toggles.HbEnabled.Value
+    if not enabled then
+        if next(Hb.Records) ~= nil then hb_release_all() end
+        return
+    end
+    local part_name = Options.HbPart.Value
+    local side = Options.HbSize.Value
+    local target_size = Vector3.new(side, side, side)
+    local mine = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local part = hb_wanted(plr, part_name, mine)
+            local rec = Hb.Records[plr]
+            if rec and rec.part ~= part then hb_release(plr) rec = nil end
+            if part then
+                if not rec then
+                    rec = { part = part, size = part.Size, transparency = part.Transparency, collide = part.CanCollide }
+                    Hb.Records[plr] = rec
+                end
+                if part.Size ~= target_size then part.Size = target_size end
+                if part.CanCollide then part.CanCollide = false end
+                local hidden = Toggles.HbHideReal.Value and 1 or rec.transparency
+                if part.Transparency ~= hidden then part.Transparency = hidden end
+
+                if Toggles.HbView.Value then
+                    if not rec.adorn then
+                        rec.adorn = Instance.new("BoxHandleAdornment")
+                        rec.adorn.Name = "ZB_" .. tostring(math.random(100000, 999999))
+                        rec.adorn.ZIndex = 2
+                        rec.adorn.Parent = gui_parent()
+                    end
+                    local is_target = Toggles.HbViewTarget.Value and Silent.Player == plr
+                    rec.adorn.Adornee = part
+                    rec.adorn.Size = target_size
+                    rec.adorn.Color3 = is_target and Options.TargetFill.Value or Options.HbViewColor.Value
+                    rec.adorn.Transparency = Options.HbViewTransparency.Value
+                    rec.adorn.AlwaysOnTop = Toggles.HbViewTop.Value
+                    rec.adorn.Visible = true
+                    if Toggles.HbViewOutline.Value then
+                        if not rec.outline then
+                            rec.outline = Instance.new("SelectionBox")
+                            rec.outline.Name = "ZO_" .. tostring(math.random(100000, 999999))
+                            rec.outline.SurfaceTransparency = 1
+                            rec.outline.Parent = gui_parent()
+                        end
+                        rec.outline.Adornee = part
+                        rec.outline.Color3 = Options.HbViewOutlineColor.Value
+                        rec.outline.LineThickness = Options.HbViewThickness.Value
+                        rec.outline.Visible = true
+                    elseif rec.outline then
+                        rec.outline.Visible = false
+                    end
+                else
+                    if rec.adorn then rec.adorn.Visible = false end
+                    if rec.outline then rec.outline.Visible = false end
+                end
+            end
+        end
+    end
+    for plr in pairs(Hb.Records) do
+        if plr.Parent ~= Players then hb_release(plr) end
+    end
+end
+
+Library:GiveSignal(Players.PlayerRemoving:Connect(hb_release))
+
+------------------------------------------------------------
+-- EXTRA · Mod Notify
+-- The server writes the Player attribute "AdminPanelAccess" (bool) and it replicates to every client; it is true for the staff
+-- who can open the admin panel (measured: 1 of 20 players, who also had RankEmoji = shield). Group rank is NOT used: that player
+-- is Guest (rank 0) in the game's group. AC_AdonisAdmin was false for everybody and is ignored.
+------------------------------------------------------------
+local ModBox = Tabs.Extra:AddLeftGroupbox("Mod Notify")
+ModBox:AddToggle("ModNotify", { Text = "Mod Notify", Default = true,
+    Tooltip = "Notifies you when a player with admin panel access is in your server (immediately on join, then repeated)." })
+ModBox:AddSlider("ModNotifyInterval", { Text = "Repeat Every", Default = 5, Min = 2, Max = 60, Rounding = 0, Suffix = " s" })
+ModBox:AddToggle("ModNotifyLeave", { Text = "Notify When They Leave", Default = true })
+ModBox:AddDivider()
+ModBox:AddToggle("ModSpectate", { Text = "Notify If A Moderator Spectates Me", Default = true,
+    Tooltip = "Watches the Player attribute AdminSpectatingUserId. UNVERIFIED that the server replicates it: see the Mod Notify comment." })
+ModBox:AddToggle("ModSpectateOthers", { Text = "Also Notify When They Spectate Someone Else", Default = false })
+ModBox:AddToggle("ModAttrLog", { Text = "Log Admin Attribute Changes (console)", Default = false,
+    Tooltip = "Prints every Admin* / Spectat* attribute change on any player, to learn what the server exposes while a mod spectates." })
+local ModStatus = ModBox:AddLabel("Moderators in server: none", true)
+
+local Mods = { Known = {}, LastNotify = 0, LastSpectate = 0, Watched = {} }
+
+-- Spectating: the game's own client (ClientManager) reads LocalPlayer:GetAttribute("AdminSpectatingUserId") to hide the crosshair
+-- while an admin spectates, so that attribute exists on the spectating admin's Player. UNVERIFIED: whether the server sets it (it then
+-- replicates to every client, which is what this relies on) or the admin's own client sets it (then nobody else ever sees it).
+-- Nobody was spectating when this was written, so only "Log Admin Attribute Changes" can settle it the first time it happens.
+local function watch_attributes(plr)
+    if plr == LocalPlayer or Mods.Watched[plr] then return end
+    Mods.Watched[plr] = true
+    Library:GiveSignal(plr.AttributeChanged:Connect(function(name)
+        if not Toggles.ModAttrLog.Value then return end
+        local lower = name:lower()
+        local noise = name == "AdminSessionStartedAt" or name == "AdminFrozen" or (name == "AdminPanelAccess" and plr:GetAttribute(name) ~= true)
+        if lower:find("spect") or (name:sub(1, 5) == "Admin" and not noise) then
+            print(string.format("[Z Hood] ATTR %s.%s = %s", plr.Name, name, tostring(plr:GetAttribute(name))))
+        end
+    end))
+end
+for _, plr in ipairs(Players:GetPlayers()) do watch_attributes(plr) end
+Library:GiveSignal(Players.PlayerAdded:Connect(watch_attributes))
+
+local function spectators(my_id_only)
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local target = tonumber(plr:GetAttribute("AdminSpectatingUserId"))
+            if target and (not my_id_only or target == LocalPlayer.UserId) then list[#list + 1] = { player = plr, target = target } end
+        end
+    end
+    return list
+end
+
+local function current_mods()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr:GetAttribute("AdminPanelAccess") == true then list[#list + 1] = plr end
+    end
+    return list
+end
+
+local function mod_names(list)
+    local names = {}
+    for _, plr in ipairs(list) do names[#names + 1] = string.format("%s (@%s)", plr.DisplayName, plr.Name) end
+    return table.concat(names, ", ")
+end
+
+task.spawn(function()
+    while not Library.Unloaded do
+        pcall(function()
+            local list = current_mods()
+            local now = os.clock()
+            local present = {}
+            local arrived = false
+            for _, plr in ipairs(list) do
+                present[plr] = true
+                if not Mods.Known[plr] then arrived = true end
+            end
+            local left = {}
+            for plr, name in pairs(Mods.Known) do
+                if not present[plr] then left[#left + 1] = name end
+            end
+            Mods.Known = {}
+            for _, plr in ipairs(list) do Mods.Known[plr] = string.format("%s (@%s)", plr.DisplayName, plr.Name) end
+
+            ModStatus:SetText(#list > 0 and ("Moderators in server: " .. mod_names(list)) or "Moderators in server: none")
+
+            if Toggles.ModNotify.Value then
+                if #list > 0 and (arrived or now - Mods.LastNotify >= Options.ModNotifyInterval.Value) then
+                    Mods.LastNotify = now
+                    Library:Notify({
+                        Title = "Moderator in your server",
+                        Description = mod_names(list),
+                        Type = "Warning",
+                        Time = math.max(Options.ModNotifyInterval.Value, 3),
+                    })
+                end
+                if #left > 0 and Toggles.ModNotifyLeave.Value then
+                    Library:Notify({ Title = "Moderator left", Description = table.concat(left, ", "), Type = "Success", Time = 5 })
+                end
+            end
+
+            if Toggles.ModSpectate.Value then
+                local watching = spectators(not Toggles.ModSpectateOthers.Value)
+                if #watching > 0 and now - Mods.LastSpectate >= Options.ModNotifyInterval.Value then
+                    Mods.LastSpectate = now
+                    local lines = {}
+                    for _, entry in ipairs(watching) do
+                        local who = string.format("%s (@%s)", entry.player.DisplayName, entry.player.Name)
+                        if entry.target == LocalPlayer.UserId then
+                            lines[#lines + 1] = who .. " is spectating YOU"
+                        else
+                            local victim = Players:GetPlayerByUserId(entry.target)
+                            lines[#lines + 1] = who .. " is spectating " .. (victim and victim.Name or tostring(entry.target))
+                        end
+                    end
+                    Library:Notify({ Title = "Moderator spectating", Description = table.concat(lines, "\n"), Type = "Error",
+                        Time = math.max(Options.ModNotifyInterval.Value, 3) })
+                end
+            end
+        end)
+        task.wait(1)
+    end
+end)
+
+------------------------------------------------------------
+-- EXTRA · Aim View
+-- Same data the game's admin AimWatch uses: Character.BodyEffects.MousePos (Vector3Value) is replicated for every player and
+-- holds the world point their mouse aims at (measured: it changed within 6 s for 15 of 19 players). The game draws a beam
+-- from the gun Handle to that point (clamped to 2..250 studs); this draws the same beam in screen space with Drawing lines,
+-- so nothing is parented into other players' characters.
+------------------------------------------------------------
+local AimBox = Tabs.Extra:AddRightGroupbox("Aim View")
+AimBox:AddToggle("AimView", { Text = "Aim View", Default = false,
+    Tooltip = "Shows where other players are aiming (a line from their gun to the point under their cursor)." })
+    :AddColorPicker("AimViewColor", { Default = Color3.fromRGB(255, 60, 60), Title = "Beam Color" })
+AimBox:AddDropdown("AimViewPlayers", { Text = "Players", SpecialType = "Player", ExcludeLocalPlayer = true, Multi = true,
+    Searchable = true, Values = {}, Default = {},
+    Tooltip = "Pick who to watch. The list follows the server (joins / leaves)." })
+AimBox:AddToggle("AimViewSelectedOnly", { Text = "Selected Players Only", Default = true,
+    Tooltip = "On: only the players picked above get a beam (none picked = nothing drawn). Off: everyone within range." })
+AimBox:AddSlider("AimViewMaxDist", { Text = "Max Player Distance", Default = 400, Min = 30, Max = 1500, Rounding = 0, Suffix = " studs" })
+AimBox:AddSlider("AimViewLength", { Text = "Max Beam Length", Default = 250, Min = 20, Max = 1000, Rounding = 0, Suffix = " studs" })
+AimBox:AddSlider("AimViewThickness", { Text = "Thickness", Default = 2, Min = 1, Max = 6, Rounding = 0 })
+AimBox:AddToggle("AimViewDot", { Text = "End Dot", Default = true })
+AimBox:AddToggle("AimViewName", { Text = "Name Label", Default = true,
+    Tooltip = "Player name and aim-point distance at the end of the beam." })
+AimBox:AddToggle("AimViewArmed", { Text = "Only When Holding A Gun", Default = true })
+AimBox:AddToggle("AimViewCrew", { Text = "Skip Crewmates", Default = false })
+AimBox:AddToggle("AimViewKnocked", { Text = "Skip Knocked / Dead", Default = true })
+AimBox:AddToggle("AimViewAtMe", { Text = "Highlight Aiming At Me", Default = true,
+    Tooltip = "Beams whose end point is within 12 studs of you turn white." })
+
+local AimView = { Objects = {}, Bucket = {}, Near = 0.1 }
+
+-- Pure helper: clip the segment a -> b (camera-space depth = Z of WorldToViewportPoint) to the near plane.
+-- a and b are { screen = Vector2, depth = number }. Returns Vector2, Vector2 or nil when fully behind the camera.
+local function clip_segment(a, b, near)
+    if a.depth <= near and b.depth <= near then return nil end
+    if a.depth > near and b.depth > near then return a.screen, b.screen end
+    local front, back = a, b
+    if a.depth <= near then front, back = b, a end
+    local fraction = (near - back.depth) / (front.depth - back.depth)
+    local clipped = back.screen:Lerp(front.screen, fraction)
+    if a.depth <= near then return clipped, b.screen end
+    return a.screen, clipped
+end
+
+local function aim_object(plr)
+    local o = AimView.Objects[plr]
+    if not o then
+        o = {
+            line = new_drawing("Line", { Visible = false, ZIndex = 8 }, AimView.Bucket),
+            dot = new_drawing("Circle", { Visible = false, NumSides = 20, Filled = true, ZIndex = 9, Radius = 4 }, AimView.Bucket),
+            label = new_drawing("Text", { Visible = false, ZIndex = 10, Size = 14, Center = true, Outline = true }, AimView.Bucket),
+        }
+        AimView.Objects[plr] = o
+    end
+    return o
+end
+
+local function aim_hide(o)
+    o.line.Visible = false
+    o.dot.Visible = false
+    o.label.Visible = false
+end
+
+local function aim_drop(plr)
+    local o = AimView.Objects[plr]
+    if not o then return end
+    AimView.Objects[plr] = nil
+    pcall(function() o.line:Remove() end)
+    pcall(function() o.dot:Remove() end)
+    pcall(function() o.label:Remove() end)
+end
+
+local function aim_selected(plr)
+    if not Toggles.AimViewSelectedOnly.Value then return true end
+    local picked = Options.AimViewPlayers.Value
+    return type(picked) == "table" and picked[plr] == true
+end
+
+local function held_gun_handle(char)
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") and child:FindFirstChild(GAME.AmmoValue) then
+            local handle = child:FindFirstChild("Handle")
+            if handle and handle:IsA("BasePart") then return handle end
+        end
+    end
+    return nil
+end
+
+local function update_aim_view()
+    if not Toggles.AimView.Value then
+        for _, o in pairs(AimView.Objects) do aim_hide(o) end
+        return
+    end
+    local cam = camera()
+    if not cam then return end
+    local cam_pos = cam.CFrame.Position
+    local mine = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not aim_selected(plr) then
+            local stale = AimView.Objects[plr]
+            if stale then aim_hide(stale) end
+        elseif plr ~= LocalPlayer then
+            local o = aim_object(plr)
+            local char = plr.Character
+            local effects = char and char:FindFirstChild(GAME.BodyEffects)
+            local mouse_pos = effects and effects:FindFirstChild("MousePos")
+            local hum = get_humanoid(char)
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local ok = mouse_pos ~= nil and mouse_pos:IsA("Vector3Value") and hum ~= nil and root ~= nil and hum.Health > 0
+            local origin, target
+            if ok then
+                local handle = held_gun_handle(char)
+                if Toggles.AimViewArmed.Value and not handle then ok = false end
+                if ok and Toggles.AimViewKnocked.Value and is_knocked(char) then ok = false end
+                if ok and Toggles.AimViewCrew.Value and is_crewmate(plr) then ok = false end
+                if ok and (root.Position - cam_pos).Magnitude > Options.AimViewMaxDist.Value then ok = false end
+                if ok then
+                    origin = handle and handle.Position or (char:FindFirstChild("Head") or root).Position
+                    local aim = mouse_pos.Value
+                    local delta = aim - origin
+                    local length = delta.Magnitude
+                    -- reject non-finite or absurd values (unset MousePos, teleporting data)
+                    if length ~= length or length == math.huge or length > 1e6 then
+                        ok = false
+                    else
+                        local shown = math.clamp(length, 2, Options.AimViewLength.Value)
+                        target = origin + (length > 0.01 and delta.Unit or Vector3.new(0, 0, 1)) * shown
+                    end
+                end
+            end
+            if not ok then
+                aim_hide(o)
+            else
+                local pa, pb = cam:WorldToViewportPoint(origin), cam:WorldToViewportPoint(target)
+                local from, to = clip_segment(
+                    { screen = Vector2.new(pa.X, pa.Y), depth = pa.Z },
+                    { screen = Vector2.new(pb.X, pb.Y), depth = pb.Z }, AimView.Near)
+                if not from then
+                    aim_hide(o)
+                else
+                    local at_me = Toggles.AimViewAtMe.Value and mine ~= nil and (mouse_pos.Value - mine.Position).Magnitude <= 12
+                    local color = at_me and Color3.new(1, 1, 1) or Options.AimViewColor.Value
+                    o.line.From, o.line.To = from, to
+                    o.line.Color = color
+                    o.line.Thickness = Options.AimViewThickness.Value
+                    o.line.Visible = true
+                    o.dot.Visible = Toggles.AimViewDot.Value and pb.Z > AimView.Near
+                    if o.dot.Visible then
+                        o.dot.Position = Vector2.new(pb.X, pb.Y)
+                        o.dot.Color = color
+                    end
+                    o.label.Visible = Toggles.AimViewName.Value and pb.Z > AimView.Near
+                    if o.label.Visible then
+                        o.label.Text = string.format("%s  %.0f", plr.DisplayName, (mouse_pos.Value - cam_pos).Magnitude)
+                        o.label.Position = Vector2.new(pb.X, pb.Y - 20)
+                        o.label.Color = color
+                    end
+                end
+            end
+        end
+    end
+    for plr in pairs(AimView.Objects) do
+        if plr.Parent ~= Players then aim_drop(plr) end
+    end
+end
+
+------------------------------------------------------------
+-- GUN MODS · Fast Reload
+-- The game reloads with MainRemoteEvent:FireServer("Reload", <gun Tool>) (ContextActionService "Reload" in PlayerGui.Framework),
+-- after setting the Tool attribute ReloadRequested = os.clock(). The reload itself is timed by the SERVER (BodyEffects.Reload goes
+-- true until the ammo refills); no client value controls it. So this removes the human delay: it reloads the instant the magazine
+-- is at / below the threshold. Shot Debug prints how long the server really took, so a server-side speed-up can be judged.
+------------------------------------------------------------
+local ReloadBox = Tabs.Gun:AddLeftGroupbox("Fast Reload")
+ReloadBox:AddToggle("AutoReload", { Text = "Fast Reload (instant auto reload)", Default = false,
+    Tooltip = "Reloads the equipped gun immediately when the ammo reaches the threshold. The reload duration is set by the server." })
+ReloadBox:AddSlider("ReloadAt", { Text = "Reload When Ammo <=", Default = 0, Min = 0, Max = 6, Rounding = 0,
+    Tooltip = "0 = only when empty. Higher = reloads earlier (a gun with fewer shots than this reloads at once)." })
+
+local Reload = { LastRequest = 0, Flag = false, Since = 0, AmmoAtStart = -1 }
+
+local function main_remote()
+    local remotes = ReplicatedStorage:FindFirstChild("MainRemotes")
+    return remotes and remotes:FindFirstChild("MainRemoteEvent")
+end
+
+local function update_reload()
+    local char = LocalPlayer.Character
+    local effects = char and char:FindFirstChild(GAME.BodyEffects)
+    local flag = effects and effects:FindFirstChild("Reload")
+    local reloading = flag ~= nil and flag.Value == true
+    local gun = equipped_gun()
+    local now = os.clock()
+
+    if reloading and not Reload.Flag then
+        Reload.Since = now
+        Reload.AmmoAtStart = gun and gun.Ammo.Value or -1
+    elseif Reload.Flag and not reloading and Toggles.ShotDebug.Value then
+        print(string.format("[Z Hood] RELOAD finished: the server took %.2f s (ammo %d -> %s)",
+            now - Reload.Since, Reload.AmmoAtStart, gun and tostring(gun.Ammo.Value) or "?"))
+    end
+    Reload.Flag = reloading
+
+    if not (Toggles.AutoReload.Value and gun and char and not reloading) then return end
+    if is_knocked(char) then return end
+    local max = gun:FindFirstChild("MaxAmmo")
+    local ammo = gun:FindFirstChild(GAME.AmmoValue)
+    if not (max and ammo) then return end
+    if ammo.Value <= Options.ReloadAt.Value and ammo.Value < max.Value and now - Reload.LastRequest >= 0.4 then
+        local remote = main_remote()
+        if not remote then return end
+        Reload.LastRequest = now
+        pcall(function() gun:SetAttribute("ReloadRequested", now) end)
+        remote:FireServer("Reload", gun)
+        if Toggles.ShotDebug.Value then
+            print(string.format("[Z Hood] RELOAD requested (ammo %d/%d)", ammo.Value, max.Value))
+        end
+    end
+end
+
+------------------------------------------------------------
+-- EXTRA · Auto Armor
+-- "[Full Armor] - $3639" stands live in Workspace.Ignored.Shop (Model with Head, Price IntValue and a ClickDetector,
+-- MaxActivationDistance = 9). Buying = MainRemoteEvent:FireServer("ShopClick", detector) (what the game's ShopHover script does).
+-- MEASURED: from ~220 studs it does nothing (remote or fireclickdetector); teleported 4 studs away + a Tool held, one ShopClick took
+-- armor 25 -> 200 and cost 3639. UNVERIFIED: the exact distance the server accepts, and whether it needs the Tool.
+-- Every attempt is logged with Shot Debug (distance, armor and money before / after).
+------------------------------------------------------------
+local ArmorBox = Tabs.Extra:AddLeftGroupbox("Auto Armor")
+ArmorBox:AddToggle("AutoArmor", { Text = "Auto Get Armor", Default = false,
+    Tooltip = "Buys at the nearest Full Armor stand when your armor runs low (teleports there and back if enabled below)." })
+ArmorBox:AddSlider("ArmorBelow", { Text = "Buy When Armor <=", Default = 0, Min = 0, Max = 199, Rounding = 0 })
+ArmorBox:AddSlider("ArmorRange", { Text = "Max Distance To Stand", Default = 9, Min = 5, Max = 60, Rounding = 0, Suffix = " studs",
+    Tooltip = "The stand's own click range is 9. Raising it only tests whether the server accepts farther clicks (unverified)." })
+ArmorBox:AddToggle("ArmorTeleport", { Text = "Teleport To Stand And Back", Default = true,
+    Tooltip = "When armor is low and you are out of range: teleports next to the nearest stand, buys, and returns you to where you were." })
+ArmorBox:AddSlider("ArmorTeleportMax", { Text = "Max Teleport Distance", Default = 600, Min = 50, Max = 2000, Rounding = 0, Suffix = " studs" })
+ArmorBox:AddSlider("ArmorRetry", { Text = "Retry Delay", Default = 3, Min = 1, Max = 20, Rounding = 0, Suffix = " s" })
+local ArmorStatus = ArmorBox:AddLabel("Nearest Full Armor stand: ?", true)
+
+local Armor = { Stands = {}, Scanned = 0, LastAttempt = 0, Failures = 0, NextAllowed = 0, Paused = false }
+Toggles.AutoArmor:OnChanged(function()
+    Armor.Failures, Armor.NextAllowed, Armor.Paused = 0, 0, false
+end)
+
+local function armor_stands()
+    local now = os.clock()
+    if now - Armor.Scanned > 5 then
+        Armor.Scanned = now
+        Armor.Stands = {}
+        local ignored = Workspace:FindFirstChild("Ignored")
+        local shop = ignored and ignored:FindFirstChild("Shop")
+        if shop then
+            for _, stand in ipairs(shop:GetChildren()) do
+                if stand.Name:find("Full Armor", 1, true) and stand:FindFirstChildOfClass("ClickDetector") and stand:FindFirstChild("Head") then
+                    Armor.Stands[#Armor.Stands + 1] = stand
+                end
+            end
+        end
+    end
+    return Armor.Stands
+end
+
+local function nearest_stand(root_pos)
+    local best, best_distance
+    for _, stand in ipairs(armor_stands()) do
+        local head = stand:FindFirstChild("Head")
+        if head and head.Parent then
+            local d = (head.Position - root_pos).Magnitude
+            if not best_distance or d < best_distance then best, best_distance = stand, d end
+        end
+    end
+    return best, best_distance
+end
+
+local function my_money()
+    local data = LocalPlayer:FindFirstChild("DataFolder")
+    local money = data and data:FindFirstChild("Currency3") -- assumed to be the cash value (unverified naming)
+    return money and money.Value or nil
+end
+
+task.spawn(function()
+    while not Library.Unloaded do
+        pcall(function()
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local effects = char and char:FindFirstChild(GAME.BodyEffects)
+            local armor_value = effects and effects:FindFirstChild("Armor")
+            if not (root and armor_value) then return end
+
+            local stand, distance = nearest_stand(root.Position)
+            ArmorStatus:SetText(stand and string.format("Nearest Full Armor stand: %.0f studs | armor %d", distance, armor_value.Value)
+                or "No Full Armor stand found")
+
+            if not (Toggles.AutoArmor.Value and stand) then return end
+            if armor_value.Value > Options.ArmorBelow.Value then return end
+            if is_knocked(char) then return end
+            local in_range = distance <= Options.ArmorRange.Value
+            local can_teleport = Toggles.ArmorTeleport.Value and distance <= Options.ArmorTeleportMax.Value
+            if not (in_range or can_teleport) then return end
+            local now = os.clock()
+            if Armor.Paused or now < Armor.NextAllowed then return end
+            if now - Armor.LastAttempt < Options.ArmorRetry.Value then return end
+            Armor.LastAttempt = now
+
+            local price = stand:FindFirstChild("Price")
+            local before_money = my_money()
+            if price and before_money and before_money < price.Value then
+                if Toggles.ShotDebug.Value then print("[Z Hood] ARMOR skipped: not enough money (" .. tostring(before_money) .. " < " .. tostring(price.Value) .. ")") end
+                return
+            end
+
+            -- Teleport next to the stand (3 studs away on the side we come from), remember where we were, and always return.
+            local home = root.CFrame
+            local teleported = false
+            local hum = get_humanoid(char)
+            local before_armor = armor_value.Value
+            local detector = stand:FindFirstChildOfClass("ClickDetector")
+
+            -- The game's own ShopHover script buys with MainRemoteEvent:FireServer("ShopClick", <ClickDetector>) and only while a Tool is
+            -- held (fireclickdetector did NOT buy, even 3 studs away). If nothing is held, hold the first Tool BEFORE teleporting.
+            local equipped
+            if not char:FindFirstChildOfClass("Tool") then
+                equipped = LocalPlayer.Backpack:FindFirstChildOfClass("Tool")
+                if equipped and hum then hum:EquipTool(equipped) task.wait(0.4) end
+            end
+
+            if not in_range then
+                local head = stand:FindFirstChild("Head")
+                if not head then return end
+                local flat = Vector3.new(root.Position.X - head.Position.X, 0, root.Position.Z - head.Position.Z)
+                local side = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.new(head.Position + side * 3 + Vector3.new(0, 1, 0))
+                teleported = true
+                task.wait(0.8) -- let the server see the new position before the click (0.5 s was not always enough)
+            end
+
+            -- up to 3 clicks, stopping as soon as the armor goes up
+            local remote = main_remote()
+            local clicks = 0
+            while remote and clicks < 3 and armor_value.Value <= before_armor do
+                clicks = clicks + 1
+                remote:FireServer("ShopClick", detector)
+                local waited = 0
+                while waited < 0.7 and armor_value.Value <= before_armor do
+                    task.wait(0.1)
+                    waited = waited + 0.1
+                end
+            end
+            local success = armor_value.Value > before_armor
+
+            if equipped then
+                local live_hum = get_humanoid(LocalPlayer.Character)
+                if live_hum then live_hum:UnequipTools() end
+            end
+            if teleported then
+                local live_root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if live_root then
+                    live_root.AssemblyLinearVelocity = Vector3.zero
+                    live_root.CFrame = home
+                end
+            end
+
+            -- Anti-loop: every failed trip doubles the wait (retry delay x 2^failures, up to 2 min); 3 failures in a row pause it for good
+            -- until the toggle is switched off and on again.
+            if success then
+                Armor.Failures = 0
+            else
+                Armor.Failures = Armor.Failures + 1
+                Armor.NextAllowed = os.clock() + math.min(Options.ArmorRetry.Value * 2 ^ Armor.Failures, 120)
+                if Armor.Failures >= 3 then
+                    Armor.Paused = true
+                    Library:Notify({ Title = "Auto Armor paused",
+                        Description = "3 purchase attempts failed in a row. Switch Auto Get Armor off and on to try again.", Type = "Warning", Time = 8 })
+                end
+            end
+            if Toggles.ShotDebug.Value then
+                print(string.format("[Z Hood] ARMOR %s at %.1f studs (%d click(s), failures in a row %d): armor %d -> %d, money %s -> %s",
+                    teleported and "teleport+click+return" or "click", distance, clicks, Armor.Failures,
+                    before_armor, armor_value.Value, tostring(before_money), tostring(my_money())))
+            end
+        end)
+        task.wait(0.4)
+    end
+end)
+
+local run_section
+
+------------------------------------------------------------
+-- AIMBOT
+-- Moves the camera (or the mouse) towards the chosen player's part while the key is active. Independent from Silent Aim.
+-- Smoothness / prediction values are UNCALIBRATED: tune them in game.
+------------------------------------------------------------
+local AimMain = Tabs.Aimbot:AddLeftGroupbox("Aimbot")
+AimMain:AddToggle("AimbotEnabled", { Text = "Enable Aimbot", Default = false })
+    :AddKeyPicker("AimbotKey", { Default = "MB2", Mode = "Hold", Text = "Aimbot", SyncToggleState = false, NoUI = false })
+AimMain:AddDropdown("AimbotMethod", { Text = "Method", Values = { "Camera", "Mouse" }, Default = "Camera", Multi = false,
+    Tooltip = "Camera rotates your camera. Mouse sends relative mouse movement (use it if the game fights camera changes)." })
+AimMain:AddDropdown("AimbotPart", { Text = "Aim Part", Values = { "Head", "Torso", "HumanoidRootPart", "Nearest Part" }, Default = "Head", Multi = false })
+AimMain:AddDropdown("AimbotPriority", { Text = "Priority", Values = { "Closest To Crosshair", "Closest Distance", "Lowest Health" },
+    Default = "Closest To Crosshair", Multi = false })
+AimMain:AddSlider("AimbotSmooth", { Text = "Smoothness", Default = 30, Min = 0, Max = 95, Rounding = 0,
+    Tooltip = "0 = snap instantly. Higher = slower, more human. Frame-rate independent. UNCALIBRATED." })
+AimMain:AddSlider("AimbotPrediction", { Text = "Prediction", Default = 0, Min = 0, Max = 0.5, Rounding = 2, Suffix = " s",
+    Tooltip = "Leads moving targets by their velocity times this many seconds. UNCALIBRATED." })
+AimMain:AddSlider("AimbotDeadzone", { Text = "Deadzone", Default = 1, Min = 0, Max = 30, Rounding = 0, Suffix = " px",
+    Tooltip = "No movement while the aim point is this close to the crosshair (stops jitter)." })
+AimMain:AddToggle("AimbotRequireGun", { Text = "Only With A Gun Equipped", Default = false })
+
+local AimTarget = Tabs.Aimbot:AddRightGroupbox("Targeting")
+AimTarget:AddToggle("AimbotSticky", { Text = "Sticky Aim", Default = true,
+    Tooltip = "Keeps the same target locked while the key is held, even when someone else gets closer to the crosshair." })
+AimTarget:AddToggle("AimbotStickyWall", { Text = "Release Sticky Behind Walls", Default = true })
+AimTarget:AddToggle("AimbotUseFov", { Text = "Use FOV", Default = true })
+AimTarget:AddSlider("AimbotFov", { Text = "FOV Radius", Default = 150, Min = 20, Max = 900, Rounding = 0, Suffix = " px" })
+AimTarget:AddSlider("AimbotMaxDist", { Text = "Max Distance", Default = 500, Min = 30, Max = 2000, Rounding = 0, Suffix = " studs" })
+AimTarget:AddDivider()
+AimTarget:AddToggle("AimbotKnockCheck", { Text = "Skip Knocked / Dead", Default = true })
+AimTarget:AddToggle("AimbotShieldCheck", { Text = "Skip Shielded", Default = false })
+AimTarget:AddToggle("AimbotCrewCheck", { Text = "Skip Crewmates", Default = true })
+AimTarget:AddToggle("AimbotWallCheck", { Text = "Skip Players Behind Walls", Default = true })
+
+local AimVisual = Tabs.Aimbot:AddRightGroupbox("Aimbot Visuals")
+AimVisual:AddToggle("AimbotShowFov", { Text = "Show FOV Circle", Default = true })
+    :AddColorPicker("AimbotFovColor", { Default = Color3.fromRGB(255, 255, 255), Title = "FOV Color" })
+AimVisual:AddSlider("AimbotFovThickness", { Text = "FOV Thickness", Default = 1, Min = 1, Max = 5, Rounding = 0 })
+AimVisual:AddToggle("AimbotTargetDot", { Text = "Target Dot", Default = true })
+    :AddColorPicker("AimbotDotColor", { Default = Color3.fromRGB(255, 79, 163), Title = "Dot Color" })
+AimVisual:AddToggle("AimbotTargetLine", { Text = "Target Line", Default = false })
+    :AddColorPicker("AimbotLineColor", { Default = Color3.fromRGB(255, 79, 163), Title = "Line Color" })
+
+local Aim = { Locked = nil, NextSelect = 0, Candidate = nil, Active = false }
+Aim.FovCircle = new_drawing("Circle", { Visible = false, NumSides = 72, Filled = false, ZIndex = 5 })
+Aim.Dot = new_drawing("Circle", { Visible = false, NumSides = 20, Filled = true, ZIndex = 7, Radius = 4 })
+Aim.Line = new_drawing("Line", { Visible = false, ZIndex = 6, Thickness = 1 })
+
+-- The reference point of the crosshair: screen centre in shift-lock, the mouse otherwise.
+local function aim_reference(cam)
+    if UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+        local size = cam.ViewportSize
+        return Vector2.new(size.X / 2, size.Y / 2)
+    end
+    return UserInputService:GetMouseLocation()
+end
+
+local AIM_NEAREST_PARTS = { "Head", "UpperTorso", "LowerTorso", "Torso", "HumanoidRootPart" }
+
+local function aimbot_part(char, cam, ref)
+    local choice = Options.AimbotPart.Value
+    if choice == "Head" then return char:FindFirstChild("Head") end
+    if choice == "HumanoidRootPart" then return char:FindFirstChild("HumanoidRootPart") end
+    if choice == "Torso" then return first_part(char, { "UpperTorso", "Torso", "HumanoidRootPart" }) end
+    local best, best_dist
+    for _, name in ipairs(AIM_NEAREST_PARTS) do
+        local part = char:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            local point = cam:WorldToViewportPoint(part.Position)
+            local d = (Vector2.new(point.X, point.Y) - ref).Magnitude
+            if point.Z > 0 and (not best_dist or d < best_dist) then best, best_dist = part, d end
+        end
+    end
+    return best
+end
+
+-- Validates one player; returns a candidate table or nil. `use_fov` is false for the sticky lock.
+local function aimbot_candidate(plr, cam, ref, use_fov)
+    if plr == LocalPlayer then return nil end
+    local char = get_character(plr)
+    local hum = get_humanoid(char)
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local mine = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not (char and hum and root and mine) or hum.Health <= 0 then return nil end
+    if Toggles.AimbotKnockCheck.Value and is_knocked(char) then return nil end
+    if Toggles.AimbotShieldCheck.Value and is_shielded(char) then return nil end
+    if Toggles.AimbotCrewCheck.Value and is_crewmate(plr) then return nil end
+
+    local distance = (root.Position - mine.Position).Magnitude
+    if distance > Options.AimbotMaxDist.Value then return nil end
+    local part = aimbot_part(char, cam, ref)
+    if not part or not part:IsA("BasePart") then return nil end
+
+    local velocity = root.AssemblyLinearVelocity
+    if velocity.Magnitude > 250 then velocity = Vector3.zero end -- ignore teleport / fling spikes
+    local world = part.Position + velocity * Options.AimbotPrediction.Value
+    local point = cam:WorldToViewportPoint(world)
+    if point.Z <= 0 then return nil end
+    local screen = Vector2.new(point.X, point.Y)
+    local fov_dist = (screen - ref).Magnitude
+    if use_fov and Toggles.AimbotUseFov.Value and fov_dist > Options.AimbotFov.Value then return nil end
+    return { plr = plr, char = char, part = part, world = world, screen = screen, fov = fov_dist, distance = distance, health = hum.Health }
+end
+
+local function aimbot_select(cam, ref)
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local candidate = aimbot_candidate(plr, cam, ref, true)
+        if candidate then list[#list + 1] = candidate end
+    end
+    local priority = Options.AimbotPriority.Value
+    table.sort(list, function(a, b)
+        if priority == "Closest Distance" then return a.distance < b.distance end
+        if priority == "Lowest Health" and a.health ~= b.health then return a.health < b.health end
+        return a.fov < b.fov
+    end)
+    for _, candidate in ipairs(list) do
+        if not Toggles.AimbotWallCheck.Value or line_of_sight(candidate.char, candidate.part.Position) then return candidate end
+    end
+    return nil
+end
+
+local function aimbot_hide()
+    Aim.Dot.Visible = false
+    Aim.Line.Visible = false
+end
+
+local function update_aimbot(dt)
+    local cam = camera()
+    if not cam then return end
+    local ref = aim_reference(cam)
+
+    Aim.FovCircle.Visible = Toggles.AimbotShowFov.Value and Toggles.AimbotUseFov.Value and Toggles.AimbotEnabled.Value
+    if Aim.FovCircle.Visible then
+        Aim.FovCircle.Position = ref
+        Aim.FovCircle.Radius = Options.AimbotFov.Value
+        Aim.FovCircle.Color = Options.AimbotFovColor.Value
+        Aim.FovCircle.Thickness = Options.AimbotFovThickness.Value
+    end
+
+    local active = Toggles.AimbotEnabled.Value and Options.AimbotKey:GetState()
+        and UserInputService:GetFocusedTextBox() == nil
+        and (not Toggles.AimbotRequireGun.Value or equipped_gun() ~= nil)
+    if not active then
+        Aim.Locked, Aim.Candidate = nil, nil
+        aimbot_hide()
+        return
+    end
+
+    -- keep or choose the target
+    local candidate
+    if Toggles.AimbotSticky.Value and Aim.Locked then
+        candidate = aimbot_candidate(Aim.Locked, cam, ref, false)
+        if candidate and Toggles.AimbotStickyWall.Value and Toggles.AimbotWallCheck.Value
+            and not line_of_sight(candidate.char, candidate.part.Position) then
+            candidate = nil
+        end
+        if not candidate then Aim.Locked = nil end
+    end
+    if not candidate then
+        local now = os.clock()
+        if now >= Aim.NextSelect then
+            Aim.NextSelect = now + 0.05
+            local chosen = aimbot_select(cam, ref)
+            Aim.Candidate = chosen
+        end
+        candidate = Aim.Candidate and aimbot_candidate(Aim.Candidate.plr, cam, ref, false) or nil
+        if candidate and Toggles.AimbotSticky.Value then Aim.Locked = candidate.plr end
+    end
+    if not candidate then aimbot_hide() return end
+
+    -- indicators
+    Aim.Dot.Visible = Toggles.AimbotTargetDot.Value
+    if Aim.Dot.Visible then
+        Aim.Dot.Position = candidate.screen
+        Aim.Dot.Color = Options.AimbotDotColor.Value
+    end
+    Aim.Line.Visible = Toggles.AimbotTargetLine.Value
+    if Aim.Line.Visible then
+        Aim.Line.From, Aim.Line.To = ref, candidate.screen
+        Aim.Line.Color = Options.AimbotLineColor.Value
+    end
+
+    -- move
+    local offset = candidate.screen - ref
+    if offset.Magnitude <= Options.AimbotDeadzone.Value then return end
+    local smooth = math.clamp(Options.AimbotSmooth.Value / 100, 0, 0.99)
+    local alpha = smooth <= 0 and 1 or 1 - smooth ^ (math.clamp(dt, 0.001, 0.1) * 60)
+
+    if Options.AimbotMethod.Value == "Mouse" then
+        if mousemoverel then
+            mousemoverel(offset.X * alpha, offset.Y * alpha)
+        end
+    else
+        local from = cam.CFrame
+        cam.CFrame = from:Lerp(CFrame.lookAt(from.Position, candidate.world), alpha)
+    end
+end
+
+-- Runs right after the default camera script so the camera write is not overwritten the same frame.
+local AIMBOT_BIND = "ZH_Aimbot_" .. tostring(math.random(100000, 999999))
+RunService:BindToRenderStep(AIMBOT_BIND, Enum.RenderPriority.Camera.Value + 1, function(dt)
+    run_section("aimbot", update_aimbot, dt)
+end)
+Library:OnUnload(function() pcall(function() RunService:UnbindFromRenderStep(AIMBOT_BIND) end) end)
+
+------------------------------------------------------------
+-- Frame loop
+------------------------------------------------------------
+-- Each section runs on its own so a failure in one (for example the silent aim visuals) can never freeze the others.
+local reported_errors = {}
+function run_section(name, fn, ...)
+    local ok, err = xpcall(fn, function(message) return tostring(message) .. "\n" .. debug.traceback() end, ...)
+    if not ok then
+        local key = name .. tostring(err):sub(1, 80)
+        if not reported_errors[key] then
+            reported_errors[key] = true
+            warn("[Z Hood] " .. name .. " error: " .. tostring(err))
+        end
+    end
+end
+
+Library:GiveSignal(RunService.RenderStepped:Connect(function(dt)
+    run_section("silent visuals", update_silent_visuals)
+    run_section("esp", update_esp)
+    run_section("aim view", update_aim_view)
+end))
+
+Library:GiveSignal(RunService.Stepped:Connect(function()
+    run_section("movement", update_movement)
+    run_section("hitbox", update_hitboxes)
+    run_section("reload", update_reload)
+end))
+
+------------------------------------------------------------
+-- SETTINGS
+------------------------------------------------------------
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then Library.KeybindFrame.Visible = Value end
+    end,
+})
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value) Library.ShowCustomCursor = Value end,
+})
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value) if Window.SetAlwaysOnTop then Window:SetAlwaysOnTop(Value) end end,
+})
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Background Animation",
+    Default = true,
+    Callback = function(Value) if Window.SetSnowEnabled then Window:SetSnowEnabled(Value) end end,
+})
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" }, Default = "Right", Text = "Notification Side",
+    Callback = function(Value) Library:SetNotifySide(Value) end,
+})
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" }, Default = "100%", Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius", Default = Library.CornerRadius or 8, Min = 0, Max = 20, Rounding = 0,
+    Callback = function(Value) if Window.SetCornerRadius then Window:SetCornerRadius(Value) end end,
+})
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+MenuGroup:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+if SaveManager.IgnoreThemeSettings then SaveManager:IgnoreThemeSettings() end
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("LUNAR")
+SaveManager:SetFolder("LUNAR/ZHood")
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
+ThemeManager:ApplyToTab(Tabs.Settings)
+SaveManager:LoadAutoloadConfig()
+
+------------------------------------------------------------
+-- UNLOAD
+------------------------------------------------------------
+local function cleanup()
+    -- gun hook
+    if Hook.Installed and GunHandler and GunHandler.Trace == Hook.Wrapper then
+        GunHandler.Trace = Hook.Original
+    end
+    Hook.Installed = false
+
+    -- rapid fire: put the stock cooldown back
+    for tool, records in pairs(Rapid.Records) do
+        for _, record in ipairs(records) do pcall(set_upvalue, record.fn, record.slot, record.original) end
+        Rapid.Records[tool] = nil
+    end
+    for _, connection in ipairs(Rapid.Conns) do pcall(function() connection:Disconnect() end) end
+
+    remove_drawings(AimView.Bucket)
+    AimView.Objects = {}
+
+    -- hitboxes: put every resized part back
+    pcall(hb_release_all)
+
+    -- movement
+    local hum = get_humanoid(LocalPlayer.Character)
+    if hum and Movement.OriginalWalkSpeed then hum.WalkSpeed = Movement.OriginalWalkSpeed end
+
+    -- visuals
+    for _, o in pairs(Esp.Objects) do
+        if o.Chams then pcall(function() o.Chams:Destroy() end) end
+        remove_drawings(o.Bucket)
+    end
+    Esp.Objects = {}
+    remove_drawings(Visuals.Drawings)
+    Visuals.Drawings = {}
+    if Visuals.Highlight then pcall(function() Visuals.Highlight:Destroy() end) end
+end
+
+Library:OnUnload(function()
+    pcall(cleanup)
+    genv.ZHood_Unload = nil
+    print("[LUNAR · Z Hood] Unloaded")
+end)
+genv.ZHood_Unload = function() Library:Unload() end
+
+Library:Notify({
+    Title = "LUNAR · Z Hood",
+    Description = Hook.Installed and "Loaded. Silent Aim hook installed." or "Loaded, but GunHandler was not found: Silent Aim / No Spread are inactive.",
+    Type = Hook.Installed and "Success" or "Warning",
+    Time = 5,
+})
