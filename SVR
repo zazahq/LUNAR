@@ -1,0 +1,1254 @@
+-- Sovereign (Roblox) | LUNAR UI | Potassium executor | client-side Luau
+-- Silent aim rewrites the payload of the gun's Fire remote. ESP uses the Drawing API.
+-- Other players are read from the server's own position snapshots (Remotes.Bodies), not from the puppet models,
+-- because the game hides puppets it decides you should not see.
+-- Everything build-dependent lives in GAME below, with where each value came from.
+
+if getgenv().LunarSovereignCleanup then
+    pcall(getgenv().LunarSovereignCleanup)
+    task.wait(0.3)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
+local LP = Players.LocalPlayer
+
+------------------------------------------------------------------------
+-- GAME DATA (measured on the live build "Sovereign - BETA [UPDATE]", 2027-01-01)
+------------------------------------------------------------------------
+local GAME = {
+    -- ReplicatedStorage.SMG12.Remotes.Fire:FireServer(camPos, look, hit, hitPos, serverTime)
+    -- hit = BasePart for bots, {u = userId, p = partName} for other players (they are client puppets)
+    -- pellet guns: arg 3 is an array of {look, hit, hitPos}
+    FireRemote = { "SMG12", "Remotes", "Fire" },
+    -- ReplicatedStorage.Game.Remotes.Bodies (UnreliableRemoteEvent): one buffer per tick, read from Puppets.lua
+    --   f64 time @0, u8 count @8, then count * 37 bytes from offset 9:
+    --   f64 userId @+0, f32 x,y,z @+8 (HumanoidRootPart position), u8 flags @+30
+    SnapshotRemote = { "Game", "Remotes", "Bodies" },
+    SnapHeader = 9, SnapEntry = 37, SnapUid = 0, SnapPos = 8, SnapFlags = 30,
+    FlagAlive = 16, FlagHidden = 32, FlagXray = 64, -- flags bits, same ones Puppets.lua tests
+    SnapTtl = 1.5,                                   -- Puppets.lua drops an entry after 1.5 s without a packet
+    FakePlayerUid = -1000,                           -- Puppets.lua: ids <= -1000 are scripted bots
+    Bodies = { "Game", "Bodies" },                   -- module, only used once to find the puppet folder
+    BotFolders = { "RangeBots", "MatchBots", "TargetDummies" },
+    SoftWallTag = "SoftWall",                        -- HitScan lets shots through these (damage x0.7)
+    -- R6 rig: HumanoidRootPart sits at the torso center, head center is 1.5 above it, feet 3 below.
+    -- Crouch and prone change the pose; those offsets are the standing ones (not measured for the other stances).
+    HeadOffset = Vector3.new(0, 1.5, 0),
+    FeetOffset = 3,
+    -- HitboxConfig.MaxDistance = 300 and WallCheck = true in the client copy of the module.
+    -- What the server enforces is NOT verified.
+    HitboxMaxDistance = 300,
+}
+
+local function resolve(path, root)
+    local inst = root or ReplicatedStorage
+    for _, name in ipairs(path) do
+        inst = inst and inst:WaitForChild(name, 8)
+    end
+    return inst
+end
+
+local FireRemote = resolve(GAME.FireRemote)
+local SnapshotRemote = resolve(GAME.SnapshotRemote)
+local BodiesModule = resolve(GAME.Bodies)
+assert(FireRemote and FireRemote:IsA("RemoteEvent"), "[Sovereign] Fire remote not found: the game build changed")
+assert(SnapshotRemote and SnapshotRemote:IsA("UnreliableRemoteEvent"), "[Sovereign] snapshot remote not found: the game build changed")
+
+local drawingOk = type(Drawing) == "table" and type(Drawing.new) == "function"
+local dummy = setmetatable({}, {
+    __newindex = function() end,
+    __index = function() return function() end end,
+})
+
+------------------------------------------------------------------------
+-- CONFIG (defaults; every value is driven by the UI)
+------------------------------------------------------------------------
+local CONFIG = {
+    SilentAim = false,
+    AimPart = "Head",              -- Head | Torso | Closest
+    FallbackPart = true,           -- if the chosen part is blocked, try the other
+    Selection = "Crosshair",       -- Crosshair | Distance
+    FovPixels = 160,
+    MaxDistance = 300,
+    WallCheck = true,
+    TeamCheck = true,
+    TargetPlayers = true,
+    TargetBots = true,
+    ShowFovCircle = true,
+    ShowHud = true,
+    ShowSnapline = true,
+
+    Esp = true,
+    EspMaxDistance = 1000,
+    EspShowTeammates = false,
+    EspShowBots = true,
+    EspShowHidden = true,
+    EspColorMode = "Visibility",   -- Visibility | Team | Type
+    EspTextSize = 13,
+    EspFont = "Plex",
+    EspBox = true,
+    EspBoxStyle = "Corner",
+    EspBoxOutline = true,
+    EspFill = true,
+    EspFillAlpha = 0.16,
+    EspNames = true,
+    EspHealthBar = true,
+    EspHealthText = true,
+    EspDistance = true,
+    EspSkeleton = false,
+    EspHeadDot = false,
+    EspTracers = false,
+    EspTracerOrigin = "Bottom",
+    EspArrows = true,
+    EspArrowOffset = 14,
+    EspChams = false,
+    EspChamsFill = 0.6,
+    EspChamsVisOnly = false,
+}
+
+local COLORS = {
+    Target = Color3.fromRGB(255, 79, 163),
+    Visible = Color3.fromRGB(90, 255, 120),
+    Hidden = Color3.fromRGB(255, 80, 80),
+    Team = Color3.fromRGB(90, 160, 255),
+    Bot = Color3.fromRGB(255, 205, 80),
+    Player = Color3.fromRGB(255, 120, 90),
+}
+local BLACK = Color3.new(0, 0, 0)
+local FONTS = { UI = 0, System = 1, Plex = 2, Monospace = 3 }
+
+local state = {
+    alive = true,
+    silentAim = CONFIG.SilentAim,
+    esp = CONFIG.Esp,
+    -- target cache, written by the render loop, read (never written) by the hook
+    tPartName = nil, tAim = nil, tRef = nil, tName = "", tKind = "", tDist = 0, tKey = nil,
+    seen = 0, rewrites = 0, errors = 0,
+    snapPackets = 0, snapLive = 0, snapHidden = 0,
+}
+
+------------------------------------------------------------------------
+-- SNAPSHOTS (server position data for the other players)
+------------------------------------------------------------------------
+local snapshots = {}   -- [uid] = { pos = Vector3, flags = number, t = os.clock() }
+
+local snapConn = SnapshotRemote.OnClientEvent:Connect(function(buf)
+    if typeof(buf) ~= "buffer" then return end
+    local len = buffer.len(buf)
+    if len < GAME.SnapHeader then return end
+    local count = buffer.readu8(buf, 8)
+    if len < count * GAME.SnapEntry + GAME.SnapHeader then return end
+    local now = os.clock()
+    state.snapPackets += 1
+    for i = 0, count - 1 do
+        local o = i * GAME.SnapEntry + GAME.SnapHeader
+        local uid = buffer.readf64(buf, o + GAME.SnapUid)
+        local x = buffer.readf32(buf, o + GAME.SnapPos)
+        local y = buffer.readf32(buf, o + GAME.SnapPos + 4)
+        local z = buffer.readf32(buf, o + GAME.SnapPos + 8)
+        if uid == uid and x == x and y == y and z == z and math.abs(x) < 1e5 and math.abs(y) < 1e5 and math.abs(z) < 1e5 then
+            local s = snapshots[uid]
+            if not s then
+                s = {}
+                snapshots[uid] = s
+            end
+            s.pos, s.flags, s.t = Vector3.new(x, y, z), buffer.readu8(buf, o + GAME.SnapFlags), now
+        end
+    end
+end)
+
+-- the puppet folder is found once through the game's module; that call runs in a throw-away thread because
+-- running game code taints the calling thread ("cannot access Instance")
+local puppetFolder
+local function find_puppet_folder()
+    if puppetFolder and puppetFolder.Parent then return end
+    if not BodiesModule then return end
+    local found
+    task.spawn(function()
+        local ok, mod = pcall(require, BodiesModule)
+        if ok and type(mod) == "table" and type(mod.folder) == "function" then
+            local okF, f = pcall(mod.folder)
+            if okF then found = f end
+        end
+    end)
+    if typeof(found) == "Instance" then puppetFolder = found end
+end
+
+------------------------------------------------------------------------
+-- WORLD HELPERS
+------------------------------------------------------------------------
+local camera = Workspace.CurrentCamera
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    camera = Workspace.CurrentCamera
+end)
+
+local function local_alive()
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0 and LP:GetAttribute("Alive") ~= false and LP:GetAttribute("Mode") ~= "Menu"
+end
+
+-- same rule the game's own puppet code uses (Puppets.teammate)
+local function is_teammate(plr)
+    if not plr then return false end
+    if LP:GetAttribute("Mode") ~= "Match" or plr:GetAttribute("Mode") ~= "Match" then return false end
+    local team = LP:GetAttribute("Team")
+    if team == nil or team ~= plr:GetAttribute("Team") then return false end
+    return LP:GetAttribute("MatchId") == plr:GetAttribute("MatchId")
+end
+
+local function torso_of(model)
+    return model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
+end
+
+-- the puppet model closest to a snapshot position (its root is placed at that position); nil if none is close
+local function model_at(pos, models)
+    local best, bestD = nil, 8
+    for _, m in ipairs(models) do
+        local root = m:IsA("Model") and m.PrimaryPart
+        if root then
+            local d = (root.Position - pos).Magnitude
+            if d < bestD then best, bestD = m, d end
+        end
+    end
+    return best
+end
+
+-- one entry per enemy/bot currently in the world; rebuilt every frame.
+-- Positions are plain Vector3 so they work with or without a puppet model.
+local function collect_entities()
+    local list = {}
+    local now = os.clock()
+    find_puppet_folder()
+    local models = puppetFolder and puppetFolder:GetChildren() or {}
+    local live, hiddenCount = 0, 0
+    for uid, s in pairs(snapshots) do
+        if now - s.t > GAME.SnapTtl then
+            snapshots[uid] = nil
+        elseif uid ~= LP.UserId and bit32.band(s.flags, GAME.FlagAlive) ~= 0 then
+            local plr = Players:GetPlayerByUserId(uid)
+            if (plr or uid <= GAME.FakePlayerUid) and not (plr and plr:GetAttribute("Alive") == false) then
+                live += 1
+                local hidden = bit32.band(s.flags, GAME.FlagHidden) ~= 0
+                if hidden then hiddenCount += 1 end
+                local model = model_at(s.pos, models)
+                local head = model and model:FindFirstChild("Head")
+                local torso = model and torso_of(model)
+                list[#list + 1] = {
+                    kind = "player", key = uid, uid = uid, plr = plr, model = model, hidden = hidden,
+                    rootPos = s.pos,
+                    headPos = head and head.Position or s.pos + GAME.HeadOffset,
+                    torsoPos = torso and torso.Position or s.pos,
+                    headSize = head and head.Size.Y or 1,
+                    name = plr and (plr.DisplayName ~= plr.Name and plr.DisplayName or plr.Name) or "Bot",
+                    team = is_teammate(plr),
+                }
+            end
+        end
+    end
+    state.snapLive, state.snapHidden = live, hiddenCount
+
+    for _, fname in ipairs(GAME.BotFolders) do
+        local folder = Workspace:FindFirstChild(fname)
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                if model:IsA("Model") then
+                    local hum = model:FindFirstChildOfClass("Humanoid")
+                    local root = model:FindFirstChild("HumanoidRootPart")
+                    local head = model:FindFirstChild("Head")
+                    local torso = torso_of(model)
+                    if hum and hum.Health > 0 and root and head and torso then
+                        list[#list + 1] = {
+                            kind = "bot", key = model, model = model, hum = hum, hidden = false,
+                            rootPos = root.Position, headPos = head.Position, torsoPos = torso.Position,
+                            headPart = head, torsoPart = torso, headSize = head.Size.Y,
+                            name = "Bot", team = false,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+-- a shot passes SoftWall parts and characters; anything else blocks it
+local function is_visible(e, toPos)
+    local from = camera.CFrame.Position
+    local ignore = { camera }
+    if LP.Character then ignore[#ignore + 1] = LP.Character end
+    if e.model then ignore[#ignore + 1] = e.model end
+    for _ = 1, 8 do
+        rayParams.FilterDescendantsInstances = ignore
+        local hit = Workspace:Raycast(from, toPos - from, rayParams)
+        if not hit then return true end
+        local inst = hit.Instance
+        if CollectionService:HasTag(inst, GAME.SoftWallTag) then
+            ignore[#ignore + 1] = inst
+        else
+            local m = inst:FindFirstAncestorOfClass("Model")
+            while m and not m:FindFirstChildOfClass("Humanoid") do
+                m = m:FindFirstAncestorOfClass("Model")
+            end
+            if m then ignore[#ignore + 1] = m else return false end
+        end
+    end
+    return false
+end
+
+local function project(pos)
+    local v = camera:WorldToViewportPoint(pos)
+    return Vector2.new(v.X, v.Y), v.Z > 0
+end
+
+-- reference the server expects for the part that was hit
+local function hit_ref(e, name)
+    if e.kind == "player" then return { u = e.uid, p = name } end
+    return name == "Head" and e.headPart or e.torsoPart
+end
+
+-- chooses the part to shoot at; returns { name, pos, d (pixels from the crosshair), vis }
+local function pick_part(e, center)
+    local parts = {
+        Head = { name = "Head", pos = e.headPos },
+        Torso = { name = "Torso", pos = e.torsoPos },
+    }
+    local function consider(p)
+        local scr, front = project(p.pos)
+        if not front then return nil end
+        local vis = (not CONFIG.WallCheck) or is_visible(e, p.pos)
+        return { name = p.name, pos = p.pos, d = (scr - center).Magnitude, vis = vis }
+    end
+
+    if CONFIG.AimPart == "Closest" then
+        local best
+        for _, c in ipairs({ consider(parts.Head), consider(parts.Torso) }) do
+            if c and c.vis and (not best or c.d < best.d) then best = c end
+        end
+        return best
+    end
+    local first = consider(CONFIG.AimPart == "Torso" and parts.Torso or parts.Head)
+    if first and first.vis then return first end
+    if CONFIG.FallbackPart then
+        local second = consider(CONFIG.AimPart == "Torso" and parts.Head or parts.Torso)
+        if second and second.vis then return second end
+    end
+    return nil
+end
+
+local function resolve_target(entities)
+    if not (state.silentAim and camera and local_alive()) then return nil end
+    local vp = camera.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    local camPos = camera.CFrame.Position
+    local best
+    for _, e in ipairs(entities) do
+        local allowed
+        if e.kind == "bot" then
+            allowed = CONFIG.TargetBots
+        else
+            allowed = CONFIG.TargetPlayers and not (CONFIG.TeamCheck and e.team)
+        end
+        if allowed then
+            local dist = (e.rootPos - camPos).Magnitude
+            if dist <= CONFIG.MaxDistance then
+                local pick = pick_part(e, center)
+                if pick and pick.d <= CONFIG.FovPixels then
+                    local score = CONFIG.Selection == "Distance" and dist or pick.d
+                    if not best or score < best.score then
+                        best = { e = e, pick = pick, score = score, dist = dist }
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+------------------------------------------------------------------------
+-- SILENT AIM HOOK (pure table writes; the target was resolved in the render loop)
+------------------------------------------------------------------------
+local function rewrite_payload(args)
+    local aim, ref = state.tAim, state.tRef
+    if not (aim and ref) then return false end
+    local origin = args[1]
+    if typeof(origin) ~= "Vector3" then return false end
+    local dir = aim - origin
+    if dir.Magnitude < 0.01 then return false end
+    dir = dir.Unit
+    args[2] = dir
+    local hits = args[3]
+    if type(hits) == "table" and hits.u == nil and type(hits[1]) == "table" then
+        for _, pellet in ipairs(hits) do
+            if type(pellet) == "table" then
+                pellet[1], pellet[2], pellet[3] = dir, ref, aim
+            end
+        end
+    else
+        args[3], args[4] = ref, aim
+    end
+    return true
+end
+
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+    if self == FireRemote and getnamecallmethod() == "FireServer" then
+        state.seen += 1
+        if state.silentAim then
+            local args = table.pack(...)
+            if rewrite_payload(args) then
+                state.rewrites += 1
+                return oldNamecall(self, table.unpack(args, 1, args.n))
+            end
+        end
+    end
+    return oldNamecall(self, ...)
+end))
+
+------------------------------------------------------------------------
+-- DRAWING OBJECTS
+------------------------------------------------------------------------
+local guiParent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+local espFolder = Instance.new("Folder")
+espFolder.Name = "SovereignEsp"
+espFolder.Parent = guiParent
+
+local function new_drawing(entry, class, props, z)
+    if not drawingOk then return dummy end
+    local ok, o = pcall(Drawing.new, class)
+    if not ok or not o then return dummy end
+    for k, v in pairs(props or {}) do o[k] = v end
+    o.Visible = false
+    if z then o.ZIndex = z end
+    entry.all[#entry.all + 1] = o
+    return o
+end
+
+local overlay = { all = {} }
+overlay.fov = new_drawing(overlay, "Circle", { NumSides = 64, Thickness = 1, Filled = false, Color = Color3.fromRGB(235, 235, 235) }, 5)
+overlay.snap = new_drawing(overlay, "Line", { Thickness = 1, Color = COLORS.Target }, 5)
+overlay.hud = new_drawing(overlay, "Text", { Size = 15, Center = true, Outline = true, OutlineColor = BLACK, Color = COLORS.Target, Font = 2 }, 6)
+
+local espData = {}   -- [key] = entry data
+local espDraw = {}   -- [key] = drawing objects
+
+local function make_entry()
+    local e = { all = {}, corners = {}, cornersOut = {}, skel = {} }
+    e.fill = new_drawing(e, "Square", { Filled = true, Thickness = 1 }, 1)
+    e.boxOut = new_drawing(e, "Square", { Filled = false, Thickness = 3, Color = BLACK }, 2)
+    e.box = new_drawing(e, "Square", { Filled = false, Thickness = 1 }, 3)
+    for i = 1, 8 do
+        e.cornersOut[i] = new_drawing(e, "Line", { Thickness = 3, Color = BLACK }, 2)
+        e.corners[i] = new_drawing(e, "Line", { Thickness = 1 }, 3)
+    end
+    e.hpOut = new_drawing(e, "Square", { Filled = true, Color = BLACK }, 2)
+    e.hp = new_drawing(e, "Square", { Filled = true }, 3)
+    e.hpText = new_drawing(e, "Text", { Center = false, Outline = true, OutlineColor = BLACK }, 4)
+    e.name = new_drawing(e, "Text", { Center = true, Outline = true, OutlineColor = BLACK }, 4)
+    e.dist = new_drawing(e, "Text", { Center = true, Outline = true, OutlineColor = BLACK }, 4)
+    for i = 1, 8 do e.skel[i] = new_drawing(e, "Line", { Thickness = 1 }, 3) end
+    e.headDot = new_drawing(e, "Circle", { NumSides = 24, Thickness = 1, Filled = false }, 3)
+    e.tracer = new_drawing(e, "Line", { Thickness = 1 }, 2)
+    e.arrow = new_drawing(e, "Triangle", { Filled = true }, 3)
+    return e
+end
+
+local function hide_entry(e)
+    for _, o in ipairs(e.all) do o.Visible = false end
+end
+local function destroy_entry(e)
+    for _, o in ipairs(e.all) do pcall(function() o:Remove() end) end
+    e.all = {}
+end
+
+local R6_SEGMENTS = {
+    { "Head", Vector3.new(0, 0, 0), "Torso", Vector3.new(0, 1, 0) },
+    { "Torso", Vector3.new(0, 1, 0), "Torso", Vector3.new(0, -1, 0) },
+    { "Torso", Vector3.new(-1, 0.9, 0), "Torso", Vector3.new(1, 0.9, 0) },
+    { "Torso", Vector3.new(-1, 0.9, 0), "Left Arm", Vector3.new(0, -0.9, 0) },
+    { "Torso", Vector3.new(1, 0.9, 0), "Right Arm", Vector3.new(0, -0.9, 0) },
+    { "Torso", Vector3.new(-0.5, -1, 0), "Left Leg", Vector3.new(0, -0.9, 0) },
+    { "Torso", Vector3.new(0.5, -1, 0), "Right Leg", Vector3.new(0, -0.9, 0) },
+    { "Torso", Vector3.new(-0.5, -1, 0), "Torso", Vector3.new(0.5, -1, 0) },
+}
+
+local function build_skeleton(model)
+    local segs = {}
+    for _, s in ipairs(R6_SEGMENTS) do
+        local a, b = model:FindFirstChild(s[1]), model:FindFirstChild(s[3])
+        if a and b then segs[#segs + 1] = { a, s[2], b, s[4] } end
+    end
+    return segs
+end
+
+local function esp_color(d)
+    if d.isCurrent then return COLORS.Target end
+    local mode = CONFIG.EspColorMode
+    if mode == "Team" then
+        return d.team and COLORS.Team or (d.kind == "bot" and COLORS.Bot or COLORS.Player)
+    end
+    if mode == "Type" then
+        return d.kind == "bot" and COLORS.Bot or (d.team and COLORS.Team or COLORS.Player)
+    end
+    if d.team then return COLORS.Team end
+    return d.visible and COLORS.Visible or COLORS.Hidden
+end
+
+local function draw_text(obj, text, x, y, color)
+    obj.Text = text
+    obj.Size = CONFIG.EspTextSize
+    obj.Font = FONTS[CONFIG.EspFont] or 2
+    obj.Color = color
+    obj.Position = Vector2.new(x, y)
+    obj.Visible = true
+end
+
+local function update_esp_data(entities)
+    local seen = {}
+    if state.esp and camera and local_alive() then
+        local camPos = camera.CFrame.Position
+        for _, e in ipairs(entities) do
+            local show = (e.kind == "bot" and CONFIG.EspShowBots) or (e.kind == "player" and (not e.team or CONFIG.EspShowTeammates))
+            if show and e.hidden and not CONFIG.EspShowHidden then show = false end
+            if show then
+                local dist = (e.rootPos - camPos).Magnitude
+                if dist <= CONFIG.EspMaxDistance then
+                    seen[e.key] = true
+                    local d = espData[e.key]
+                    if not d then d = {} espData[e.key] = d end
+                    d.kind, d.model, d.hum, d.team, d.name, d.hidden = e.kind, e.model, e.hum, e.team, e.name, e.hidden
+                    d.rootPos, d.headPos, d.headSize, d.dist = e.rootPos, e.headPos, e.headSize, dist
+                    d.isCurrent = state.tKey == e.key
+                    d.visible = is_visible(e, e.headPos)
+                    d.skel = (CONFIG.EspSkeleton and e.model) and build_skeleton(e.model) or nil
+                    if CONFIG.EspChams and e.model then
+                        local h = d.cham
+                        if not h then
+                            h = Instance.new("Highlight")
+                            h.Parent = espFolder
+                            d.cham = h
+                        end
+                        h.Adornee = e.model
+                        h.DepthMode = CONFIG.EspChamsVisOnly and Enum.HighlightDepthMode.Occluded or Enum.HighlightDepthMode.AlwaysOnTop
+                        h.FillTransparency = CONFIG.EspChamsFill
+                        h.OutlineTransparency = 0
+                        h.FillColor, h.OutlineColor = esp_color(d), Color3.new(1, 1, 1)
+                    elseif d.cham then
+                        d.cham:Destroy()
+                        d.cham = nil
+                    end
+                end
+            end
+        end
+    end
+    for key, d in pairs(espData) do
+        if not seen[key] then
+            if d.cham then d.cham:Destroy() end
+            espData[key] = nil
+            local e = espDraw[key]
+            if e then destroy_entry(e) espDraw[key] = nil end
+        end
+    end
+end
+
+local function render_esp()
+    if not camera then return end
+    local vp = camera.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    for key, d in pairs(espData) do
+        local e = espDraw[key]
+        if not e then
+            e = make_entry()
+            espDraw[key] = e
+        end
+        hide_entry(e)
+        if not state.esp then continue end
+        local color = esp_color(d)
+        local rootScr = camera:WorldToViewportPoint(d.rootPos)
+
+        if rootScr.Z <= 0 or rootScr.X < -50 or rootScr.X > vp.X + 50 or rootScr.Y < -50 or rootScr.Y > vp.Y + 50 then
+            if CONFIG.EspArrows then
+                local rel = camera.CFrame:PointToObjectSpace(d.rootPos)
+                local v = Vector2.new(rel.X, rel.Z)
+                if v.Magnitude > 0.001 then
+                    local dir = v.Unit
+                    local pos = center + dir * (CONFIG.FovPixels + CONFIG.EspArrowOffset)
+                    local perp = Vector2.new(-dir.Y, dir.X)
+                    e.arrow.PointA = pos + dir * 12
+                    e.arrow.PointB = pos - dir * 6 + perp * 8
+                    e.arrow.PointC = pos - dir * 6 - perp * 8
+                    e.arrow.Color = color
+                    e.arrow.Transparency = 0.85
+                    e.arrow.Visible = true
+                end
+            end
+            continue
+        end
+
+        local topScr = camera:WorldToViewportPoint(d.headPos + Vector3.new(0, d.headSize / 2 + 0.2, 0))
+        local botScr = camera:WorldToViewportPoint(d.rootPos - Vector3.new(0, GAME.FeetOffset, 0))
+        local h = math.abs(botScr.Y - topScr.Y)
+        if h < 4 then continue end
+        local w = h * 0.55
+        local x = math.floor(rootScr.X - w / 2)
+        local y = math.floor(topScr.Y)
+        local cx = math.floor(rootScr.X)
+        w, h = math.floor(w), math.floor(h)
+
+        if CONFIG.EspFill then
+            e.fill.Position, e.fill.Size = Vector2.new(x, y), Vector2.new(w, h)
+            e.fill.Color, e.fill.Transparency, e.fill.Visible = color, CONFIG.EspFillAlpha, true
+        end
+        if CONFIG.EspBox then
+            if CONFIG.EspBoxStyle == "Full" then
+                if CONFIG.EspBoxOutline then
+                    e.boxOut.Position, e.boxOut.Size, e.boxOut.Visible = Vector2.new(x, y), Vector2.new(w, h), true
+                end
+                e.box.Position, e.box.Size, e.box.Color, e.box.Visible = Vector2.new(x, y), Vector2.new(w, h), color, true
+            else
+                local lw, lh = math.floor(w * 0.28), math.floor(h * 0.2)
+                local x2, y2 = x + w, y + h
+                local pts = {
+                    { Vector2.new(x, y), Vector2.new(x + lw, y) }, { Vector2.new(x, y), Vector2.new(x, y + lh) },
+                    { Vector2.new(x2, y), Vector2.new(x2 - lw, y) }, { Vector2.new(x2, y), Vector2.new(x2, y + lh) },
+                    { Vector2.new(x, y2), Vector2.new(x + lw, y2) }, { Vector2.new(x, y2), Vector2.new(x, y2 - lh) },
+                    { Vector2.new(x2, y2), Vector2.new(x2 - lw, y2) }, { Vector2.new(x2, y2), Vector2.new(x2, y2 - lh) },
+                }
+                for i = 1, 8 do
+                    if CONFIG.EspBoxOutline then
+                        e.cornersOut[i].From, e.cornersOut[i].To, e.cornersOut[i].Visible = pts[i][1], pts[i][2], true
+                    end
+                    e.corners[i].From, e.corners[i].To, e.corners[i].Color, e.corners[i].Visible = pts[i][1], pts[i][2], color, true
+                end
+            end
+        end
+
+        -- other players are client puppets whose Humanoid always reads 100, so health is only shown for bots
+        local hum = d.hum
+        if hum and d.kind == "bot" and (CONFIG.EspHealthBar or CONFIG.EspHealthText) then
+            local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            local hcol = Color3.fromHSV(frac * 0.33, 1, 1)
+            if CONFIG.EspHealthBar then
+                local bx = x - 6
+                e.hpOut.Position, e.hpOut.Size, e.hpOut.Visible = Vector2.new(bx - 1, y - 1), Vector2.new(4, h + 2), true
+                local bh = math.max(1, math.floor(h * frac))
+                e.hp.Position, e.hp.Size = Vector2.new(bx, y + h - bh), Vector2.new(2, bh)
+                e.hp.Color, e.hp.Visible = hcol, true
+            end
+            if CONFIG.EspHealthText then
+                local ty = CONFIG.EspHealthBar and (y + h - math.floor(h * frac) - 6) or (y + h / 2 - 6)
+                draw_text(e.hpText, tostring(math.floor(hum.Health)), x - 8 - (CONFIG.EspTextSize * 1.6), ty, hcol)
+            end
+        end
+
+        local ts = CONFIG.EspTextSize
+        if CONFIG.EspNames then
+            draw_text(e.name, d.name, cx, y - ts - 4, Color3.new(1, 1, 1))
+        end
+        if CONFIG.EspDistance then
+            draw_text(e.dist, math.floor(d.dist) .. "m", cx, y + h + 2, Color3.fromRGB(230, 230, 230))
+        end
+
+        if CONFIG.EspSkeleton and d.skel then
+            for i, seg in ipairs(d.skel) do
+                local line = e.skel[i]
+                if line and seg[1].Parent and seg[3].Parent then
+                    local a = camera:WorldToViewportPoint(seg[1].CFrame * seg[2])
+                    local b = camera:WorldToViewportPoint(seg[3].CFrame * seg[4])
+                    if a.Z > 0 and b.Z > 0 then
+                        line.From, line.To = Vector2.new(a.X, a.Y), Vector2.new(b.X, b.Y)
+                        line.Color, line.Visible = color, true
+                    end
+                end
+            end
+        end
+        if CONFIG.EspHeadDot then
+            local hs = camera:WorldToViewportPoint(d.headPos)
+            local pps = h / 5.2
+            e.headDot.Position = Vector2.new(hs.X, hs.Y)
+            e.headDot.Radius = math.max(2, math.floor(pps * d.headSize * 0.5))
+            e.headDot.Color, e.headDot.Visible = color, true
+        end
+        if CONFIG.EspTracers then
+            local from
+            if CONFIG.EspTracerOrigin == "Center" then from = center else from = Vector2.new(vp.X / 2, vp.Y) end
+            e.tracer.From, e.tracer.To = from, Vector2.new(cx, y + h)
+            e.tracer.Color, e.tracer.Visible = color, true
+        end
+    end
+end
+
+local function render_overlay()
+    if not camera then return end
+    local vp = camera.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    overlay.fov.Position, overlay.fov.Radius = center, CONFIG.FovPixels
+    overlay.fov.Visible = CONFIG.ShowFovCircle and state.silentAim
+    if state.silentAim and state.tAim then
+        local scr, front = project(state.tAim)
+        if CONFIG.ShowSnapline and front then
+            overlay.snap.From, overlay.snap.To, overlay.snap.Visible = center, scr, true
+        else
+            overlay.snap.Visible = false
+        end
+        if CONFIG.ShowHud then
+            overlay.hud.Text = string.format("%s  [%s]  %dm", state.tName, state.tPartName, math.floor(state.tDist))
+            overlay.hud.Position = Vector2.new(center.X, vp.Y * 0.12)
+            overlay.hud.Visible = true
+        else
+            overlay.hud.Visible = false
+        end
+    else
+        overlay.snap.Visible = false
+        overlay.hud.Visible = false
+    end
+end
+
+------------------------------------------------------------------------
+-- MAIN LOOP
+------------------------------------------------------------------------
+local espClock = 0
+local renderConn = RunService.RenderStepped:Connect(function(dt)
+    if not state.alive then return end
+    local ok, err = pcall(function()
+        local entities = collect_entities()
+        local best = resolve_target(entities)
+        if best then
+            local e, pick = best.e, best.pick
+            state.tPartName, state.tAim, state.tRef = pick.name, pick.pos, hit_ref(e, pick.name)
+            state.tName, state.tKind, state.tDist, state.tKey = e.name, e.kind, best.dist, e.key
+        else
+            state.tPartName, state.tAim, state.tRef, state.tKey = nil, nil, nil, nil
+        end
+        espClock += dt
+        if espClock >= 1 / 30 then
+            espClock = 0
+            update_esp_data(entities)
+        end
+        render_esp()
+        render_overlay()
+    end)
+    if not ok then
+        state.errors += 1
+        if state.errors <= 5 then print("[Sovereign] loop error: " .. tostring(err)) end
+    end
+end)
+
+------------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/zazahq/LUNAR-UI/refs/heads/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+local Options, Toggles = Library.Options, Library.Toggles
+
+pcall(function()
+    if not Library:GetIcon("user") then
+        local icons = loadstring(game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua"))()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then Library:SetIconModule(icons) end
+    end
+end)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Sovereign",
+    Footer = "discord.gg/uQ3KsKdW6r",
+    Icon = 73449116961640,
+    NotifySide = "Right",
+    ShowCustomCursor = true,
+    DisableSearch = false,
+    DisableNotificationBell = false,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 73449116961640,
+    MobileToggleSize = 52,
+    Snow = true,
+    SnowCount = 20,
+})
+
+local Tabs = {
+    Home     = Window:AddTab("Home", "user"),
+    Combat   = Window:AddTab("Combat", "crosshair"),
+    Esp      = Window:AddTab("ESP", "eye"),
+    Settings = Window:AddTab("Settings", "settings"),
+}
+
+------------------------------------------------------------
+-- HOME TAB — player card, live stats, Discord community
+------------------------------------------------------------
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local Stats = game:GetService("Stats")
+    local HttpService = game:GetService("HttpService")
+    local MarketplaceService = game:GetService("MarketplaceService")
+
+    local LocalPlayer = Players.LocalPlayer
+    local ExecutorName = "Unknown"
+    if identifyexecutor then
+        local ok, name = pcall(identifyexecutor)
+        if ok and type(name) == "string" and name ~= "" then
+            ExecutorName = name
+        end
+    end
+
+    local GameName = "Place " .. tostring(game.PlaceId)
+    task.spawn(function()
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+        if ok and type(info) == "table" and info.Name then
+            GameName = info.Name
+        end
+    end)
+
+    local PlayerCard = Tabs.Home:AddPlayerInfo("HomePlayerCard", {
+        Player = LocalPlayer,
+        Title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+        Description = {
+            "Executor: " .. ExecutorName,
+            "Game: " .. GameName,
+            "FPS: --  |  Ping: -- ms",
+        },
+    })
+
+    local InfoBox = Tabs.Home:AddLeftGroupbox("System & Session")
+    local ExecLabel = InfoBox:AddLabel("Executor: " .. ExecutorName)
+    local GameLabel = InfoBox:AddLabel("Game: " .. GameName, true)
+    local FpsLabel = InfoBox:AddLabel("FPS: --")
+    local PingLabel = InfoBox:AddLabel("Ping: -- ms")
+    local UptimeLabel = InfoBox:AddLabel("Uptime: 00:00")
+
+    local DiscordBoxGroup = Tabs.Home:AddRightGroupbox("Discord")
+    local DiscordCard = DiscordBoxGroup:AddDiscordBox("HomeDiscordCard", {
+        Title = "LUNAR",
+        Subtitle = "discord.gg/uQ3KsKdW6r",
+        Status = "online",
+        Avatar = 73449116961640,
+        BannerColor = Color3.fromRGB(255, 79, 163),
+        Accent = Color3.fromRGB(255, 79, 163),
+        Link = "https://discord.gg/uQ3KsKdW6r",
+        CopyText = "Copy Discord Invite",
+    })
+
+    -- Try fetching live Discord member / online counts
+    task.spawn(function()
+        local ok, raw = pcall(function()
+            return game:HttpGet("https://discord.com/api/v9/invites/uQ3KsKdW6r?with_counts=true")
+        end)
+        if ok and type(raw) == "string" then
+            local decOk, data = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk and type(data) == "table" and DiscordCard and not DiscordCard.Destroyed then
+                local guildName = (data.guild and data.guild.name) or "LUNAR"
+                local online = tonumber(data.approximate_presence_count)
+                local total = tonumber(data.approximate_member_count)
+                if DiscordCard.SetTitle then
+                    DiscordCard:SetTitle(guildName)
+                end
+                if online and total and DiscordCard.SetSubtitle then
+                    DiscordCard:SetSubtitle(string.format("%d online · %d members", online, total))
+                end
+            end
+        end
+    end)
+
+    -- Live FPS / Ping / Uptime updater
+    local startTime = os.clock()
+    local frameCount = 0
+    local lastSample = os.clock()
+    local currentFps = 60
+
+    local hbConn = Library:GiveSignal(RunService.Heartbeat:Connect(function()
+        frameCount += 1
+    end))
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(1)
+            if Library.Unloaded then break end
+            local now = os.clock()
+            local elapsed = now - lastSample
+            if elapsed > 0 then
+                currentFps = math.floor(frameCount / elapsed + 0.5)
+            end
+            frameCount = 0
+            lastSample = now
+
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+
+            local up = math.floor(now - startTime)
+            local mins = math.floor(up / 60)
+            local secs = up % 60
+
+            if PlayerCard and not PlayerCard.Destroyed and PlayerCard.SetDescription then
+                PlayerCard:SetDescription({
+                    "Executor: " .. ExecutorName,
+                    "Game: " .. GameName,
+                    string.format("FPS: %d  |  Ping: %d ms", currentFps, pingMs),
+                })
+            end
+            if GameLabel and GameLabel.SetText then
+                GameLabel:SetText("Game: " .. GameName)
+            end
+            if FpsLabel and FpsLabel.SetText then
+                FpsLabel:SetText("FPS: " .. tostring(currentFps))
+            end
+            if PingLabel and PingLabel.SetText then
+                PingLabel:SetText(string.format("Ping: %d ms", pingMs))
+            end
+            if UptimeLabel and UptimeLabel.SetText then
+                UptimeLabel:SetText(string.format("Uptime: %02d:%02d", mins, secs))
+            end
+        end
+        if hbConn and hbConn.Connected then
+            hbConn:Disconnect()
+        end
+    end)
+end
+
+-- the key flips the toggle; SyncToggleState overwrote the toggle default with the (off) key state at creation
+local function bind(idx, key, toggle_id)
+    return {
+        Default = key, Mode = "Toggle", Text = idx,
+        Callback = function()
+            local t = Toggles[toggle_id]
+            if t then t:SetValue(not t.Value) end
+        end,
+    }
+end
+local function cfg_toggle(box, id, text, tip)
+    return box:AddToggle(id, {
+        Text = text, Default = CONFIG[id], Tooltip = tip,
+        Callback = function(v) CONFIG[id] = v end,
+    })
+end
+local function cfg_slider(box, id, text, min, max, rounding, suffix, tip)
+    return box:AddSlider(id, {
+        Text = text, Default = CONFIG[id], Min = min, Max = max, Rounding = rounding, Suffix = suffix, Tooltip = tip,
+        Callback = function(v) CONFIG[id] = v end,
+    })
+end
+
+-- COMBAT ---------------------------------------------------------------
+local AimBox = Tabs.Combat:AddLeftGroupbox("Silent Aim")
+AimBox:AddToggle("SilentAim", {
+    Text = "Silent Aim", Default = CONFIG.SilentAim,
+    Tooltip = "Your shots are sent at the selected target: direction, hit part and hit position are rewritten",
+    Callback = function(v) state.silentAim = v CONFIG.SilentAim = v end,
+}):AddKeyPicker("SilentAimKey", bind("Silent Aim", "Z", "SilentAim"))
+AimBox:AddDropdown("AimPart", {
+    Text = "Aim Part", Values = { "Head", "Torso", "Closest" }, Default = CONFIG.AimPart,
+    Callback = function(v) CONFIG.AimPart = v end,
+})
+cfg_toggle(AimBox, "FallbackPart", "Fallback part", "If the chosen part is blocked by a wall, try the other one")
+AimBox:AddDropdown("Selection", {
+    Text = "Target Selection", Values = { "Crosshair", "Distance" }, Default = CONFIG.Selection,
+    Tooltip = "Crosshair = closest to the center of the screen, Distance = closest to you",
+    Callback = function(v) CONFIG.Selection = v end,
+})
+AimBox:AddSlider("FovPixels", {
+    Text = "FOV", Default = CONFIG.FovPixels, Min = 20, Max = 700, Rounding = 0, Suffix = "px",
+    Callback = function(v) CONFIG.FovPixels = v end,
+})
+cfg_slider(AimBox, "MaxDistance", "Max Distance", 50, 1000, 0, " studs",
+    "The game's client module says 300 (HitboxConfig.MaxDistance). The server rule is not verified")
+cfg_toggle(AimBox, "WallCheck", "Wall Check", "Only targets you could hit. The client module has WallCheck = true; soft walls do not count as walls")
+
+local RuleBox = Tabs.Combat:AddRightGroupbox("Targets")
+cfg_toggle(RuleBox, "TargetPlayers", "Players")
+cfg_toggle(RuleBox, "TeamCheck", "Team Check", "Skips your teammates in matches")
+cfg_toggle(RuleBox, "TargetBots", "Bots", "Range bots, match bots and dummies")
+
+local HudBox = Tabs.Combat:AddLeftGroupbox("Display")
+HudBox:AddToggle("ShowFovCircle", {
+    Text = "FOV Circle", Default = CONFIG.ShowFovCircle,
+    Callback = function(v) CONFIG.ShowFovCircle = v end,
+}):AddColorPicker("FovColor", {
+    Default = Color3.fromRGB(235, 235, 235), Title = "FOV Color",
+    Callback = function(c) overlay.fov.Color = c end,
+})
+cfg_toggle(HudBox, "ShowSnapline", "Target line")
+cfg_toggle(HudBox, "ShowHud", "Target HUD")
+local StatsLabel = HudBox:AddLabel("shots 0 | rewrites 0")
+local SnapLabel = HudBox:AddLabel("players 0 (hidden 0)")
+
+-- ESP -------------------------------------------------------------------
+local EspGen = Tabs.Esp:AddLeftGroupbox("General")
+EspGen:AddToggle("Esp", {
+    Text = "ESP", Default = CONFIG.Esp,
+    Callback = function(v) state.esp = v CONFIG.Esp = v end,
+}):AddKeyPicker("EspKey", bind("ESP", "F", "Esp"))
+cfg_slider(EspGen, "EspMaxDistance", "Max Distance", 100, 3000, 0, " studs")
+cfg_toggle(EspGen, "EspShowBots", "Bots")
+cfg_toggle(EspGen, "EspShowTeammates", "Teammates")
+cfg_toggle(EspGen, "EspShowHidden", "Players behind walls", "Uses the positions the server sends for players the game flags as hidden")
+EspGen:AddDropdown("EspColorMode", {
+    Text = "Color By", Values = { "Visibility", "Team", "Type" }, Default = CONFIG.EspColorMode,
+    Callback = function(v) CONFIG.EspColorMode = v end,
+})
+cfg_slider(EspGen, "EspTextSize", "Text Size", 9, 22, 0, "px")
+EspGen:AddDropdown("EspFont", {
+    Text = "Font", Values = { "UI", "System", "Plex", "Monospace" }, Default = CONFIG.EspFont,
+    Callback = function(v) CONFIG.EspFont = v end,
+})
+
+local EspBoxG = Tabs.Esp:AddLeftGroupbox("Box")
+cfg_toggle(EspBoxG, "EspBox", "Box")
+EspBoxG:AddDropdown("EspBoxStyle", {
+    Text = "Style", Values = { "Corner", "Full" }, Default = CONFIG.EspBoxStyle,
+    Callback = function(v) CONFIG.EspBoxStyle = v end,
+})
+cfg_toggle(EspBoxG, "EspBoxOutline", "Black outline")
+cfg_toggle(EspBoxG, "EspFill", "Filled box")
+EspBoxG:AddSlider("EspFillAlpha", {
+    Text = "Fill Opacity", Default = CONFIG.EspFillAlpha, Min = 0.02, Max = 1, Rounding = 2,
+    Callback = function(v) CONFIG.EspFillAlpha = v end,
+})
+
+local EspInfo = Tabs.Esp:AddRightGroupbox("Info")
+cfg_toggle(EspInfo, "EspNames", "Name")
+cfg_toggle(EspInfo, "EspHealthBar", "Health bar (bots)", "Other players are client puppets whose health is not exposed")
+cfg_toggle(EspInfo, "EspHealthText", "Health number (bots)")
+cfg_toggle(EspInfo, "EspDistance", "Distance")
+
+local EspExtra = Tabs.Esp:AddRightGroupbox("Extras")
+cfg_toggle(EspExtra, "EspSkeleton", "Skeleton")
+cfg_toggle(EspExtra, "EspHeadDot", "Head circle")
+cfg_toggle(EspExtra, "EspTracers", "Tracer lines", drawingOk and "Lines to each target" or "Drawing API not available on this executor")
+EspExtra:AddDropdown("EspTracerOrigin", {
+    Text = "Tracer origin", Values = { "Bottom", "Center" }, Default = CONFIG.EspTracerOrigin,
+    Callback = function(v) CONFIG.EspTracerOrigin = v end,
+})
+cfg_toggle(EspExtra, "EspArrows", "Off-screen arrows", "Arrows sit on a ring around the FOV circle")
+cfg_slider(EspExtra, "EspArrowOffset", "Arrow distance from FOV", 0, 120, 0, "px")
+
+local EspCham = Tabs.Esp:AddLeftGroupbox("Chams")
+cfg_toggle(EspCham, "EspChams", "Chams (Highlight)")
+EspCham:AddSlider("EspChamsFill", {
+    Text = "Fill Transparency", Default = CONFIG.EspChamsFill, Min = 0, Max = 1, Rounding = 2,
+    Callback = function(v) CONFIG.EspChamsFill = v end,
+})
+cfg_toggle(EspCham, "EspChamsVisOnly", "Visible only")
+
+local EspCol = Tabs.Esp:AddRightGroupbox("Colors")
+for _, def in ipairs({
+    { "Target", "Current target" }, { "Visible", "Visible" }, { "Hidden", "Hidden" },
+    { "Team", "Teammate" }, { "Bot", "Bot" }, { "Player", "Player" },
+}) do
+    EspCol:AddLabel(def[2]):AddColorPicker("EspColor" .. def[1], {
+        Default = COLORS[def[1]], Title = def[2],
+        Callback = function(c) COLORS[def[1]] = c end,
+    })
+end
+
+------------------------------------------------------------
+-- SETTINGS TAB — menu options + managers
+------------------------------------------------------------
+local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu")
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame and Library.KeybindFrame.Visible or false,
+    Text = "Open Keybind Menu",
+    Callback = function(Value)
+        if Library.KeybindFrame then
+            Library.KeybindFrame.Visible = Value
+        end
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        if Window.SetAlwaysOnTop then
+            Window:SetAlwaysOnTop(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("FloatingButton", {
+    Text = "Floating Toggle Button",
+    Default = Window.IsFloatingButtonVisible and Window:IsFloatingButtonVisible() or false,
+    Tooltip = "Show draggable floating menu button (default on mobile, off on PC)",
+    Callback = function(Value)
+        if Window.SetFloatingButtonVisible then
+            Window:SetFloatingButtonVisible(Value)
+        end
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Background Animation",
+    Default = true,
+    Tooltip = "Subtle rising lunar dust particles behind the UI",
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(Value) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius or 8,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(Value)
+        if Window.SetCornerRadius then
+            Window:SetCornerRadius(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDivider()
+
+MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind",
+})
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+-- Bind menu toggle key to the keypicker
+Library.ToggleKeybind = Options.MenuKeybind
+
+------------------------------------------------------------
+-- THEME + CONFIG MANAGERS
+------------------------------------------------------------
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+-- Don't save theme colors into game configs
+if SaveManager.IgnoreThemeSettings then
+    SaveManager:IgnoreThemeSettings()
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+-- Folder layout:
+--   MyHub/            <- themes live here
+--   MyHub/example/    <- configs for this script
+ThemeManager:SetFolder("MyHub")
+SaveManager:SetFolder("MyHub/example")
+-- Optional per-place subfolder:
+-- SaveManager:SetSubFolder("place-name")
+
+-- Config UI on the Settings tab (usually right side)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+-- Default theme: Hot Pink Void + Fantasy font
+if ThemeManager.SetDefaultTheme then
+    ThemeManager:SetDefaultTheme({
+        BackgroundColor = Color3.fromRGB(8, 7, 10),
+        MainColor = Color3.fromRGB(20, 18, 23),
+        AccentColor = Color3.fromRGB(255, 79, 163),
+        OutlineColor = Color3.fromRGB(38, 34, 41),
+        FontColor = Color3.fromRGB(255, 255, 255),
+        FontFace = "Fantasy",
+    })
+end
+
+-- Theme UI on the Settings tab
+ThemeManager:ApplyToTab(Tabs.Settings)
+
+-- Load the config marked as autoload (if any)
+SaveManager:LoadAutoloadConfig()
+
+-- a saved config may have put a feature key on the menu key: the menu key always wins
+task.defer(function()
+    local menuKey = Options.MenuKeybind and Options.MenuKeybind.Value
+    for _, id in ipairs({ "SilentAimKey", "EspKey" }) do
+        local kp = Options[id]
+        if kp and menuKey and kp.Value == menuKey then
+            pcall(function() kp:SetValue({ id == "SilentAimKey" and "Z" or "F", "Toggle" }) end)
+        end
+    end
+end)
+
+task.spawn(function()
+    while state.alive do
+        pcall(function() StatsLabel:SetText(string.format("shots %d | rewrites %d | errors %d", state.seen, state.rewrites, state.errors)) end)
+        pcall(function() SnapLabel:SetText(string.format("players %d (hidden %d) | packets %d", state.snapLive, state.snapHidden, state.snapPackets)) end)
+        task.wait(0.25)
+    end
+end)
+
+local function cleanup()
+    if not state.alive then return end
+    state.alive = false
+    if renderConn then renderConn:Disconnect() end
+    if snapConn then snapConn:Disconnect() end
+    if oldNamecall then pcall(hookmetamethod, game, "__namecall", oldNamecall) end
+    for _, e in pairs(espDraw) do destroy_entry(e) end
+    for _, d in pairs(espData) do if d.cham then d.cham:Destroy() end end
+    destroy_entry(overlay)
+    if espFolder then espFolder:Destroy() end
+    getgenv().LunarSovereign = nil
+    getgenv().LunarSovereignCleanup = nil
+end
+
+Library:OnUnload(cleanup)
+getgenv().LunarSovereignCleanup = function()
+    cleanup()
+    pcall(function() Library:Unload() end)
+end
+getgenv().LunarSovereign = {
+    state = state, config = CONFIG, library = Library, espData = espData,
+    collect = collect_entities, resolve = resolve_target, snapshots = snapshots,
+}
+
+Library:Notify({ Title = "LUNAR", Description = "Sovereign loaded. Menu key: RightShift", Type = "Success", Time = 4 })
